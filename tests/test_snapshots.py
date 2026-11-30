@@ -1,5 +1,7 @@
+import sqlite3
 import sys
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -7,32 +9,61 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from portal_harness import (  # noqa: E402
     PortalTestCase, hours_ago, hours_ahead, portal_app as app, portal_core as core,
-    portal_routes_dashboard as routes_dashboard, portal_routes_snapshots as routes_snapshots,
-    portal_workers as workers,
+    portal_routes_dashboard as routes_dashboard, portal_workers as workers,
 )
+import snapshots  # noqa: E402
+from snapshot_providers import PROVIDERS  # noqa: E402
+
+
+class OtherProvider(snapshots.Provider):
+    """A second hoster whose access has nothing in common with Contabo's."""
+
+    key = "other"
+    title = "Other Hoster"
+    fields = (snapshots.Field("project", "Projekt"), snapshots.Field("token", "API-Token", secret=True))
+    error = None
+    seen = None
+
+    def __init__(self, values):
+        OtherProvider.seen = values
+
+    def instances(self):
+        if OtherProvider.error:
+            raise OtherProvider.error
+        return [snapshots.Instance("srv-7", "web7", "192.0.2.7", "EU")]
 
 
 class SnapshotTestCase(PortalTestCase):
     def setUp(self):
         super().setUp()
         self.admin = self.session("admin")
+        PROVIDERS["other"] = OtherProvider
+        self.addCleanup(PROVIDERS.pop, "other")
+        OtherProvider.error = OtherProvider.seen = None
 
-    def add_access(self):
-        self.insert(
-            "contabo_settings", id=1, client_id="INT-1", api_user="user@raven.test",
-            client_secret_ciphertext=core.encrypt_deployment_token("geheim"),
-            api_password_ciphertext=core.encrypt_deployment_token("passwort"),
-            instances_json='[{"id": 7, "name": "host0", "ip": "192.0.2.1", "region": "EU"}]',
-            instances_checked_at=core.now_iso(), updated_at=core.now_iso(),
-        )
+    def create_account(self, name="Zugang A", **fields):
+        form = {"name": name, "provider": "other", "field_project": "p1", "field_token": "streng-geheim"}
+        form.update(fields)
+        return self.admin.submit("/snapshots/accounts", **form)
 
-    def add_target(self, name="host0", **columns):
+    def account(self, **fields):
+        """Create an account whose instances have been read."""
+        self.create_account(**fields)
+        row = self.row("SELECT * FROM snapshot_accounts ORDER BY id DESC LIMIT 1")
+        self.admin.submit(f"/snapshots/accounts/{row['id']}/test")
+        return row["id"]
+
+    def add_target(self, name="host0", account_id=None, **columns):
         values = {
-            "name": name, "instance_id": 7, "next_run_at": hours_ahead(5),
-            "created_at": core.now_iso(), "updated_at": core.now_iso(),
+            "name": name, "account_id": account_id or self.any_account(), "instance_ref": f"ref-{name}",
+            "next_run_at": hours_ahead(5), "created_at": core.now_iso(), "updated_at": core.now_iso(),
         }
         values.update(columns)
         return self.insert("snapshot_targets", **values)
+
+    def any_account(self):
+        row = self.row("SELECT id FROM snapshot_accounts")
+        return row["id"] if row else self.account()
 
     def add_run(self, target_id, status, **columns):
         values = {"target_id": target_id, "mode": "scheduled", "status": status, "requested_at": core.now_iso()}
@@ -43,69 +74,99 @@ class SnapshotTestCase(PortalTestCase):
         return self.row("SELECT * FROM snapshot_targets WHERE id=?", target_id)
 
 
-class AccessTests(SnapshotTestCase):
-    def save(self, **fields):
-        form = {"client_id": "INT-1", "client_secret": "geheim", "api_user": "user@raven.test",
-                "api_password": "passwort"}
-        form.update(fields)
-        return self.admin.submit("/snapshots/access", **form)
-
-    def stored(self):
-        return self.row("SELECT * FROM contabo_settings WHERE id=1")
-
-    def test_secrets_are_encrypted_and_never_shown(self):
-        self.assertEqual(self.save().status_code, 303)
-        self.assertNotIn("geheim", str(self.stored()))
-        self.assertNotIn("passwort", str(self.stored()))
+class AccountTests(SnapshotTestCase):
+    def test_every_registered_provider_offers_its_own_form(self):
         page = self.admin.get("/snapshots").text
-        self.assertNotIn('value="geheim"', page)
-        self.assertNotIn('value="passwort"', page)
-        self.assertIn("HINTERLEGT", page)
+        for provider in PROVIDERS.values():
+            self.assertIn(f'name="provider" value="{provider.key}"', page)
+            for field in provider.fields:
+                self.assertIn(f'name="field_{field.key}"', page)
 
-    def test_empty_secrets_keep_the_stored_ones(self):
-        self.save()
-        before = self.stored()
-        self.save(client_id="INT-2", client_secret="", api_password="")
-        after = self.stored()
-        self.assertEqual(after["client_id"], "INT-2")
-        for column in ("client_secret_ciphertext", "api_password_ciphertext"):
-            self.assertEqual(after[column], before[column])
+    def test_values_are_encrypted_and_secrets_never_shown(self):
+        self.assertEqual(self.create_account().status_code, 303)
+        self.assertNotIn("streng-geheim", str(self.rows("SELECT * FROM snapshot_accounts")))
+        page = self.admin.get("/snapshots").text
+        self.assertNotIn("streng-geheim", page)
+        self.assertIn('value="p1"', page)
 
-    def test_the_client_is_built_from_the_stored_access(self):
-        self.save()
-        form = workers.contabo_client()._form
-        self.assertEqual((form["client_secret"], form["password"]), ("geheim", "passwort"))
+    def test_only_declared_fields_are_stored(self):
+        self.create_account(field_evil="x")
+        row = self.row("SELECT * FROM snapshot_accounts")
+        self.assertEqual(workers.snapshot_account_values(row), {"project": "p1", "token": "streng-geheim"})
 
-    def test_an_incomplete_access_is_named(self):
-        self.save(api_password="")
-        with self.assertRaisesRegex(RuntimeError, "unvollständig"):
-            workers.contabo_client()
+    def test_a_missing_value_or_unknown_provider_is_refused(self):
+        self.assertEqual(self.create_account(field_token="").status_code, 400)
+        self.assertEqual(self.create_account(provider="nope").status_code, 400)
+        self.assertEqual(self.count("snapshot_accounts"), 0)
 
-    def test_the_connection_test_stores_the_instances(self):
-        self.save()
-        client = self.patch(routes_snapshots, "contabo_client").return_value
-        client.instances.return_value = [{"instanceId": 7, "displayName": "host0", "name": "vmi7"}]
-        self.admin.submit("/snapshots/access/test")
-        self.assertIn('"id": 7', self.stored()["instances_json"])
-        self.assertIn('<option value="7">', self.admin.get("/snapshots").text)
+    def test_an_empty_secret_keeps_the_stored_one(self):
+        account_id = self.account()
+        self.admin.submit(f"/snapshots/accounts/{account_id}", name="Neu", field_project="p2", field_token="")
+        row = self.row("SELECT * FROM snapshot_accounts")
+        self.assertEqual(workers.snapshot_account_values(row), {"project": "p2", "token": "streng-geheim"})
+        self.assertEqual((row["name"], row["instances_json"], row["instances_checked_at"]), ("Neu", "[]", None))
+
+    def test_the_connection_test_hands_over_the_values_and_offers_the_instances(self):
+        account_id = self.account()
+        self.assertEqual(OtherProvider.seen, {"project": "p1", "token": "streng-geheim"})
+        self.assertIn(f'<option value="{account_id}:srv-7">', self.admin.get("/snapshots").text)
 
     def test_a_failed_connection_test_shows_the_reason(self):
-        self.save()
-        client = self.patch(routes_snapshots, "contabo_client").return_value
-        client.instances.side_effect = workers.contabo.ContaboError("Anmeldung: HTTP 401")
-        self.assertIn("HTTP%20401", self.admin.submit("/snapshots/access/test").headers["location"])
+        self.create_account()
+        OtherProvider.error = snapshots.SnapshotError("Anmeldung: HTTP 401", 401)
+        account_id = self.row("SELECT id FROM snapshot_accounts")["id"]
+        self.assertIn("HTTP%20401", self.admin.submit(f"/snapshots/accounts/{account_id}/test").headers["location"])
+
+    def test_accounts_of_several_providers_live_side_by_side(self):
+        self.create_account("Other")
+        response = self.admin.submit(
+            "/snapshots/accounts", name="Contabo", provider="contabo", field_username="user@raven.test",
+            field_client_id="INT-1", field_client_secret="s", field_password="p",
+        )
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(self.create_account("Other").status_code, 409)
+        self.assertEqual(
+            {row["provider"] for row in self.rows("SELECT provider FROM snapshot_accounts")}, {"other", "contabo"}
+        )
+
+    def test_an_account_in_use_cannot_be_removed(self):
+        account_id = self.account()
+        target_id = self.add_target(account_id=account_id)
+        path = f"/snapshots/accounts/{account_id}/delete"
+        self.assertEqual(self.admin.submit(path).status_code, 409)
+        self.admin.submit(f"/snapshots/targets/{target_id}/delete")
+        self.admin.submit(path)
+        self.assertEqual(self.count("snapshot_accounts"), 0)
+
+    def test_unreadable_values_and_removed_providers_do_not_break_the_page(self):
+        self.account()
+        self.execute("UPDATE snapshot_accounts SET values_ciphertext='kaputt'")
+        self.assertEqual(self.admin.get("/snapshots").status_code, 200)
+        with self.assertRaisesRegex(RuntimeError, "API-Token"):
+            workers.snapshot_provider(self.row("SELECT * FROM snapshot_accounts"))
+        self.execute("UPDATE snapshot_accounts SET provider='weg'")
+        self.assertEqual(self.admin.get("/snapshots").status_code, 200)
+        with self.assertRaisesRegex(RuntimeError, "Unbekannter"):
+            workers.snapshot_provider(self.row("SELECT * FROM snapshot_accounts"))
 
 
 class TargetTests(SnapshotTestCase):
+    def create(self, instance, name="host0", **fields):
+        return self.admin.submit("/snapshots/targets", name=name, instance=instance, **fields)
+
     def test_a_target_needs_a_known_instance(self):
-        self.add_access()
-        self.assertEqual(self.admin.submit("/snapshots/targets", name="host0", instance_id=8).status_code, 400)
-        self.assertEqual(self.admin.submit("/snapshots/targets", name="host0", instance_id=7).status_code, 303)
+        account_id = self.account()
+        for instance in (f"{account_id}:srv-8", "srv-7", "x:srv-7"):
+            with self.subTest(instance):
+                self.assertEqual(self.create(instance).status_code, 400)
+        self.assertEqual(self.create(f"{account_id + 1}:srv-7").status_code, 404)
+        self.assertEqual(self.create(f"{account_id}:srv-7").status_code, 303)
         target = self.row("SELECT * FROM snapshot_targets")
         self.assertEqual((target["schedule_hour"], target["schedule_minute"]), (5, 0))
+        self.assertEqual((target["instance_ref"], target["instance_label"]), ("srv-7", "web7 · 192.0.2.7 · EU"))
         self.assertGreater(target["next_run_at"], core.now_iso())
         self.assertEqual(self.count("snapshot_runs"), 0)
-        self.assertEqual(self.admin.submit("/snapshots/targets", name="other", instance_id=7).status_code, 409)
+        self.assertEqual(self.create(f"{account_id}:srv-7", "other").status_code, 409)
 
     def test_the_schedule_is_validated_and_updated(self):
         target_id = self.add_target()
@@ -130,11 +191,12 @@ class TargetTests(SnapshotTestCase):
         self.assertEqual((self.count("snapshot_targets"), self.count("snapshot_runs")), (0, 0))
 
     def test_the_pages_render_with_content(self):
-        self.add_access()
-        target_id = self.add_target(instance_label="host0 · 192.0.2.1", last_status="success")
+        target_id = self.add_target(instance_label="web7 · 192.0.2.7", last_status="success")
         run_id = self.add_run(target_id, "success", summary="fertig", output="Protokoll", finished_at=core.now_iso())
-        self.assertIn("192.0.2.1", self.admin.get("/snapshots").text)
-        self.assertIn("Protokoll", self.admin.get(f"/snapshots/runs/{run_id}").text)
+        self.assertIn("192.0.2.7", self.admin.get("/snapshots").text)
+        run_page = self.admin.get(f"/snapshots/runs/{run_id}").text
+        self.assertIn("Protokoll", run_page)
+        self.assertIn("Other Hoster", run_page)
         self.assertFalse(self.admin.get(f"/snapshots/runs/{run_id}/output").json()["running"])
         self.assertIn(f"/snapshots/runs/{run_id}", self.admin.get("/?activity=snapshot").text)
         self.assertEqual(len(routes_dashboard.activity_feed("snapshot")), 1)
@@ -142,9 +204,9 @@ class TargetTests(SnapshotTestCase):
 
 class ScheduleTests(SnapshotTestCase):
     def test_only_due_and_enabled_targets_are_queued(self):
-        due = self.add_target("due", instance_id=1, next_run_at=hours_ago(1))
-        self.add_target("later", instance_id=2, next_run_at=hours_ahead(1))
-        self.add_target("paused", instance_id=3, next_run_at=hours_ago(1), enabled=0)
+        due = self.add_target("due", next_run_at=hours_ago(1))
+        self.add_target("later", next_run_at=hours_ahead(1))
+        self.add_target("paused", next_run_at=hours_ago(1), enabled=0)
         workers.enqueue_due_snapshots()
         workers.enqueue_due_snapshots()
         self.assertEqual([run["target_id"] for run in self.rows("SELECT * FROM snapshot_runs")], [due])
@@ -162,13 +224,20 @@ class ScheduleTests(SnapshotTestCase):
         self.assertEqual((slot.hour, slot.minute), (5, 0))
         self.assertTrue(now < slot <= now + timedelta(hours=25))
 
+    def test_backups_and_snapshots_do_not_hold_each_other_up(self):
+        agent = self.add_client("alpha", last_event="started")
+        self.add_command(agent.id, "running")
+        self.add_target(next_run_at=hours_ago(1))
+        workers.enqueue_due_snapshots()
+        self.assertIsNotNone(workers.claim_snapshot_run())
+        self.assertEqual(self.count("backup_commands"), 1)
+
 
 class ExecuteTests(SnapshotTestCase):
     def run_once(self, **patch):
-        self.add_access()
-        target_id = self.add_target(next_run_at=hours_ahead(20))
+        target_id = self.add_target(instance_ref="srv-7", next_run_at=hours_ahead(20))
         self.add_run(target_id, "queued")
-        self.rotate = self.patch(workers.contabo, "rotate", **patch)
+        self.rotate = self.patch(workers.snapshots, "rotate", **patch)
         workers.execute_snapshot_run(workers.claim_snapshot_run())
         return self.row("SELECT * FROM snapshot_runs"), self.target(target_id)
 
@@ -176,20 +245,21 @@ class ExecuteTests(SnapshotTestCase):
         run, target = self.run_once(return_value="raven-x angelegt")
         self.assertEqual((run["status"], target["last_status"]), ("success", "success"))
         self.assertIn("raven-x angelegt", run["output"])
-        self.assertEqual(self.rotate.call_args.args[1], 7)
+        self.assertIsInstance(self.rotate.call_args.args[0], OtherProvider)
+        self.assertEqual(self.rotate.call_args.args[1], "srv-7")
 
     def test_a_failure_is_recorded_and_retried_soon(self):
-        run, target = self.run_once(side_effect=workers.contabo.ContaboError("HTTP 409", 409))
+        run, target = self.run_once(side_effect=snapshots.SnapshotError("HTTP 409", 409))
         self.assertEqual((run["status"], run["summary"]), ("failure", "HTTP 409"))
         retry = datetime.fromisoformat(target["next_run_at"]) - datetime.now(timezone.utc)
         self.assertLess(retry, timedelta(hours=workers.SNAPSHOT_RETRY_HOURS, minutes=1))
 
     def test_an_unexpected_error_still_closes_the_run(self):
-        run, _target = self.run_once(side_effect=KeyError("snapshotId"))
+        run, _target = self.run_once(side_effect=KeyError("id"))
         self.assertEqual(run["status"], "failure")
 
     def test_a_shutdown_marks_the_run_interrupted(self):
-        run, _target = self.run_once(side_effect=workers.contabo.RotationStopped)
+        run, _target = self.run_once(side_effect=snapshots.RotationStopped)
         self.assertEqual(run["status"], "interrupted")
 
     def test_only_one_run_is_active_at_a_time(self):
@@ -211,7 +281,7 @@ class ExecuteTests(SnapshotTestCase):
 class CheckerStateTests(SnapshotTestCase):
     def test_enabled_targets_report_their_last_success(self):
         target_id = self.add_target()
-        self.add_target("paused", instance_id=8, enabled=0)
+        self.add_target("paused", enabled=0)
         success = hours_ago(3)
         self.add_run(target_id, "success", finished_at=success)
         self.add_run(target_id, "failure", finished_at=hours_ago(1))
@@ -227,6 +297,31 @@ class CheckerStateTests(SnapshotTestCase):
         workers.enqueue_checker_run("normal")
         workers.execute_checker_run(workers.claim_checker_run())
         self.assertIn("--snapshots-json-file", self.subprocess_run.call_args.args[0])
+
+
+class Build47Tests(unittest.TestCase):
+    def setUp(self):
+        self.connection = sqlite3.connect(":memory:")
+        self.connection.executescript(
+            "CREATE TABLE contabo_settings (id INTEGER);"
+            "CREATE TABLE snapshot_targets (id INTEGER, instance_id INTEGER);"
+            "CREATE TABLE snapshot_runs (id INTEGER);"
+        )
+        self.addCleanup(self.connection.close)
+
+    def tables(self):
+        with closing(self.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")) as cursor:
+            return {row[0] for row in cursor}
+
+    def test_empty_tables_are_replaced(self):
+        core.drop_unused_contabo_tables(self.connection)
+        self.assertEqual(self.tables(), set())
+
+    def test_filled_tables_are_kept(self):
+        self.connection.execute("INSERT INTO contabo_settings VALUES(1)")
+        with self.assertRaises(RuntimeError):
+            core.drop_unused_contabo_tables(self.connection)
+        self.assertEqual(len(self.tables()), 3)
 
 
 if __name__ == "__main__":

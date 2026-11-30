@@ -273,10 +273,26 @@ def migrate_policy_notifications(
     drop_legacy_client_columns(connection, "mail_on_success", "mail_on_failure")
 
 
+def drop_unused_contabo_tables(connection: sqlite3.Connection) -> None:
+    """Replace the Contabo-only tables of build 47, which were never filled.
+
+    Refusing to start keeps the data of an installation where they were.
+    """
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(snapshot_targets)")}
+    if not columns or "account_id" in columns:
+        return
+    tables = ("snapshot_runs", "snapshot_targets", "contabo_settings")
+    if any(connection.execute(f"SELECT 1 FROM {table}").fetchone() for table in tables):
+        raise RuntimeError("Die Snapshot-Tabellen von Build 47 enthalten Daten und werden nicht ersetzt")
+    for table in tables:
+        connection.execute(f"DROP TABLE {table}")
+
+
 def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with db() as connection:
         connection.execute("PRAGMA journal_mode=WAL")
+        drop_unused_contabo_tables(connection)
         connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -441,22 +457,24 @@ def init_db() -> None:
               started_at TEXT, finished_at TEXT, exit_code INTEGER,
               transferred_bytes INTEGER, summary TEXT, output TEXT
             );
-            CREATE TABLE IF NOT EXISTS contabo_settings (
-              id INTEGER PRIMARY KEY CHECK(id=1),
-              client_id TEXT NOT NULL DEFAULT '', client_secret_ciphertext TEXT NOT NULL DEFAULT '',
-              api_user TEXT NOT NULL DEFAULT '', api_password_ciphertext TEXT NOT NULL DEFAULT '',
+            CREATE TABLE IF NOT EXISTS snapshot_accounts (
+              id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, provider TEXT NOT NULL,
+              values_ciphertext TEXT NOT NULL,
               instances_json TEXT NOT NULL DEFAULT '[]', instances_checked_at TEXT,
-              updated_by INTEGER REFERENCES users(id), updated_at TEXT NOT NULL
+              updated_by INTEGER REFERENCES users(id),
+              created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS snapshot_targets (
               id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
-              instance_id INTEGER UNIQUE NOT NULL, instance_label TEXT NOT NULL DEFAULT '',
+              account_id INTEGER NOT NULL REFERENCES snapshot_accounts(id),
+              instance_ref TEXT NOT NULL, instance_label TEXT NOT NULL DEFAULT '',
               schedule_hour INTEGER NOT NULL DEFAULT 5, schedule_minute INTEGER NOT NULL DEFAULT 0,
               enabled INTEGER NOT NULL DEFAULT 1,
               next_run_at TEXT,
               last_status TEXT, last_run_at TEXT, last_message TEXT,
               updated_by INTEGER REFERENCES users(id),
-              created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+              created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+              UNIQUE(account_id,instance_ref)
             );
             CREATE TABLE IF NOT EXISTS snapshot_runs (
               id INTEGER PRIMARY KEY,

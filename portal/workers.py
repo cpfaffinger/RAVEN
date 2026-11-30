@@ -19,9 +19,10 @@ from pathlib import Path
 from typing import Any
 
 import backup_schedule
-import contabo
 import mirror as mirror_module
+import snapshots
 from runtime_config import effective_settings
+from snapshot_providers import PROVIDERS
 
 from core import (
     CHECKER_CONFIG_PATH, CHECKER_CONFIG_SECTION, CHECKER_SCRIPT, CONFIG, HOME_ROOT, LOG,
@@ -962,16 +963,24 @@ def mirror_loop() -> None:
         MIRROR_WAKEUP.clear()
 
 
-def contabo_client() -> contabo.ContaboClient:
-    with db() as connection:
-        row = connection.execute("SELECT * FROM contabo_settings WHERE id=1").fetchone()
-    required = ("client_id", "client_secret_ciphertext", "api_user", "api_password_ciphertext")
-    if not row or not all(str(row[column]) for column in required):
-        raise RuntimeError("Die Contabo-Zugangsdaten sind unvollständig")
-    return contabo.ContaboClient(
-        str(row["client_id"]), decrypt_deployment_token(row["client_secret_ciphertext"]),
-        str(row["api_user"]), decrypt_deployment_token(row["api_password_ciphertext"]),
-    )
+def snapshot_account_values(account: sqlite3.Row) -> dict[str, str]:
+    """Return the decrypted values of an account, or nothing if they cannot be read."""
+    try:
+        return json.loads(decrypt_deployment_token(account["values_ciphertext"]))
+    except (RuntimeError, ValueError):
+        LOG.error("Zugang %s kann nicht entschluesselt werden", account["name"])
+        return {}
+
+
+def snapshot_provider(account: sqlite3.Row) -> snapshots.Provider:
+    provider = PROVIDERS.get(account["provider"])
+    if not provider:
+        raise RuntimeError(f"Unbekannter Snapshot-Anbieter: {account['provider']}")
+    values = snapshot_account_values(account)
+    missing = [field.label for field in provider.fields if not values.get(field.key)]
+    if missing:
+        raise RuntimeError("Zugangsdaten unvollständig: " + ", ".join(missing))
+    return provider(values)
 
 
 def next_snapshot_slot(hour: int, minute: int, now: datetime | None = None) -> str:
@@ -1050,7 +1059,7 @@ def finish_snapshot_run(run_id: int, target_id: int, status: str, *, summary: st
 
 
 def execute_snapshot_run(run: sqlite3.Row) -> None:
-    """Rotate the snapshot of one Contabo instance."""
+    """Rotate the snapshot of one server at its provider."""
     run_id = int(run["id"])
     target_id = int(run["target_id"])
     lines: list[str] = []
@@ -1065,16 +1074,19 @@ def execute_snapshot_run(run: sqlite3.Row) -> None:
 
     def wait(seconds: float) -> None:
         if SNAPSHOT_STOP.wait(seconds):
-            raise contabo.RotationStopped
+            raise snapshots.RotationStopped
 
     with db() as connection:
         target = connection.execute("SELECT * FROM snapshot_targets WHERE id=?", (target_id,)).fetchone()
+        account = target and connection.execute(
+            "SELECT * FROM snapshot_accounts WHERE id=?", (target["account_id"],)
+        ).fetchone()
     if not target:
         return
     try:
-        summary = contabo.rotate(contabo_client(), int(target["instance_id"]), log=log, wait=wait)
+        summary = snapshots.rotate(snapshot_provider(account), str(target["instance_ref"]), log=log, wait=wait)
         status = "success"
-    except contabo.RotationStopped:
+    except snapshots.RotationStopped:
         summary, status = "Portal wurde waehrend des Laufs beendet", "interrupted"
     except RuntimeError as exc:
         summary, status = str(exc), "failure"

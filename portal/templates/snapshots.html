@@ -1,42 +1,59 @@
 {% extends "base.html" %}
 {% block title %}Snapshots · RAVEN{% endblock %}
 {% block content %}
-<div class="page-head"><div><p class="eyebrow">Kontrolle</p><h1>Snapshots</h1><p class="muted">Einmal täglich ein Snapshot je Contabo-Instanz. Der neue wird zuerst angelegt, erst danach wird der vorherige gelöscht. Gelöscht werden nur Snapshots mit dem Namen <code>raven-JJJJMMTT-HHMMSS</code>.</p></div></div>
+{% macro field_inputs(fields, stored) -%}
+<div class="form-grid">{% for field in fields %}<label>{{ field.label }}<small>{% if stored and field.secret %}Hinterlegt; leer lassen, um den Wert beizubehalten{% else %}{{ field.hint }}{% endif %}</small><input {% if field.secret %}type="password" autocomplete="new-password"{% else %}value="{{ field.value or '' }}" autocomplete="off"{% endif %} name="field_{{ field.key }}" maxlength="2000" {% if not (stored and field.secret) %}required{% endif %}></label>{% endfor %}</div>
+{%- endmacro %}
+<div class="page-head"><div><p class="eyebrow">Kontrolle</p><h1>Snapshots</h1><p class="muted">Einmal täglich ein Snapshot je Server direkt beim Hoster, unabhängig von Backups und Policies. Der neue wird zuerst angelegt, erst danach wird der vorherige gelöscht. Gelöscht werden nur Snapshots mit dem Namen <code>raven-JJJJMMTT-HHMMSS</code>.</p></div></div>
 {% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
 <section class="mirror-grid">{% for target in targets %}<article class="panel mirror-card">
-  <div class="panel-head"><div><p class="eyebrow">{{ target.instance_label }} · ID {{ target.instance_id }}</p><h2>{{ target.name }}</h2></div><span class="status {{ (target.last_status or 'unknown')|lower }}">{{ (target.last_status or 'NOCH KEIN LAUF')|upper }}</span></div>
-  <dl><dt>Nächster Lauf</dt><dd>{{ (target.next_run_at|stamp) if target.enabled else 'pausiert' }}</dd><dt>Letzter Lauf</dt><dd>{{ target.last_run_at|stamp }}</dd><dt>Ergebnis</dt><dd>{{ target.last_message or '–' }}</dd></dl>
+  <div class="panel-head"><div><p class="eyebrow">{{ titles.get(target.provider, target.provider) }} · {{ target.account_name }}</p><h2>{{ target.name }}</h2></div><span class="status {{ (target.last_status or 'unknown')|lower }}">{{ (target.last_status or 'NOCH KEIN LAUF')|upper }}</span></div>
+  <dl><dt>Instanz</dt><dd>{{ target.instance_label }} <small class="muted">ID {{ target.instance_ref }}</small></dd><dt>Nächster Lauf</dt><dd>{{ (target.next_run_at|stamp) if target.enabled else 'pausiert' }}</dd><dt>Letzter Lauf</dt><dd>{{ target.last_run_at|stamp }}</dd><dt>Ergebnis</dt><dd>{{ target.last_message or '–' }}</dd></dl>
   <form method="post" action="/snapshots/targets/{{ target.id }}" class="stack">
     <input type="hidden" name="csrf_token" value="{{ csrf }}">
     <div class="form-grid"><label>Stunde<input type="number" name="schedule_hour" min="0" max="23" value="{{ target.schedule_hour }}" required></label><label>Minute<input type="number" name="schedule_minute" min="0" max="59" value="{{ target.schedule_minute }}" required></label></div>
     <div class="checks"><label><input type="checkbox" name="enabled" {% if target.enabled %}checked{% endif %}> Täglicher Snapshot aktiv</label></div>
     <div class="actions"><button class="secondary">Speichern</button></div>
   </form>
-  <form method="post" action="/snapshots/targets/{{ target.id }}/run" class="actions"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="primary" {% if target.id in busy or not access.ready %}disabled{% endif %}>Jetzt Snapshot anlegen</button></form>
-  <form method="post" action="/snapshots/targets/{{ target.id }}/delete" class="actions" data-confirm="Snapshot-Ziel „{{ target.name }}“ wirklich entfernen? Die Snapshots bleiben bei Contabo bestehen."><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Ziel entfernen</button></form>
+  <form method="post" action="/snapshots/targets/{{ target.id }}/run" class="actions"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="primary" {% if target.id in busy %}disabled{% endif %}>Jetzt Snapshot anlegen</button></form>
+  <form method="post" action="/snapshots/targets/{{ target.id }}/delete" class="actions" data-confirm="Snapshot-Ziel „{{ target.name }}“ wirklich entfernen? Die Snapshots bleiben beim Anbieter bestehen."><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Ziel entfernen</button></form>
 </article>{% else %}<div class="panel empty">Noch kein Snapshot-Ziel eingerichtet.</div>{% endfor %}</section>
 <section class="panel">
-  <div class="panel-head"><div><p class="eyebrow">Neues Ziel</p><h2>Instanz hinzufügen</h2></div><span class="muted">{% if access.checked_at %}Instanzen gelesen {{ access.checked_at|stamp }}{% endif %}</span></div>
+  <div class="panel-head"><div><p class="eyebrow">Neues Ziel</p><h2>Server hinzufügen</h2></div></div>
   {% if available %}<form method="post" action="/snapshots/targets" class="stack">
     <input type="hidden" name="csrf_token" value="{{ csrf }}">
     <div class="form-grid">
-      <label>Name<small>Erscheint im Checker als SNAPSHOT_Name</small><input name="name" minlength="3" maxlength="60" required placeholder="host0"></label>
-      <label>Instanz<select name="instance_id" required>{% for item in available %}<option value="{{ item.id }}">{{ item.name }}{% if item.ip %} · {{ item.ip }}{% endif %}{% if item.region %} · {{ item.region }}{% endif %} · ID {{ item.id }}</option>{% endfor %}</select></label>
+      <label>Name<small>Erscheint im Checker als SNAPSHOT_Name</small><input name="name" minlength="3" maxlength="60" required></label>
+      <label>Instanz<small>Aus allen geprüften Zugängen</small><select name="instance" required>{% for item in available %}<option value="{{ item.value }}">{{ item.label }}</option>{% endfor %}</select></label>
     </div>
-    <div class="form-grid"><label>Stunde<small>Ortszeit des Portals</small><input type="number" name="schedule_hour" min="0" max="23" value="5" required></label><label>Minute<input type="number" name="schedule_minute" min="0" max="59" value="0" required></label></div>
+    <div class="form-grid"><label>Stunde<small>Ortszeit des Portals</small><input type="number" name="schedule_hour" min="0" max="23" value="5" required></label><label>Minute<small>Ortszeit des Portals</small><input type="number" name="schedule_minute" min="0" max="59" value="0" required></label></div>
     <div class="actions"><button class="primary">Ziel anlegen</button></div>
-  </form>{% else %}<p class="muted">{% if access.checked_at %}Alle gefundenen Instanzen sind eingerichtet.{% else %}Zuerst die Zugangsdaten eintragen und die Verbindung prüfen; danach stehen die Instanzen hier zur Auswahl.{% endif %}</p>{% endif %}
+  </form>{% else %}<p class="muted">Zuerst unten einen Zugang anlegen und die Verbindung prüfen; danach stehen dessen Instanzen hier zur Auswahl.</p>{% endif %}
 </section>
-<section class="panel">
-  <div class="panel-head"><div><p class="eyebrow">Contabo-API</p><h2>Zugangsdaten</h2></div><span class="status {{ 'ok' if access.ready else 'stale' }}">{{ 'HINTERLEGT' if access.ready else 'UNVOLLSTÄNDIG' }}</span></div>
-  <p class="muted">Alle vier Werte stehen unter <a href="https://my.contabo.com/api/details" target="_blank" rel="noopener noreferrer">my.contabo.com/api/details</a>. Client Secret und Passwort liegen verschlüsselt in SQLite und werden nie wieder angezeigt.</p>
-  <form method="post" action="/snapshots/access" class="stack">
+{% for account in accounts %}<section class="panel">
+  <div class="panel-head"><div><p class="eyebrow">Zugang · {{ account.provider_title }}</p><h2>{{ account.name }}</h2></div><span class="status {{ 'ok' if account.checked_at else 'stale' }}">{{ 'GEPRÜFT' if account.checked_at else 'UNGEPRÜFT' }}</span></div>
+  <p class="muted">{% if account.checked_at %}{{ account.instances|length }} Instanzen, gelesen {{ account.checked_at|stamp }}{% else %}Die Verbindung wurde mit diesen Werten noch nicht geprüft.{% endif %}</p>
+  <form method="post" action="/snapshots/accounts/{{ account.id }}/test" class="actions"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="primary" {% if not account.provider %}disabled{% endif %}>Verbindung prüfen</button></form>
+  <details class="host-key"><summary>Zugang bearbeiten oder entfernen</summary>
+    <form method="post" action="/snapshots/accounts/{{ account.id }}" class="stack">
+      <input type="hidden" name="csrf_token" value="{{ csrf }}">
+      <label>Name<input name="name" value="{{ account.name }}" minlength="3" maxlength="60" required></label>
+      {{ field_inputs(account.fields, true) }}
+      <div class="actions"><button class="secondary">Zugang speichern</button></div>
+    </form>
+    <form method="post" action="/snapshots/accounts/{{ account.id }}/delete" class="actions" data-confirm="Zugang „{{ account.name }}“ wirklich entfernen?"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Zugang entfernen</button></form>
+  </details>
+</section>{% endfor %}
+{% for provider in providers %}<section class="panel">
+  <div class="panel-head"><div><p class="eyebrow">Neuer Zugang</p><h2>{{ provider.title }}</h2></div><span class="muted">Verschlüsselt in SQLite</span></div>
+  <p class="muted">{{ provider.help }} <a href="{{ provider.console_url }}" target="_blank" rel="noopener noreferrer">Panel öffnen</a></p>
+  <form method="post" action="/snapshots/accounts" class="stack">
     <input type="hidden" name="csrf_token" value="{{ csrf }}">
-    <div class="form-grid"><label>Client ID<input name="client_id" value="{{ access.client_id }}" maxlength="300" required autocomplete="off"></label><label>Client Secret<small>{{ 'Hinterlegt; leer lassen, um es beizubehalten' if access.secret_set else 'Noch nicht hinterlegt' }}</small><input type="password" name="client_secret" maxlength="300" autocomplete="new-password" {% if not access.secret_set %}required{% endif %}></label></div>
-    <div class="form-grid"><label>API-Benutzer<small>E-Mail-Adresse des Contabo-Benutzers</small><input name="api_user" value="{{ access.api_user }}" maxlength="300" required autocomplete="off"></label><label>API-Passwort<small>{{ 'Hinterlegt; leer lassen, um es beizubehalten' if access.password_set else 'Das eigene API-Passwort, nicht das Login-Passwort' }}</small><input type="password" name="api_password" maxlength="300" autocomplete="new-password" {% if not access.password_set %}required{% endif %}></label></div>
-    <div class="actions"><button class="primary">Zugangsdaten speichern</button></div>
+    <input type="hidden" name="provider" value="{{ provider.key }}">
+    <label>Name<small>Frei wählbar, unterscheidet mehrere Zugänge desselben Anbieters</small><input name="name" value="{{ provider.title }}" minlength="3" maxlength="60" required></label>
+    {{ field_inputs(provider.fields, false) }}
+    <div class="actions"><button class="primary">Zugang anlegen</button></div>
   </form>
-  <form method="post" action="/snapshots/access/test" class="actions"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary" {% if not access.ready %}disabled{% endif %}>Verbindung prüfen</button></form>
-</section>
+</section>{% endfor %}
 <section class="panel"><div class="panel-head"><h2>Letzte Läufe</h2><span class="muted">Über alle Ziele</span></div><div class="table-wrap"><table><thead><tr><th>ID</th><th>Ziel</th><th>Angefordert</th><th>Auslöser</th><th>Status</th><th>Ergebnis</th></tr></thead><tbody>{% for run in runs %}<tr><td><a href="/snapshots/runs/{{ run.id }}">#{{ run.id }}</a></td><td>{{ run.target_name }}</td><td>{{ run.requested_at|stamp }}</td><td>{{ run.requested_by_name or 'Zeitplan' }}</td><td><span class="status {{ run.status }}">{{ run.status|upper }}</span></td><td>{{ run.summary or '–' }}</td></tr>{% else %}<tr><td colspan="6" class="empty">Noch keine Läufe.</td></tr>{% endfor %}</tbody></table></div></section>
 {% endblock %}

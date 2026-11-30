@@ -17,7 +17,7 @@ RAVEN verbindet ein TLS-geschütztes Verwaltungsportal mit einem schlanken Pytho
 - lokale Benutzer und Rollen, Anmeldung per Passwort oder Passkey, kurzlebige Deployment-Tokens sowie isolierte SSH-Zielkonten
 - integriertes SQLite, Plain-SMTP-Benachrichtigungen und Let's Encrypt per Cloudflare- oder manueller DNS-01-Challenge
 - Replikation auf beliebig viele Spiegelserver mit eigenem Intervall: nur der neueste Stand je Host oder der gesamte Bestand mit eigener Aufbewahrung
-- tägliche Snapshot-Rotation von Contabo-Instanzen über die Contabo-API
+- tägliche Snapshot-Rotation ganzer Server über die API des Hosters (derzeit Contabo), unabhängig von den Backups
 - Aktivitätsfeed auf der Übersicht über eingegangene Backups, Checkerläufe und Verwaltungsaktionen
 - Liveness- und Readiness-Endpunkte für externes Monitoring
 
@@ -292,21 +292,27 @@ Ein eigener Portal-Worker führt immer nur eine Replikation gleichzeitig aus. Zu
 
 Wird ein Ziel im Portal entfernt, verschwinden Zugangsdaten, Zeitplan und Historie – die bereits replizierten Daten auf dem Spiegel bleiben liegen.
 
-## Snapshots bei Contabo
+## Snapshots
 
-Zusätzlich zu den dateibasierten Backups kann RAVEN einmal täglich einen Snapshot ganzer Contabo-Instanzen anlegen. Verwaltet wird das admin-only unter **Snapshots**. Es läuft im Portal und nicht auf dem gesicherten Server; ein kompromittierter Quellserver hat damit keinen Zugriff auf die API.
+RAVEN kann einmal täglich einen Snapshot ganzer Server direkt beim Hoster anlegen. Verwaltet wird das admin-only unter **Snapshots**. Snapshots sind von den Backups getrennt: eigene Ziele, eigener Zeitplan, eigener Worker, kein Bezug zu Policies oder Agenten. Gesteuert werden sie vom Portal und nicht vom gesicherten Server; ein kompromittierter Quellserver hat damit keinen Zugriff auf die API.
 
-1. Zugangsdaten unter <https://my.contabo.com/api/details> ablesen und unter **Snapshots** eintragen. Client Secret und API-Passwort liegen verschlüsselt in SQLite und werden nie wieder angezeigt.
+1. Einen **Zugang** zum Anbieter anlegen. Alle Werte liegen verschlüsselt in SQLite, geheime werden nie wieder angezeigt. Mehrere Zugänge je Anbieter sind möglich.
 2. **Verbindung prüfen** meldet sich an und liest die Instanzen.
-3. Instanz auswählen und Uhrzeit festlegen; Standard ist 05:00 Uhr.
+3. Instanz als **Ziel** auswählen und Uhrzeit festlegen; Standard ist 05:00 Uhr.
 
-Jeder Lauf legt zuerst den neuen Snapshot `raven-JJJJMMTT-HHMMSS` (UTC) an, wartet, bis Contabo ihn in zwei aufeinanderfolgenden Abfragen auflistet, und löscht erst dann den vorherigen. Gelöscht werden ausschließlich Snapshots mit genau diesem Namensmuster. Von Hand angelegte Snapshots bleiben unberührt, belegen aber einen Platz: Bei zwei Plätzen ist für die Rotation einer frei zu halten. Schlägt das Anlegen fehl, bleibt der bisherige Snapshot erhalten. Hat ein früherer Lauf zwei eigene Snapshots hinterlassen, entfernt der nächste zuerst den älteren.
+Jeder Lauf legt zuerst den neuen Snapshot `raven-JJJJMMTT-HHMMSS` (UTC) an, wartet, bis ihn der Anbieter in zwei aufeinanderfolgenden Abfragen fertig meldet, und löscht erst dann den vorherigen. Gelöscht werden ausschließlich Snapshots mit genau diesem Namensmuster. Von Hand angelegte bleiben unberührt, belegen aber einen Platz, wenn der Anbieter die Anzahl begrenzt; für die Rotation muss einer frei sein. Schlägt das Anlegen fehl, bleibt der bisherige Snapshot erhalten. Hat ein früherer Lauf mehrere eigene Snapshots hinterlassen, behält der nächste nur den neuesten fertigen.
 
-Die API meldet für Snapshots keinen Status; „angelegt“ heißt deshalb, dass Contabo ihn auflistet. Ein Snapshot liegt auf derselben Infrastruktur wie die Instanz und ersetzt kein Backup.
+Ein fehlgeschlagener oder unterbrochener Lauf wird nach zwei Stunden wiederholt. Der Checker führt jedes aktive Ziel als `SNAPSHOT_<Name>` und meldet es, wenn der letzte Lauf fehlgeschlagen ist oder seit mehr als 36 Stunden kein Snapshot gelungen ist. Wird ein Ziel entfernt, bleiben seine Snapshots beim Anbieter bestehen. Ein Snapshot liegt auf derselben Infrastruktur wie der Server und ersetzt kein Backup.
 
-Ein fehlgeschlagener oder unterbrochener Lauf wird nach zwei Stunden wiederholt. Der Checker führt jedes aktive Ziel als `SNAPSHOT_<Name>` und meldet es, wenn der letzte Lauf fehlgeschlagen ist oder seit mehr als 36 Stunden kein Snapshot gelungen ist. Wird ein Ziel entfernt, bleiben seine Snapshots bei Contabo bestehen.
+### Anbieter
 
-Der API-Zugang kann so viel wie der Contabo-Benutzer, zu dem er gehört. Empfohlen ist ein eigener Benutzer mit einer Rolle, die nur das Lesen der Instanzen sowie Lesen, Anlegen und Löschen von Snapshots erlaubt.
+| Anbieter | Benötigte Werte | Besonderheit |
+|---|---|---|
+| Contabo | Benutzername, Kunden-ID, Client-Secret, Passwort des API-Benutzers | Meldet keinen Snapshot-Status; „fertig“ heißt, dass Contabo ihn auflistet |
+
+Ein weiterer Anbieter ist eine Unterklasse von `snapshots.Provider` mit vier Operationen (Instanzen lesen, Snapshots lesen, anlegen, löschen) und den Feldern seines Zugangs, eingetragen in `portal/snapshot_providers.py`. Rotation, Datenbank, Formulare und Alarme bleiben unverändert.
+
+Ein Zugang kann so viel wie der Benutzer, zu dem er gehört. Empfohlen ist ein eigener Benutzer beim Anbieter, der nur Instanzen lesen sowie Snapshots lesen, anlegen und löschen darf.
 
 ## Anmeldung mit Passkey
 

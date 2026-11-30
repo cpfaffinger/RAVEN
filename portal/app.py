@@ -22,9 +22,9 @@ from auth import audit, require_user
 from rendering import BUILD_INFO, render
 from workers import (
     CHECKER_STOP, CHECKER_WAKEUP, MIRROR_STOP, MIRROR_WAKEUP, SCHEDULER_STOP, SNAPSHOT_STOP,
-    SNAPSHOT_WAKEUP, STORAGE_STOP, STORAGE_WAKEUP, checker_loop, discard_stale_mirror_credentials, enqueue_due_schedules,
-    mirror_loop, schedule_mirror_retry, schedule_snapshot_retry, scheduler_loop, snapshot_loop, storage_loop,
-    storage_worker_state,
+    SNAPSHOT_WAKEUP, STORAGE_STOP, STORAGE_WAKEUP, checker_loop, discard_stale_mirror_credentials,
+    enqueue_due_schedules, mirror_loop, schedule_mirror_retry, schedule_snapshot_retry, scheduler_loop,
+    snapshot_loop, storage_loop, storage_worker_state,
 )
 from system_status import MANAGED_SYSTEMD_UNITS, read_acme_state, systemd_unit_details
 import routes_auth
@@ -258,7 +258,7 @@ def processes_page(request: Request):
                 "name": "Snapshot-Worker", "kind": "Portal-Thread",
                 "status": "success" if SNAPSHOT_THREAD and SNAPSHOT_THREAD.is_alive() else "failure",
                 "result": "läuft" if SNAPSHOT_THREAD and SNAPSHOT_THREAD.is_alive() else "gestoppt",
-                "started_at": "Portalstart", "finished_at": "", "details": "Snapshot-Rotation bei Contabo",
+                "started_at": "Portalstart", "finished_at": "", "details": "Snapshot-Rotation bei den Hostern",
             },
             {
                 "name": "Storage-Worker", "kind": "Portal-Thread",
