@@ -1016,8 +1016,10 @@ def hours_since(value: str | None) -> float | None:
 def age_text(hours: float | None) -> str:
     if hours is None:
         return ""
+    if hours * 60 < 1:
+        return "gerade eben"
     if hours < 1:
-        return f"vor {max(0, int(hours * 60))} Min."
+        return f"vor {int(hours * 60)} Min."
     if hours < 48:
         return f"vor {int(hours)} Std."
     return f"vor {int(hours // 24)} Tagen"

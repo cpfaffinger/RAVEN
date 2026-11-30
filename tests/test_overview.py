@@ -162,6 +162,12 @@ class OverviewTests(PortalTestCase):
             with self.subTest(values):
                 self.assertEqual(routes_dashboard.first_int(*values), expected)
 
+    def test_an_age_is_spelled_out(self):
+        for hours, text in ((None, ""), (-1, "gerade eben"), (0.01, "gerade eben"), (0.5, "vor 30 Min."),
+                            (47.9, "vor 47 Std."), (72, "vor 3 Tagen")):
+            with self.subTest(hours):
+                self.assertEqual(core.age_text(hours), text)
+
     def test_a_status_is_spelled_out_in_german(self):
         self.assertEqual(rendering.status_label("FAILURE"), "Fehlgeschlagen")
         self.assertEqual(rendering.status_label(None), "Unbekannt")
