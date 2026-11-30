@@ -169,6 +169,7 @@ def policy_detail(request: Request, policy_id: int):
                 policy["start_offset_minutes"]
             ),
             "next_slot": following,
+            "policy_mail_summary": policy_mail_summary(policy),
             "copy_name": copy_name,
             "cleanup_defaults": checker_cleanup_configuration(),
             "message": request.query_params.get("message", ""),
@@ -237,7 +238,9 @@ def policy_update(
     except sqlite3.IntegrityError:
         raise HTTPException(409, "Policy-Name existiert bereits")
     audit(request, "policy.update", name, f"policy_id={policy_id}", user_id=user["id"])
-    return RedirectResponse(f"/policies/{policy_id}", status_code=303)
+    return RedirectResponse(
+        f"/policies/{policy_id}?tab=settings&message={quote('Policy gespeichert')}", status_code=303
+    )
 
 
 POLICY_NAME_MAX = 80
@@ -399,7 +402,9 @@ def policy_path_add(
     except sqlite3.IntegrityError:
         raise HTTPException(409, "Quellpfad oder Zielname existiert in dieser Policy bereits")
     audit(request, "policy.path_add", str(policy_id), f"{source_path} mode={mode}", user_id=user["id"])
-    return RedirectResponse(f"/policies/{policy_id}", status_code=303)
+    return RedirectResponse(
+        f"/policies/{policy_id}?tab=paths&message={quote('Ordner hinzugefügt')}", status_code=303
+    )
 
 
 @router.post("/policies/{policy_id}/paths/{path_id}/delete")
@@ -418,4 +423,6 @@ def policy_path_delete(request: Request, policy_id: int, path_id: int, csrf_toke
             (now_iso(), policy_id),
         )
     audit(request, "policy.path_delete", str(policy_id), f"path_id={path_id}", user_id=user["id"])
-    return RedirectResponse(f"/policies/{policy_id}", status_code=303)
+    return RedirectResponse(
+        f"/policies/{policy_id}?tab=paths&message={quote('Ordner entfernt')}", status_code=303
+    )

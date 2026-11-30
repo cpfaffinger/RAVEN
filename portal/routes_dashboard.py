@@ -229,6 +229,13 @@ def activity_feed(kind: str = "all", limit: int = ACTIVITY_LIMIT) -> list[dict[s
     return entries[:limit]
 
 
+def agent_script_digest() -> str:
+    try:
+        return agent_script_asset()[0]
+    except OSError:
+        return ""
+
+
 def agent_state(client: dict[str, Any], current_script_digest: str) -> dict[str, Any]:
     """Classify how far a source server has been converted to the RAVEN agent.
 
@@ -277,7 +284,7 @@ STATE_VIEWS = {
 STATE_RANKS = {"error": 0, "stale": 1, "unknown": 2}
 
 
-def backup_history(connection: sqlite3.Connection) -> dict[int, list[dict[str, str]]]:
+def backup_history(connection: sqlite3.Connection, client_id: int | None = None) -> dict[int, list[dict[str, str]]]:
     """Tell for every server how each of the last days went, oldest first.
 
     Days before the first reported backup stay blank, and a policy that backs up
@@ -289,7 +296,8 @@ def backup_history(connection: sqlite3.Connection) -> dict[int, list[dict[str, s
     outcomes: dict[int, dict[Any, dict[str, str]]] = {}
     for row in connection.execute(
         "SELECT client_id,event,created_at FROM status_events "
-        "WHERE event IN ('success','failure') AND created_at>=? ORDER BY id", (since,)
+        "WHERE event IN ('success','failure') AND created_at>=? AND (? IS NULL OR client_id=?) ORDER BY id",
+        (since, client_id, client_id),
     ):
         moment = parsed_timestamp(row["created_at"])
         if not moment:
@@ -303,7 +311,8 @@ def backup_history(connection: sqlite3.Connection) -> dict[int, list[dict[str, s
     for row in connection.execute(
         "SELECT c.id,p.interval_hours,(SELECT MIN(e.created_at) FROM status_events e "
         "WHERE e.client_id=c.id AND e.event IN ('success','failure')) AS first_at "
-        "FROM clients c LEFT JOIN backup_policies p ON p.id=c.policy_id"
+        "FROM clients c LEFT JOIN backup_policies p ON p.id=c.policy_id WHERE ? IS NULL OR c.id=?",
+        (client_id, client_id),
     ):
         first = parsed_timestamp(row["first_at"])
         first_day = first.astimezone().date() if first else None
@@ -338,6 +347,13 @@ def first_int(*values: Any) -> int | None:
     return None
 
 
+def backup_volume(result: dict[str, Any], payload: dict[str, Any]) -> int | None:
+    """Size of the last backup: what the checker measured, otherwise what the agent reported."""
+    return first_int(
+        result.get("volume_bytes"), payload.get("protected_logical_bytes"), payload.get("logical_run_bytes")
+    )
+
+
 def server_view(client: dict[str, Any], result: dict[str, Any], script_digest: str) -> dict[str, Any]:
     """Add everything the overview shows about one server."""
     client["account_exists"] = system_account_exists(client["username"])
@@ -354,9 +370,7 @@ def server_view(client: dict[str, Any], result: dict[str, Any], script_digest: s
     client["state"] = {"css": css, "label": label}
     client["result"] = result
     client["last_backup_at"] = result.get("latest") or client["last_event_at"]
-    client["volume_bytes"] = first_int(
-        result.get("volume_bytes"), payload.get("protected_logical_bytes"), payload.get("logical_run_bytes")
-    )
+    client["volume_bytes"] = backup_volume(result, payload)
     client["volume"] = format_size(client["volume_bytes"]) if client["volume_bytes"] is not None else "Noch keine Messung"
     client["volume_source"] = (
         "Vom Checker gemessen" if result.get("volume_bytes") is not None else "Vom Agenten gemeldet"
@@ -418,10 +432,7 @@ def dashboard(
     activity = activity if activity in ACTIVITY_KINDS else "all"
     direction = direction if direction in {"asc", "desc"} else "asc"
     checks = checker_results()
-    try:
-        script_digest = agent_script_asset()[0]
-    except OSError:
-        script_digest = ""
+    script_digest = agent_script_digest()
     with db() as connection:
         rows = connection.execute(
             "SELECT c.*,p.name AS policy_name,p.cleanup_enabled,p.retention_days,p.minimum_snapshots_to_keep "

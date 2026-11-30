@@ -5,7 +5,4 @@
 .snapshot-actions form { display: inline-block; margin: 0 .75rem 0 0; }
 .snapshot-actions button, .snapshot-actions .button { min-height: 34px; padding: 5px 11px; font-size: 13px; }
 .snapshot-actions .button { color: var(--ink); }
-.snapshot-edit { margin-top: 1rem; }
 tr.uncovered td { background: var(--warn-bg); }
-
-.snapshot-facts a:not(.run-dot) { color: var(--accent2); font-weight: 700; text-decoration: none; }

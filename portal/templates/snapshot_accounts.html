@@ -2,35 +2,26 @@
 {% from "snapshot_macros.html" import field_inputs %}
 {% block title %}Profile · Snapshots{% endblock %}
 {% block content %}
-<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/snapshots">Snapshots</a><span class="sep">/</span><span class="current">Profile</span></p><h1>Profile</h1><p class="muted">Ein Profil enthält die API-Daten eines Anbieters. Alle Werte liegen verschlüsselt in SQLite, geheime werden nie wieder angezeigt.</p></div></div>
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/snapshots">Snapshots</a></p><h1>Profile</h1><p class="muted">Ein Profil enthält die API-Daten eines Anbieters. Alles liegt verschlüsselt, Geheimes wird nie wieder angezeigt.</p></div></div>
 {% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
 {% for account in accounts %}<section class="panel" id="profil-{{ account.id }}">
-  <div class="panel-head"><div><p class="eyebrow">{{ account.provider_title }}</p><h2>{{ account.name }}</h2></div><span class="status {{ 'ok' if account.checked_at else 'stale' }}">{{ 'Verbunden' if account.checked_at else 'Ungeprüft' }}</span></div>
-  <div class="storage-facts"><span>Server beim Anbieter<strong>{{ account.instances|length if account.checked_at else '–' }}</strong></span><span>Mit Snapshot<strong>{{ account.target_count }}</strong></span><span>Zuletzt gelesen<strong>{{ account.checked_at|stamp }}</strong></span>{% for field in account.fields if not field.secret %}<span>{{ field.label }}<strong>{{ field.value or '–' }}</strong></span>{% endfor %}</div>
-  <div class="actions">
-    <form method="post" action="/snapshots/accounts/{{ account.id }}/test"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="primary" {% if not account.provider %}disabled{% endif %}>{{ 'Server neu einlesen' if account.checked_at else 'Verbindung prüfen' }}</button></form>
-  </div>
-  <details class="host-key"><summary>Zugangsdaten bearbeiten</summary>
-    <form method="post" action="/snapshots/accounts/{{ account.id }}" class="stack snapshot-edit">
-      <input type="hidden" name="csrf_token" value="{{ csrf }}">
+  <div class="panel-head"><div class="title-line"><h2>{{ account.name }}</h2><span class="status {{ 'ok' if account.checked_at else 'stale' }}">{{ 'Verbunden' if account.checked_at else 'Ungeprüft' }}</span></div><form method="post" action="/snapshots/accounts/{{ account.id }}/test"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="{{ 'secondary' if account.checked_at else 'primary' }}" {% if not account.provider %}disabled{% endif %}>{{ 'Server neu einlesen' if account.checked_at else 'Verbindung prüfen' }}</button></form></div>
+  <section class="facts"><div><span class="fact-label">Anbieter</span><strong>{{ account.provider_title }}</strong></div><div><span class="fact-label">Server beim Anbieter</span><strong>{{ account.instances|length if account.checked_at else '–' }}</strong></div><div><span class="fact-label">Mit Snapshot</span><strong>{{ account.target_count }}</strong></div><div><span class="fact-label">Zuletzt gelesen</span><strong>{{ account.checked_at|ago if account.checked_at else 'noch nie' }}</strong><small>{{ account.checked_at|stamp if account.checked_at }}</small></div>{% for field in account.fields if not field.secret %}<div><span class="fact-label">{{ field.label }}</span><strong>{{ field.value or '–' }}</strong></div>{% endfor %}</section>
+  <details class="more"><summary>Zugangsdaten bearbeiten</summary>
+    <form method="post" action="/snapshots/accounts/{{ account.id }}" class="stack"><input type="hidden" name="csrf_token" value="{{ csrf }}">
       <label>Name<input name="name" value="{{ account.name }}" minlength="3" maxlength="60" required></label>
       {{ field_inputs(account.fields, true) }}
       <div class="actions"><button class="primary">Profil speichern</button></div>
     </form>
   </details>
-  {% if not account.target_count %}<details class="host-key"><summary>Profil entfernen</summary><form method="post" action="/snapshots/accounts/{{ account.id }}/delete" class="actions" data-confirm="Profil „{{ account.name }}“ wirklich entfernen?"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Profil entfernen</button></form></details>{% endif %}
+  {% if not account.target_count %}<details class="more"><summary>Profil entfernen</summary><form method="post" action="/snapshots/accounts/{{ account.id }}/delete" data-confirm="Profil „{{ account.name }}“ wirklich entfernen?"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Profil entfernen</button></form></details>{% endif %}
 </section>{% endfor %}
-{% for provider in providers %}<section class="panel">
-  <div class="panel-head"><div><p class="eyebrow">Neues Profil</p><h2>{{ provider.title }}</h2></div></div>
-  <details class="host-key" {% if not accounts %}open{% endif %}><summary>{{ provider.title }}-Profil anlegen</summary>
-    <p class="muted">{{ provider.help }}{% if provider.console_url %} <a href="{{ provider.console_url }}" target="_blank" rel="noopener noreferrer">Panel öffnen</a>{% endif %}</p>
-    <form method="post" action="/snapshots/accounts" class="stack snapshot-edit">
-      <input type="hidden" name="csrf_token" value="{{ csrf }}">
-      <input type="hidden" name="provider" value="{{ provider.key }}">
-      <label>Name<small>Frei wählbar, unterscheidet mehrere Profile desselben Anbieters</small><input name="name" value="{{ provider.title }}" minlength="3" maxlength="60" required></label>
-      {{ field_inputs(provider.fields, false) }}
-      <div class="actions"><button class="primary">Profil anlegen</button></div>
-    </form>
-  </details>
-</section>{% endfor %}
+{% for provider in providers %}<details class="panel disclosure" {% if not accounts %}open{% endif %}><summary>{{ provider.title }}-Profil anlegen</summary>
+  <p class="muted">{{ provider.help }}{% if provider.console_url %} <a href="{{ provider.console_url }}" target="_blank" rel="noopener noreferrer">Panel öffnen</a>{% endif %}</p>
+  <form method="post" action="/snapshots/accounts" class="stack"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="provider" value="{{ provider.key }}">
+    <label>Name<small>Frei wählbar, unterscheidet mehrere Profile desselben Anbieters</small><input name="name" value="{{ provider.title }}" minlength="3" maxlength="60" required></label>
+    {{ field_inputs(provider.fields, false) }}
+    <div class="actions"><button class="primary">Profil anlegen</button></div>
+  </form>
+</details>{% endfor %}
 {% endblock %}

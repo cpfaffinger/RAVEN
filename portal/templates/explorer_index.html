@@ -1,11 +1,13 @@
 {% extends "base.html" %}
+{% from "macros.html" import icon %}
 {% block title %}Backup Explorer · RAVEN{% endblock %}
 {% block content %}
-<div class="page-head"><div><h1>Backup Explorer</h1><p class="muted">Vorhandene Sicherungen read-only durchsuchen und einzelne Dateien herunterladen.</p></div></div>
+<div class="page-head"><div><h1>Backup Explorer</h1><p class="muted">Sicherungen durchsuchen und einzelne Dateien herunterladen. Verändert nichts.</p></div></div>
 <section class="panel">
-  <div class="panel-head"><h2>Quellserver</h2><span class="muted">Nur für Administratoren</span></div>
-  <div class="explorer-servers">
-    {% for client in clients %}<a href="/clients/{{ client.id }}/explorer"><span><strong>{{ client.slug }}</strong><small>{{ client.username }}</small></span><span class="muted">{{ client.home_path }}</span></a>{% else %}<p class="empty">Keine Server vorhanden.</p>{% endfor %}
-  </div>
+  <div class="list-toolbar"><label class="list-search" data-list-search hidden><input type="search" placeholder="Server suchen" aria-label="Server suchen" autocomplete="off"></label></div>
+  <div class="table-wrap server-list"><table class="server-table"><thead><tr><th>Server</th><th>Letztes Backup</th><th class="col-storage">Belegt am Ziel</th><th class="col-policy">Ablage</th><th class="col-actions"></th></tr></thead><tbody>
+  {% for client in clients %}<tr data-search="{{ (client.slug ~ ' ' ~ (client.source_hostname or '') ~ ' ' ~ client.username)|lower }}"><td><a class="row-link" href="/clients/{{ client.id }}/explorer">{{ client.slug }}</a><small>{{ client.source_hostname or client.username }}</small></td><td><span title="{{ client.last_success_at|stamp }}">{{ client.last_success_at|ago if client.last_success_at else 'noch keines' }}</span></td><td class="col-storage">{{ client.storage_bytes|size }}</td><td class="col-policy"><code>{{ client.home_path }}</code></td><td class="col-actions"><span>{{ icon('chevron') }}</span></td></tr>{% else %}<tr><td colspan="5" class="empty">Keine Server vorhanden.</td></tr>{% endfor %}
+  {% if clients %}<tr data-search-empty hidden><td colspan="5" class="empty">Kein Server passt zur Suche.</td></tr>{% endif %}
+  </tbody></table></div>
 </section>
 {% endblock %}

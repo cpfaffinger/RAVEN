@@ -1,11 +1,9 @@
 {% extends "base.html" %}
 {% block title %}Snapshot-Lauf #{{ run.id }} · RAVEN{% endblock %}
 {% block content %}
-<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/snapshots">Snapshots</a><span class="sep">/</span><a href="/snapshots/targets/{{ run.target_id }}">{{ run.target_name }}</a><span class="sep">/</span><span class="current">Lauf #{{ run.id }}</span></p><h1>{{ run.target_name }}</h1><p class="muted">{{ run.instance_label }} · {{ run.requested_at|stamp }} · {{ run.requested_by_name or 'Zeitplan' }}</p></div></div>
-<section class="panel" data-live-source="/snapshots/runs/{{ run.id }}/output">
-  <div class="panel-head"><div><p class="eyebrow">{{ provider_title }} · {{ run.account_name }}</p><h2>Ablauf</h2></div><span class="status live-status {{ run.status }}">{{ run.status|status_label }}</span></div>
-  <dl><dt>Gestartet</dt><dd>{{ run.started_at|stamp }}</dd><dt>Beendet</dt><dd>{{ run.finished_at|stamp }}</dd><dt>Ergebnis</dt><dd>{{ run.summary or '–' }}</dd></dl>
-  <pre class="agent-log live-output">{{ run.output or 'Noch keine Ausgabe.' }}</pre>
-  <span class="muted live-note">{% if run.status in ['queued', 'running'] %}Live · aktualisiert alle 3 Sekunden{% else %}Abgeschlossener Lauf{% endif %}</span>
-</section>
+<div data-live-source="/snapshots/runs/{{ run.id }}/output">
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/snapshots">Snapshots</a><span class="sep">/</span><a href="/snapshots/targets/{{ run.target_id }}">{{ run.target_name }}</a></p><div class="title-line"><h1>Lauf #{{ run.id }}</h1><span class="status live-status {{ run.status }}">{{ run.status|status_label }}</span></div>{% if run.summary %}<p class="muted">{{ run.summary }}</p>{% endif %}</div></div>
+<section class="facts"><div><span class="fact-label">Server</span><strong>{{ run.target_name }}</strong><small>{{ run.instance_label }}</small></div><div><span class="fact-label">Profil</span><strong>{{ run.account_name }}</strong><small>{{ provider_title }}</small></div><div><span class="fact-label">Auslöser</span><strong>{{ run.requested_by_name or 'Zeitplan' }}</strong></div><div><span class="fact-label">Gestartet</span><strong>{{ run.started_at|stamp }}</strong></div><div><span class="fact-label">Beendet</span><strong>{{ run.finished_at|stamp }}</strong></div></section>
+<section class="panel output-panel"><div class="panel-head"><h2>Ablauf</h2><span class="muted live-note">{% if run.status in ['queued', 'running'] %}Live · aktualisiert alle 3 Sekunden{% else %}Abgeschlossener Lauf{% endif %}</span></div><pre class="live-output">{{ run.output or 'Noch keine Ausgabe.' }}</pre></section>
+</div>
 {% endblock %}

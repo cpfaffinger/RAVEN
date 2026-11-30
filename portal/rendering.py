@@ -21,6 +21,29 @@ templates.env.filters["stamp"] = format_stamp
 templates.env.filters["ago"] = lambda value: age_text(hours_since(value)) or "–"
 templates.env.filters["size"] = lambda value: format_size(value) if value is not None else "–"
 
+def duration_label(seconds: Any) -> str:
+    try:
+        total = int(float(seconds))
+    except (TypeError, ValueError):
+        return "–"
+    if total < 60:
+        return f"{total} s"
+    if total < 3600:
+        return f"{total // 60} min {total % 60} s"
+    return f"{total // 3600} h {total % 3600 // 60} min"
+
+
+templates.env.filters["duration"] = duration_label
+
+
+def page_tab(request: Request, keys: list[str]) -> str:
+    """The tab the address asks for; the first one when it names none of them."""
+    wanted = request.query_params.get("tab", "")
+    return wanted if wanted in keys else keys[0]
+
+
+templates.env.globals["page_tab"] = page_tab
+
 STATUS_LABELS = {
     "active": "Aktiv", "api_error": "API-Fehler", "claimed": "Übernommen", "cleaned": "Aufgeräumt",
     "cleanup_error": "Aufräumen fehlgeschlagen", "cleanup_required": "Aufräumen nötig",
@@ -28,7 +51,7 @@ STATUS_LABELS = {
     "failed": "Fehlgeschlagen", "failure": "Fehlgeschlagen", "heartbeat": "Lebenszeichen",
     "interrupted": "Abgebrochen", "ok": "Aktuell", "problems": "Mit Befund", "propagated": "Verteilt",
     "queued": "Wartet", "running": "Läuft", "satisfied": "Erledigt", "skipped": "Übersprungen",
-    "stale": "Überfällig", "started": "Gestartet", "success": "Erfolgreich", "timeout": "Zeit abgelaufen",
+    "stale": "Überfällig", "started": "Gestartet", "success": "Erfolgreich", "test": "Probelauf", "timeout": "Zeit abgelaufen",
     "unknown": "Unbekannt", "waiting_dns": "Wartet auf DNS",
 }
 

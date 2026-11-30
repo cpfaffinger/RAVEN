@@ -1,28 +1,29 @@
 {% extends "base.html" %}
-{% from "snapshot_macros.html" import history, runs_table, time_fields %}
+{% from "macros.html" import tabs %}
+{% from "forms.html" import clock, option %}
+{% from "snapshot_macros.html" import history, runs_table %}
 {% block title %}{{ target.name }} · Snapshots{% endblock %}
 {% block content %}
-<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/snapshots">Snapshots</a><span class="sep">/</span><span class="current">{{ target.name }}</span></p><h1>{{ target.name }}</h1><p class="muted">{{ target.instance_label }}</p></div><div class="page-actions"><span class="status {{ target.state.css }}">{{ target.state.label }}</span></div></div>
+{% set tab = page_tab(request, ['overview', 'settings']) %}
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/snapshots">Snapshots</a></p><div class="title-line"><h1>{{ target.name }}</h1><span class="status {{ target.state.css }}">{{ target.state.label }}</span></div><p class="muted">{{ target.instance_label }}</p></div><div class="page-actions">{% if target.busy and runs %}<a class="secondary button" href="/snapshots/runs/{{ runs[0].id }}">Lauf #{{ runs[0].id }} verfolgen</a>{% endif %}<form method="post" action="/snapshots/targets/{{ target.id }}/run"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="primary" title="Legt einen neuen Snapshot an und entfernt danach den vorherigen" {% if target.busy %}disabled{% endif %}>Snapshot anlegen</button></form></div></div>
 {% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
 {% if target.state.hint %}<div class="alert {{ 'error' if target.state.css == 'error' else 'warning' }}">{{ target.state.hint }}</div>{% endif %}
-<section class="panel control-panel">
-  <div><p class="eyebrow">Snapshot</p><h2>Jetzt anlegen</h2><p class="muted">Legt einen neuen Snapshot an und entfernt danach den vorherigen RAVEN-Snapshot. Der Zeitplan bleibt davon unberührt.</p></div>
-  <div class="control-facts"><span>Letzter Snapshot<strong>{{ target.last_success_age or 'noch keiner' }}</strong></span><span>Nächster Lauf<strong>{{ (target.next_run_at|stamp) if target.enabled else 'Pausiert' }}</strong></span>{% if target.busy and runs %}<span>Aktiver Lauf<strong><a href="/snapshots/runs/{{ runs[0].id }}">#{{ runs[0].id }} verfolgen</a></strong></span>{% endif %}</div>
-  <form method="post" action="/snapshots/targets/{{ target.id }}/run"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="primary" {% if target.busy %}disabled{% endif %}>Snapshot anlegen</button></form>
-</section>
-<section class="detail-grid">
-  <article class="panel"><div class="panel-head"><h2>Server</h2></div>
-    <dl class="snapshot-facts"><dt>Profil</dt><dd><a href="/snapshots/accounts#profil-{{ target.account_id }}">{{ target.account_name }}</a></dd><dt>Anbieter</dt><dd>{{ target.provider_title }}</dd><dt>Instanz-ID</dt><dd><code>{{ target.instance_ref }}</code></dd><dt>Snapshot</dt><dd>{% if target.snapshot_name %}<code>{{ target.snapshot_name }}</code>{% else %}–{% endif %}</dd><dt>Letzter Erfolg</dt><dd>{{ target.last_success_at|stamp }}</dd><dt>Letzter Lauf</dt><dd>{{ target.last_run_at|stamp }}</dd><dt>Ergebnis</dt><dd>{{ target.last_message or '–' }}</dd><dt>Verlauf</dt><dd>{{ history(target.history) }}</dd><dt>Checker</dt><dd><code>SNAPSHOT_{{ target.name }}</code></dd></dl>
-  </article>
-  <article class="panel"><div class="panel-head"><h2>Zeitplan</h2><span class="muted">{{ 'täglich ' ~ target.schedule if target.enabled else 'pausiert' }}</span></div>
-    <form method="post" action="/snapshots/targets/{{ target.id }}" class="stack">
-      <input type="hidden" name="csrf_token" value="{{ csrf }}">
-      {{ time_fields(target.schedule_hour, target.schedule_minute) }}
-      <label class="inline-check"><input type="checkbox" name="enabled" {% if target.enabled %}checked{% endif %}> Täglicher Snapshot aktiv</label>
-      <div class="actions"><button class="primary">Zeitplan speichern</button></div>
-    </form>
-  </article>
+{{ tabs(tab, [('overview', 'Übersicht'), ('settings', 'Einstellungen')]) }}
+
+{% if tab == 'overview' %}
+<section class="facts">
+  <div><span class="fact-label">Letzter Snapshot</span><strong>{{ target.last_success_age or 'noch keiner' }}</strong><small>{{ target.last_success_at|stamp if target.last_success_at }}</small></div>
+  <div><span class="fact-label">Beim Anbieter</span><strong class="fact-code">{{ target.snapshot_name or '–' }}</strong></div>
+  <div><span class="fact-label">Nächster Lauf</span><strong>{{ (target.next_run_at|stamp) if target.enabled else 'Pausiert' }}</strong><small>täglich {{ target.schedule }}</small></div>
+  <div><span class="fact-label">Profil</span><strong><a href="/snapshots/accounts#profil-{{ target.account_id }}">{{ target.account_name }}</a></strong><small>{{ target.provider_title }}, Instanz {{ target.instance_ref }}</small></div>
+  <div><span class="fact-label">Letzte Läufe</span>{{ history(target.history) }}</div>
 </section>
 <section class="panel"><div class="panel-head"><h2>Läufe</h2><span class="muted">Letzte 30</span></div>{{ runs_table(runs, false) }}</section>
-<section class="panel danger-zone"><div><p class="eyebrow">Gefahrenbereich</p><h2>Server aus den Snapshots entfernen</h2><p class="muted">Entfernt Zeitplan und Laufhistorie aus dem Portal. Vorhandene Snapshots bleiben beim Anbieter bestehen.</p></div><form method="post" action="/snapshots/targets/{{ target.id }}/delete" data-confirm="„{{ target.name }}“ wirklich aus den Snapshots entfernen?"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Entfernen</button></form></section>
+
+{% else %}
+<section class="panel settings">
+  <form method="post" action="/snapshots/targets/{{ target.id }}" class="setting"><input type="hidden" name="csrf_token" value="{{ csrf }}"><div><h2>Zeitplan</h2><p class="muted">Täglich, Ortszeit des Portals. Der Checker meldet diesen Server als <code>SNAPSHOT_{{ target.name }}</code>.</p></div><div class="setting-body"><div class="options">{{ option('enabled', 'Täglich einen Snapshot anlegen', target.enabled) }}</div><label>Uhrzeit<small>Stunde und Minute</small>{{ clock(target.schedule_hour, target.schedule_minute) }}</label><div class="actions"><button class="primary">Zeitplan speichern</button></div></div></form>
+  <div class="setting danger-row"><div><h2>Server entfernen</h2><p class="muted">Löscht Zeitplan und Laufhistorie. Vorhandene Snapshots bleiben beim Anbieter.</p></div><div class="setting-body"><form method="post" action="/snapshots/targets/{{ target.id }}/delete" data-confirm="„{{ target.name }}“ wirklich aus den Snapshots entfernen?"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Aus den Snapshots entfernen</button></form></div></div>
+</section>
+{% endif %}
 {% endblock %}

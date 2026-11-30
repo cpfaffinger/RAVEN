@@ -31,7 +31,8 @@ MAX_AGE_HOURS = 36
 
 
 def redirect(message: str, path: str = "/snapshots") -> RedirectResponse:
-    return RedirectResponse(f"{path}?message={quote(message)}", status_code=303)
+    separator = "&" if "?" in path else "?"
+    return RedirectResponse(f"{path}{separator}message={quote(message)}", status_code=303)
 
 
 def duration_text(run: sqlite3.Row) -> str:
@@ -390,7 +391,7 @@ def snapshot_target_update(
             (hour, minute, bool(enabled), next_snapshot_slot(hour, minute), user["id"], now_iso(), target_id),
         )
     audit(request, "snapshot.update", str(target["name"]), f"{hour:02d}:{minute:02d}", user_id=user["id"])
-    return redirect("Zeitplan gespeichert", f"/snapshots/targets/{target_id}")
+    return redirect("Zeitplan gespeichert", f"/snapshots/targets/{target_id}?tab=settings")
 
 
 @router.post("/snapshots/targets/{target_id}/run")

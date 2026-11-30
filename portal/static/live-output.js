@@ -42,6 +42,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (note) note.textContent = message;
   };
 
+  if (badge && !badge.matches(".queued, .running")) return;
   poll();
   timer = window.setInterval(poll, 3000);
 });

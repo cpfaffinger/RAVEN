@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime
+from urllib.parse import quote
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -95,6 +96,7 @@ def checker_page(request: Request):
         "script_path": str(CHECKER_SCRIPT),
         "config_path": str(CHECKER_CONFIG_PATH),
         "cleanup": checker_cleanup_configuration(),
+        "message": request.query_params.get("message", ""),
     })
 
 
@@ -135,7 +137,9 @@ def checker_settings_update(
         f"unchanged_alarm={bool(alarm_on_unchanged)}, reminder={reminder_hours}",
         user_id=user["id"],
     )
-    return RedirectResponse("/checker", status_code=303)
+    return RedirectResponse(
+        f"/checker?tab=settings&message={quote('Checker-Einstellungen gespeichert')}", status_code=303
+    )
 
 
 @router.post("/checker/run")

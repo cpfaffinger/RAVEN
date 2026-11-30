@@ -66,8 +66,6 @@ code { font-size: .93em; }
 .panel-head h2 { margin: 0; }
 .page-head { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; }
 .page-head p { margin: 4px 0 0; }
-.detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(330px, 100%), 1fr)); align-items: start; gap: 18px; margin-bottom: 18px; }
-.detail-grid .panel { margin: 0; min-width: 0; }
 
 /* Key figures share one strip; only a figure that needs attention takes a colour. */
 .metrics { display: flex; flex-wrap: wrap; margin-bottom: 18px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--line-soft); gap: 1px; overflow: hidden; }
@@ -86,8 +84,8 @@ th:last-child, td:last-child { padding-right: var(--pad); }
 thead th { padding-block: 8px; border-top-color: var(--line); color: var(--muted); font-size: 12.5px; font-weight: 500; white-space: nowrap; }
 tbody tr:hover { background: var(--subtle); }
 td strong { font-weight: 600; }
-td strong, td small, .user-row small { display: block; }
-td small, .user-row small { margin-top: 1px; color: var(--muted); font-size: 12.5px; }
+td strong, td small { display: block; }
+td small { margin-top: 1px; color: var(--muted); font-size: 12.5px; }
 td a { color: var(--accent2); font-weight: 600; text-decoration: none; }
 td a:hover { text-decoration: underline; }
 .empty { padding: 36px; color: var(--muted); text-align: center; }
@@ -155,16 +153,6 @@ dl + form { margin-top: 16px; }
 .disclosure > summary::before { content: "+"; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: var(--accent-bg); font-size: 16px; line-height: 1; }
 .disclosure[open] > summary { margin-bottom: 18px; }
 .disclosure[open] > summary::before { content: "–"; }
-
-.folded-section { margin-bottom: 18px; }
-.folded-section > summary { padding: 14px var(--pad); border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
-
-.users-grid { align-items: start; }
-.user-row { display: grid; gap: 12px; padding: 16px 0; border-top: 1px solid var(--line-soft); }
-.user-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.user-actions form { margin: 0; }
-.password-form { display: flex; flex: 1; gap: 8px; }
-.password-form input { min-width: 160px; }
 
 @media (max-width: 850px) {
   .form-grid { grid-template-columns: minmax(0, 1fr); }

@@ -142,7 +142,7 @@ class OverviewTests(PortalTestCase):
         self.assertEqual(self.order("?show=error"), ["alpha"])
         page = self.admin.get("/").text
         self.assertIn("Systemkonto fehlt", page)
-        self.assertIn(f"/clients/{alpha.id}#entfernen", page)
+        self.assertIn(f"/clients/{alpha.id}?tab=settings#entfernen", page)
         self.assertNotIn("#entfernen", self.session("viewer").get("/").text)
 
     def test_an_agent_report_alone_is_not_a_checked_backup(self):

@@ -8,6 +8,11 @@
 <span class="run-history" role="img" aria-label="{{ entries|selectattr('state', 'equalto', 'success')|list|length }} von {{ entries|rejectattr('state', 'in', ['none', 'idle', 'pending'])|list|length }} Tagen gesichert">{% for entry in entries %}<span class="run-dot {{ entry.state }}" title="{{ entry.title }}"></span>{% endfor %}</span>
 {%- endmacro %}
 
+{# Every entry is (key, label) or (key, label, count). #}
+{% macro tabs(current, items) -%}
+<nav class="page-tabs" aria-label="Bereiche der Seite">{% for item in items %}<a{% if item[0] == current %} class="active" aria-current="page"{% endif %} href="?tab={{ item[0] }}">{{ item[1] }}{% if item|length > 2 %} <b>{{ item[2] }}</b>{% endif %}</a>{% endfor %}</nav>
+{%- endmacro %}
+
 {% macro icon(name) -%}
 <svg class="icon icon-{{ name }}" viewBox="0 0 24 24" aria-hidden="true">
 {%- if name == 'servers' %}<rect x="4" y="4" width="16" height="7" rx="1.5"/><rect x="4" y="13" width="16" height="7" rx="1.5"/><path d="M8 7.5h.01M8 16.5h.01"/>
@@ -23,6 +28,9 @@
 {%- elif name == 'users' %}<circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.5 2.7-6 6-6s6 2.5 6 6M16 5a3.5 3.5 0 0 1 0 6.5M17.5 14.5c2.1.8 3.5 2.8 3.5 5.5"/>
 {%- elif name == 'manual' %}<path d="M5 4h6a2 2 0 0 1 2 2v14a2 2 0 0 0-2-2H5zM21 4h-6a2 2 0 0 0-2 2v14a2 2 0 0 1 2-2h6z"/>
 {%- elif name == 'account' %}<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/>
+{%- elif name == 'file' %}<path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M14 3v5h5"/>
+{%- elif name == 'archive' %}<rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4"/>
+{%- elif name == 'download' %}<path d="M12 4v11M7.5 11 12 15.5 16.5 11M5 20h14"/>
 {%- elif name == 'chevron' %}<path d="m9 5 7 7-7 7"/>{% endif -%}
 </svg>
 {%- endmacro %}

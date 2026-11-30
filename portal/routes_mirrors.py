@@ -140,7 +140,7 @@ def mirror_create(
         raise HTTPException(409, "Ein Spiegelziel mit diesem Namen existiert bereits")
     audit(request, "mirror.create", name, f"host={values['host']}", user_id=user["id"])
     return RedirectResponse(
-        f"/mirrors/{target_id}?message={quote('Spiegelziel angelegt; jetzt den Hostschlüssel abrufen')}",
+        f"/mirrors/{target_id}?tab=settings&message={quote('Spiegelziel angelegt; jetzt den Hostschlüssel abrufen')}",
         status_code=303,
     )
 
@@ -237,7 +237,7 @@ def mirror_update(
     message = "Spiegelziel gespeichert"
     if address_changed:
         message += "; die Adresse hat sich geändert, bitte den Hostschlüssel neu abrufen"
-    return RedirectResponse(f"/mirrors/{target_id}?message={quote(message)}", status_code=303)
+    return RedirectResponse(f"/mirrors/{target_id}?tab=settings&message={quote(message)}", status_code=303)
 
 
 @router.post("/mirrors/{target_id}/host-key")
@@ -269,7 +269,7 @@ def mirror_host_key(request: Request, target_id: int, csrf_token: str = Form(...
     fingerprints = " · ".join(line.split()[1] + " " + line.split()[2][:24] for line in host_key.splitlines())
     audit(request, "mirror.host_key", str(target["name"]), fingerprints[:200], user_id=user["id"])
     return RedirectResponse(
-        f"/mirrors/{target_id}?message={quote('Hostschlüssel übernommen: ' + fingerprints[:120])}",
+        f"/mirrors/{target_id}?tab=settings&message={quote('Hostschlüssel übernommen: ' + fingerprints[:120])}",
         status_code=303,
     )
 

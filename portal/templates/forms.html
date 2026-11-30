@@ -1,0 +1,70 @@
+{# Fields that the form for a new record and the one for an existing record share. #}
+{% macro clock(hour, minute, hour_name='schedule_hour', minute_name='schedule_minute') -%}
+<span class="time-inputs"><input type="number" name="{{ hour_name }}" min="0" max="23" value="{{ hour }}" required aria-label="Stunde"><input type="number" name="{{ minute_name }}" min="0" max="59" value="{{ minute }}" required aria-label="Minute"></span>
+{%- endmacro %}
+
+{% macro interval_select(choices, current, name='interval_hours') -%}
+<select name="{{ name }}">{% for choice in choices %}<option value="{{ choice }}" {% if choice == current %}selected{% endif %}>{% if choice < 24 %}alle {{ choice }} Stunden{% elif choice == 24 %}täglich{% else %}alle {{ (choice / 24)|int }} Tage{% endif %}</option>{% endfor %}</select>
+{%- endmacro %}
+
+{% macro option(name, label, checked, hint='') -%}
+<label><input type="checkbox" name="{{ name }}" {% if checked %}checked{% endif %}><span>{{ label }}</span>{% if hint %}<small>{{ hint }}</small>{% endif %}</label>
+{%- endmacro %}
+
+{% macro policy_fields(policy, choices, cleanup) -%}
+<div class="setting"><div><h2>Bezeichnung</h2></div><div class="setting-body">
+  <label>Name<input name="name" value="{{ policy.name }}" minlength="3" maxlength="80" required placeholder="Webserver Standard"></label>
+  <label>Beschreibung<input name="description" value="{{ policy.description }}" maxlength="1000" placeholder="Zweck und Aufbewahrungsmodell"></label>
+</div></div>
+<div class="setting"><div><h2>Zeitplan</h2><p class="muted">Gilt für alle zugewiesenen Server. Der Agent holt ihn bei jedem Abruf frisch und lehnt ein Backup ab, solange das Intervall noch nicht abgelaufen ist.</p></div><div class="setting-body">
+  <div class="form-grid">
+    <label>Wunschzeit<small>Stunde und Minute</small>{{ clock(policy.schedule_hour, policy.schedule_minute) }}</label>
+    <label>Intervall<small>Abstand zwischen zwei Backups</small>{{ interval_select(choices, policy.interval_hours) }}</label>
+    <label>Zufälliger Versatz<small>± Minuten, damit nicht alle zugleich starten</small><input type="number" name="start_offset_minutes" min="0" max="120" value="{{ policy.start_offset_minutes }}" required></label>
+  </div>
+</div></div>
+<div class="setting"><div><h2>Aufbewahrung</h2><p class="muted">Entfernt nur vollständige datierte Backup-Ordner, die älter als die Frist sind. <code>current/</code> bleibt immer erhalten.</p></div><div class="setting-body">
+  <div class="options">{{ option('cleanup_enabled', 'Automatisch aufräumen', policy.cleanup_enabled, 'Läuft um %02d:00; entfernt auch unvollständige Läufe nach %s Stunden und Legacy-Dateien nach %s Tagen'|format(cleanup.run_hour, cleanup.incomplete_snapshot_retention_hours, cleanup.legacy_file_retention_days)) }}</div>
+  <div class="form-grid">
+    <label>Frist in Tagen<small>Alter ab Abschlussmarkierung</small><input type="number" name="retention_days" min="1" max="3650" value="{{ policy.retention_days }}" required></label>
+    <label>Mindestens behaltene Stände<small>Unabhängig vom Alter</small><input type="number" name="minimum_snapshots_to_keep" min="1" max="100" value="{{ policy.minimum_snapshots_to_keep }}" required></label>
+  </div>
+</div></div>
+<div class="setting"><div><h2>Datenbanken und System</h2><p class="muted">Der Agent findet MariaDB, lokale PostgreSQL-Cluster und PostgreSQL-Container selbst. Server ohne sie bleiben unberührt.</p></div><div class="setting-body options">
+  {{ option('mariadb_databases_enabled', 'MariaDB-Datenbanken', policy.mariadb_databases_enabled, 'Schemas, Trigger, Routinen, Events und Nutzdaten') }}
+  {{ option('mariadb_users_enabled', 'MariaDB-Benutzer und Rechte', policy.mariadb_users_enabled, 'CREATE USER- und GRANT-Anweisungen') }}
+  {{ option('postgresql_databases_enabled', 'PostgreSQL-Datenbanken', policy.postgresql_databases_enabled, 'Konsistenter pg_dump jeder Datenbank, je Instanz getrennt') }}
+  {{ option('postgresql_roles_enabled', 'PostgreSQL-Rollen und Rechte', policy.postgresql_roles_enabled, 'Rollen, Mitgliedschaften und Tablespaces') }}
+  {{ option('crontab_enabled', 'Crontab von root', policy.crontab_enabled, 'Ausgabe von crontab -l') }}
+</div></div>
+<div class="setting"><div><h2>Mail</h2><p class="muted">Empfänger sind die Portal-Benutzer mit aktivierter Mailoption. Ohne SMTP versendet der Agent nichts.</p></div><div class="setting-body options">
+  {{ option('mail_on_success', 'Bei erfolgreichem Backup', policy.mail_on_success, 'Abschlussbericht mit Volumen und Dauer') }}
+  {{ option('mail_on_failure', 'Bei fehlgeschlagenem Backup', policy.mail_on_failure, 'Phase, Fehlerklasse und Meldung') }}
+  {{ option('mail_on_skipped', 'Bei abgelehntem Backup', policy.mail_on_skipped, 'Das Intervall war noch nicht abgelaufen') }}
+</div></div>
+{%- endmacro %}
+
+{% macro mirror_fields(target, strategies, max_days, presets=none) -%}
+<div class="setting"><div><h2>Verbindung</h2><p class="muted">Der private Schlüssel wird verschlüsselt gespeichert und nie wieder angezeigt.{% if target.id %} Eine neue Adresse verwirft den gepinnten Hostschlüssel.{% endif %}</p></div><div class="setting-body">
+  <label>Name<input name="name" value="{{ target.name }}" minlength="3" maxlength="60" required placeholder="Mirror 30 Tage"></label>
+  <div class="form-grid">
+    <label>Hostname<input name="host" value="{{ target.host }}" required maxlength="253" placeholder="mirror.example.com"></label>
+    <label>SSH-Port<input type="number" name="ssh_port" min="1" max="65535" value="{{ target.ssh_port }}" required></label>
+    <label>Benutzer<input name="username" value="{{ target.username }}" required pattern="[a-z_][a-z0-9_-]{0,31}" placeholder="raven"></label>
+    <label>Zielpfad<input name="remote_path" value="{{ target.remote_path }}" required placeholder="/srv/raven-mirror"></label>
+  </div>
+  <label>{{ 'Neuer privater SSH-Schlüssel' if target.id else 'Privater SSH-Schlüssel' }}<small>{{ 'Leer lassen, um den gespeicherten Schlüssel beizubehalten' if target.id else 'OpenSSH-Format' }}</small><textarea name="private_key" rows="4" {% if not target.id %}required{% endif %} placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></label>
+</div></div>
+<div class="setting"><div><h2>Was gespiegelt wird</h2><p class="muted"><strong>Neuester Stand je Host</strong> hält nur den letzten vollständigen Lauf. Nur geänderte Dateien werden übertragen, der alte Stand wird erst danach gelöscht.</p><p class="muted"><strong>Gesamter Bestand</strong> spiegelt alles und kann eine eigene Historie aufbauen.</p></div><div class="setting-body">
+  <label>Strategie<select name="strategy">{% for key, label in strategies.items() %}<option value="{{ key }}"{% if key == target.strategy %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+  <label>rsync-Optionen<small>Nur Übertragungsoptionen wie --bwlimit= oder --exclude=; Quelle, Ziel und Transport setzt RAVEN</small><input name="rsync_options" value="{{ target.rsync_options }}" maxlength="500" required{% if presets %} list="rsync-presets"{% endif %}>{% if presets %}<datalist id="rsync-presets"><option value="{{ presets[0] }}">Exakte Kopie</option><option value="{{ presets[1] }}">Längere Historie</option></datalist>{% endif %}</label>
+  <details class="more"><summary>Drei Betriebsmuster für den gesamten Bestand</summary><ul class="plain-list"><li><strong>Zweite Kopie:</strong> <code>-a --delete --stats</code> mit kurzem Intervall. Die Historie entspricht der des Zielservers.</li><li><strong>Zeitversetzt:</strong> dieselben Optionen mit langem Intervall. Hält Stände, die der Zielserver längst rotiert hat, und verzögert Schaden um bis zu ein Intervall. Beim nächsten Lauf verschwinden die alten Stände.</li><li><strong>Durchgehend:</strong> zusätzlich <code>--filter='P backup_*/[0-9]*'</code> und eine Aufbewahrung. Laufordner bleiben trotz <code>--delete</code> erhalten, <code>current</code> folgt exakt.</li></ul></details>
+</div></div>
+<div class="setting"><div><h2>Zeitplan und Aufbewahrung</h2><p class="muted">Die Aufbewahrung wirkt nur beim gesamten Bestand.</p></div><div class="setting-body">
+  <div class="form-grid">
+    <label>Intervall<small>Höchstens {{ max_days }} Tage</small><span class="interval-input"><input type="number" name="interval_value" min="1" max="{{ max_days * 24 }}" value="{{ target.interval_value }}" required aria-label="Anzahl"><select name="interval_unit" aria-label="Einheit"><option value="hours"{% if target.interval_unit == 'hours' %} selected{% endif %}>Stunden</option><option value="days"{% if target.interval_unit == 'days' %} selected{% endif %}>Tage</option></select></span></label>
+    <label>Aufbewahrung in Tagen<small>0 lässt alles liegen</small><input type="number" name="retention_days" min="0" max="3650" value="{{ target.retention_days }}" required></label>
+  </div>
+  <div class="options">{{ option('enabled', 'Automatisch replizieren', target.enabled) }}</div>
+</div></div>
+{%- endmacro %}

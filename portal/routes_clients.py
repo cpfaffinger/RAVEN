@@ -19,10 +19,11 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from core import (
     HOME_ROOT, HOST_RE, USERNAME_RE, application_settings, client_already_deployed, db,
     decrypt_deployment_token, encrypt_deployment_token, format_size, now_iso, now_ts,
-    parsed_timestamp, system_account_exists, token_hash,
+    system_account_exists, token_hash,
 )
 from auth import audit, require_user, verify_csrf
 from rendering import checker_results, policy_mail_summary, render
+from routes_dashboard import agent_script_digest, agent_state, backup_history, backup_volume
 from workers import client_schedule_state, policy_payload
 
 
@@ -150,7 +151,7 @@ def client_detail(request: Request, client_id: int):
             (client_id,),
         ).fetchall()
         run_log_rows = connection.execute(
-            "SELECT id,run_id,status,source_hostname,phase,finished_at,log_level,log_bytes,truncated,received_at "
+            "SELECT id,command_id,run_id,status,source_hostname,phase,finished_at,log_level,log_bytes,truncated,received_at "
             "FROM backup_run_logs WHERE client_id=? ORDER BY id DESC LIMIT 20",
             (client_id,),
         ).fetchall()
@@ -174,13 +175,16 @@ def client_detail(request: Request, client_id: int):
         if not client:
             raise HTTPException(404)
         schedule_state = client_schedule_state(connection, client)
+        history = backup_history(connection, client_id)[client_id]
     result = checker_results().get(client["username"], {}).get("result", {})
     try:
         agent_payload = json.loads(client["last_payload"] or "{}")
     except (TypeError, json.JSONDecodeError):
         agent_payload = {}
-    last_poll = parsed_timestamp(client["last_poll_at"])
-    agent_online = bool(last_poll and (datetime.now().astimezone() - last_poll).total_seconds() <= 180)
+    # Older agents reported no command, so their log is found through the run it belongs to.
+    log_by_command = {item["command_id"]: item["id"] for item in run_logs if item["command_id"]}
+    log_by_run = {item["run_id"]: item["id"] for item in run_logs if item["run_id"]}
+    volume = backup_volume(result, agent_payload)
     backup_running = bool(active_command and active_command["status"] in {"claimed", "running"}) or client["last_event"] == "started"
     return render(
         request,
@@ -190,13 +194,18 @@ def client_detail(request: Request, client_id: int):
             "events": events,
             "result": result,
             "agent_payload": agent_payload,
-            "agent_volume": format_size(agent_payload.get("logical_run_bytes")),
+            "history": history,
+            "agent": agent_state(dict(client), agent_script_digest()),
+            "last_backup_at": result.get("latest") or client["last_success_at"],
+            "volume": format_size(volume) if volume is not None else "–",
             "active_deployment": dict(active_deployment) if active_deployment else None,
             "already_deployed": client_already_deployed(client),
-            "commands": commands,
+            "commands": [
+                {**dict(row), "log_id": log_by_command.get(row["id"]) or log_by_run.get(row["run_id"])}
+                for row in commands
+            ],
             "run_logs": run_logs,
             "active_command": dict(active_command) if active_command else None,
-            "agent_online": agent_online,
             "backup_running": backup_running,
             "policy": dict(policy) if policy else None,
             "policy_paths": policy_paths,
@@ -247,7 +256,9 @@ def client_agent_config_update(
     if not updated:
         raise HTTPException(404)
     audit(request, "client.agent_config", str(client_id), f"level={level} portal_log={bool(agent_log_portal)}", user_id=user["id"])
-    return RedirectResponse(f"/clients/{client_id}", status_code=303)
+    return RedirectResponse(
+        f"/clients/{client_id}?tab=settings&message={quote('Protokollierung gespeichert')}", status_code=303
+    )
 
 
 @router.get("/clients/{client_id}/logs/{log_id}", response_class=HTMLResponse)
@@ -287,7 +298,7 @@ def client_policy_assign(
         previous_policy_id = int(client["policy_id"])
         if previous_policy_id == policy_id:
             return RedirectResponse(
-                f"/clients/{client_id}?message={quote('Diese Policy ist bereits zugewiesen')}", status_code=303
+                f"/clients/{client_id}?tab=settings&message={quote('Diese Policy ist bereits zugewiesen')}", status_code=303
             )
         connection.execute(
             "UPDATE clients SET policy_id=?,agent_config_version=agent_config_version+1,agent_config_updated_at=? WHERE id=?",
@@ -298,7 +309,7 @@ def client_policy_assign(
         f"old_policy_id={previous_policy_id} new_policy_id={policy_id} policy={policy['name']}", user_id=user["id"],
     )
     return RedirectResponse(
-        f"/clients/{client_id}?message={quote('Backup-Policy wurde zugewiesen')}", status_code=303
+        f"/clients/{client_id}?tab=settings&message={quote('Backup-Policy wurde zugewiesen')}", status_code=303
     )
 
 
@@ -325,7 +336,7 @@ def client_hostname_update(
         previous = client["source_hostname"]
         if previous == hostname:
             return RedirectResponse(
-                f"/clients/{client_id}?message={quote('Der Hostname ist bereits hinterlegt')}", status_code=303
+                f"/clients/{client_id}?tab=settings&message={quote('Der Hostname ist bereits hinterlegt')}", status_code=303
             )
         connection.execute(
             "UPDATE clients SET source_hostname=?,reported_hostname=NULL,reported_hostname_at=NULL,"
@@ -334,7 +345,7 @@ def client_hostname_update(
         )
     audit(request, "client.hostname", str(client["slug"]), f"old={previous} new={hostname}", user_id=user["id"])
     return RedirectResponse(
-        f"/clients/{client_id}?message={quote('Quellhostname geändert; der Agent übernimmt ihn beim nächsten Poll')}",
+        f"/clients/{client_id}?tab=settings&message={quote('Quellhostname geändert; der Agent übernimmt ihn beim nächsten Poll')}",
         status_code=303,
     )
 

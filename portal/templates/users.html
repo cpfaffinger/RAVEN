@@ -1,36 +1,22 @@
 {% extends "base.html" %}
+{% from "macros.html" import icon %}
+{% from "forms.html" import option %}
 {% block title %}Benutzer · Einstellungen · RAVEN{% endblock %}
 {% block content %}
-<div class="page-head"><div><h1>Benutzer</h1><p class="muted">Portal-Zugriff und Mailbenachrichtigungen werden pro Benutzer verwaltet. Nur aktive Benutzer mit aktivierter Mailoption erhalten Berichte.</p></div></div>
+<div class="page-head"><div><h1>Benutzer</h1><p class="muted">Wer sich anmelden darf und wer Mails bekommt. Berichte gehen nur an aktive Benutzer mit Mailoption.</p></div></div>
 {% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
-<section class="detail-grid users-grid">
-  <section class="panel">
-    <div class="panel-head"><h2>Benutzer anlegen</h2></div>
-    <form method="post" action="/users" class="stack">
-    <input type="hidden" name="csrf_token" value="{{ csrf }}">
-    <label>Benutzername<input name="username" required></label>
-    <label>Anzeigename<input name="display_name" required></label>
-    <label>E-Mail-Adresse<input type="email" name="email" placeholder="name@example.com"></label>
-    <label>Passwort<input type="password" name="password" minlength="12" required></label>
-    <label>Rolle<select name="role"><option value="viewer">Viewer</option><option value="admin">Administrator</option></select></label>
-    <div class="checks notification-check"><label><input type="checkbox" name="receive_notifications"> Backup- und Checker-Mails erhalten</label></div>
-    <button class="primary">Anlegen</button>
-    </form>
-  </section>
-  <section class="panel"><div class="panel-head"><h2>Vorhandene Benutzer</h2><span class="muted">{{ users|length }}</span></div>
-    {% for item in users %}<article class="user-row">
-      <div><strong>{{ item.display_name }}</strong><small>{{ item.username }} · {{ item.role }} · {{ 'aktiv' if item.active else 'deaktiviert' }}</small></div>
-      <form method="post" action="/users/{{ item.id }}/notifications" class="notification-form">
-        <input type="hidden" name="csrf_token" value="{{ csrf }}">
-        <label>E-Mail<input type="email" name="email" value="{{ item.email }}" placeholder="name@example.com"></label>
-        <label class="notification-toggle"><input type="checkbox" name="receive_notifications" {% if item.receive_notifications %}checked{% endif %}> Mails erhalten</label>
-        <button class="secondary">Speichern</button>
-      </form>
-      <div class="user-actions">
-        <form method="post" action="/users/{{ item.id }}/toggle"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">{{ 'Deaktivieren' if item.active else 'Aktivieren' }}</button></form>
-        <form method="post" action="/users/{{ item.id }}/password" class="password-form"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="password" name="password" minlength="12" placeholder="Neues Passwort" required><button class="secondary">Setzen</button></form>
-      </div>
-    </article>{% endfor %}
-  </section>
-</section>
+<section class="panel entries">{% for item in users %}<details class="entry"><summary><span><strong>{{ item.display_name }}</strong><small>{{ item.username }}</small></span><span>{{ 'Administrator' if item.role == 'admin' else 'Leserecht' }}<small>{{ item.email or 'Keine E-Mail-Adresse' }}</small></span><span><span class="status {{ 'ok' if item.active else 'skipped' }}">{{ 'Aktiv' if item.active else 'Deaktiviert' }}</span><small>{{ 'Erhält Mails' if item.receive_notifications else 'Keine Mails' }}</small></span>{{ icon('chevron') }}</summary>
+  <div class="settings-inner">
+    <form method="post" action="/users/{{ item.id }}/notifications" class="setting"><input type="hidden" name="csrf_token" value="{{ csrf }}"><div><h2>Mail</h2></div><div class="setting-body"><label>E-Mail-Adresse<input type="email" name="email" value="{{ item.email }}" placeholder="name@example.com"></label><div class="options">{{ option('receive_notifications', 'Backup- und Checker-Mails erhalten', item.receive_notifications) }}</div><div class="actions"><button class="primary">Speichern</button></div></div></form>
+    <form method="post" action="/users/{{ item.id }}/password" class="setting"><input type="hidden" name="csrf_token" value="{{ csrf }}"><div><h2>Passwort</h2><p class="muted">Mindestens 12 Zeichen.</p></div><div class="setting-body"><div class="inline-form"><input type="password" name="password" minlength="12" placeholder="Neues Passwort" autocomplete="new-password" aria-label="Neues Passwort" required><button class="secondary">Setzen</button></div></div></form>
+    <form method="post" action="/users/{{ item.id }}/toggle" class="setting"><input type="hidden" name="csrf_token" value="{{ csrf }}"><div><h2>Zugang</h2><p class="muted">{{ 'Ein deaktivierter Benutzer kann sich nicht anmelden und bekommt keine Mails.' if item.active else 'Der Benutzer kann sich derzeit nicht anmelden.' }}</p></div><div class="setting-body"><div class="actions"><button class="{{ 'danger' if item.active else 'secondary' }}">{{ 'Deaktivieren' if item.active else 'Aktivieren' }}</button></div></div></form>
+  </div>
+</details>{% endfor %}</section>
+<details class="panel disclosure"><summary>Benutzer anlegen</summary>
+  <form method="post" action="/users" class="stack"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+    <div class="form-grid"><label>Benutzername<input name="username" autocomplete="off" required></label><label>Anzeigename<input name="display_name" autocomplete="off" required></label><label>E-Mail-Adresse<input type="email" name="email" placeholder="name@example.com"></label><label>Passwort<small>Mindestens 12 Zeichen</small><input type="password" name="password" minlength="12" autocomplete="new-password" required></label><label>Rolle<select name="role"><option value="viewer">Leserecht</option><option value="admin">Administrator</option></select></label></div>
+    <div class="options">{{ option('receive_notifications', 'Backup- und Checker-Mails erhalten', false) }}</div>
+    <div class="actions"><button class="primary">Benutzer anlegen</button></div>
+  </form>
+</details>
 {% endblock %}

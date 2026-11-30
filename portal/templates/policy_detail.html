@@ -1,61 +1,41 @@
 {% extends "base.html" %}
+{% from "macros.html" import tabs %}
+{% from "forms.html" import policy_fields %}
 {% block title %}{{ policy.name }} · RAVEN{% endblock %}
 {% block content %}
-<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/policies">Policies</a><span class="sep">/</span><span class="current">Policy #{{ policy.id }}</span></p><h1>{{ policy.name }}{% if policy.is_default %} <span class="status ok">Standard</span>{% endif %}</h1><p class="muted">{{ clients|length }} zugewiesene Server · Änderungen gelten für neu gequeuete Aufträge.</p></div>{% if user.role == 'admin' and policy.active and not policy.is_default %}<form method="post" action="/policies/{{ policy.id }}/default"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary" title="Wird beim Onboarding neuer Server vorausgewählt">Als Standard festlegen</button></form>{% endif %}</div>
+{% set admin = user.role == 'admin' %}
+{% set tab = page_tab(request, ['overview', 'paths', 'settings'] if admin else ['overview', 'paths']) %}
+{% set covered = [] %}
+{% for enabled, label in [(policy.mariadb_databases_enabled, 'MariaDB-Datenbanken'), (policy.mariadb_users_enabled, 'MariaDB-Benutzer und Rechte'), (policy.postgresql_databases_enabled, 'PostgreSQL-Datenbanken'), (policy.postgresql_roles_enabled, 'PostgreSQL-Rollen und Rechte'), (policy.crontab_enabled, 'Crontab von root')] %}{% if enabled %}{% set _ = covered.append(label) %}{% endif %}{% endfor %}
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/policies">Policies</a></p><div class="title-line"><h1>{{ policy.name }}</h1>{% if policy.is_default %}<span class="status ok">Standard für neue Server</span>{% endif %}{% if not policy.active %}<span class="status stale">Inaktiv</span>{% endif %}</div>{% if policy.description %}<p class="muted">{{ policy.description }}</p>{% endif %}</div>{% if admin and policy.active and not policy.is_default %}<div class="page-actions"><form method="post" action="/policies/{{ policy.id }}/default"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary" title="Wird beim Onboarding neuer Server vorausgewählt">Als Standard festlegen</button></form></div>{% endif %}</div>
 {% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
-{% if user.role == 'admin' %}
-<section class="panel">
-  <div class="panel-head"><div><p class="eyebrow">Grunddaten</p><h2>Policy bearbeiten</h2></div><span class="muted">{{ schedule_description }} · nächster Termin {{ next_slot.strftime('%d.%m.%Y %H:%M') }}</span></div>
-  <form method="post" action="/policies/{{ policy.id }}" class="stack">
-    <input type="hidden" name="csrf_token" value="{{ csrf }}">
-    <div class="form-grid"><label>Name<input name="name" value="{{ policy.name }}" minlength="3" maxlength="80" required></label><label>Beschreibung<input name="description" value="{{ policy.description }}" maxlength="1000"></label></div>
-    <div class="form-block">
-      <div><p class="eyebrow">Zeitplan</p><h2>Wunschzeit und Intervall</h2><p class="muted">Der Agent holt diese Werte bei jedem Abruf frisch vom Portal und lehnt ein Backup ab, solange das Intervall noch nicht abgelaufen ist.</p></div>
-      <div class="form-grid">
-        <label>Wunschzeit<small>Anker des Zeitplans, Stunde und Minute</small><span class="time-inputs"><input type="number" name="schedule_hour" min="0" max="23" value="{{ policy.schedule_hour }}" required aria-label="Stunde"><input type="number" name="schedule_minute" min="0" max="59" value="{{ policy.schedule_minute }}" required aria-label="Minute"></span></label>
-        <label>Backup-Intervall<small>Abstand zwischen zwei fälligen Backups</small><select name="interval_hours">{% for choice in interval_choices %}<option value="{{ choice }}" {% if choice == policy.interval_hours %}selected{% endif %}>{% if choice < 24 %}alle {{ choice }} Stunden{% elif choice == 24 %}alle 24 Stunden (täglich){% else %}alle {{ choice }} Stunden ({{ (choice / 24)|int }} Tage){% endif %}</option>{% endfor %}</select></label>
-        <label>Zufälliger Startversatz<small>± Minuten um die Wunschzeit, damit nicht alle Server gleichzeitig starten; 0 schaltet ihn ab</small><input type="number" name="start_offset_minutes" min="0" max="120" value="{{ policy.start_offset_minutes }}" required></label>
-      </div>
-    </div>
-    <div class="form-block">
-      <div><p class="eyebrow">Aufbewahrung</p><h2>Retention und Cleanup</h2><p class="muted">Entfernt ausschließlich vollständige datierte Backup-Ordner dieser Policy, sobald sie älter als die Frist sind. Die Mindestanzahl wird unabhängig vom Alter behalten; <code>current/</code> bleibt immer erhalten.</p></div>
-      <div class="form-grid"><label>Retention in Tagen<small>Alter ab Abschlussmarkierung <code>.backup-ok</code></small><input type="number" name="retention_days" min="1" max="3650" value="{{ policy.retention_days }}" required></label><label>Mindestens behaltene Stände<small>Schützt die neuesten vollständigen Backups auch nach Ablauf der Frist</small><input type="number" name="minimum_snapshots_to_keep" min="1" max="100" value="{{ policy.minimum_snapshots_to_keep }}" required></label></div>
-      <div class="checks"><label><input type="checkbox" name="cleanup_enabled" {% if policy.cleanup_enabled %}checked{% endif %}> Automatisches Cleanup für diese Policy aktiv</label></div>
-      <p class="muted">Zusätzlich werden bei aktivem Cleanup unvollständige Läufe nach {{ cleanup_defaults.incomplete_snapshot_retention_hours }} Stunden und historische Legacy-Dateien nach {{ cleanup_defaults.legacy_file_retention_days }} Tagen bereinigt. Der Cleanup-Lauf ist für {{ '%02d:00'|format(cleanup_defaults.run_hour) }} geplant.</p>
-    </div>
-    <div class="form-block">
-      <div><p class="eyebrow">Benachrichtigungen</p><h2>Mail bei welchen Ereignissen</h2><p class="muted">Gilt für die Agenten aller zugewiesenen Server. Empfänger sind die Portal-Benutzer mit aktivierter Mailoption; ist SMTP deaktiviert, versendet der Agent unabhängig davon nichts.</p></div>
-      <div class="checks"><label><input type="checkbox" name="mail_on_success" {% if policy.mail_on_success %}checked{% endif %}> Mail bei erfolgreichem Backup <small>Abschlussbericht mit Volumen, Dauer und Klassifizierungen</small></label><label><input type="checkbox" name="mail_on_failure" {% if policy.mail_on_failure %}checked{% endif %}> Mail bei fehlgeschlagenem Backup <small>Phase, Fehlerklasse und Meldung des abgebrochenen Laufs</small></label><label><input type="checkbox" name="mail_on_skipped" {% if policy.mail_on_skipped %}checked{% endif %}> Mail bei abgelehntem Backup <small>Der Agent hat einen Auftrag abgelehnt, weil das Intervall noch nicht abgelaufen war</small></label></div>
-    </div>
-    <div class="form-block">
-      <div><p class="eyebrow">MariaDB</p><h2>Datenbanksicherung</h2><p class="muted">Beide Komponenten lassen sich unabhängig voneinander sichern.</p></div>
-      <div class="checks"><label><input type="checkbox" name="mariadb_databases_enabled" {% if policy.mariadb_databases_enabled %}checked{% endif %}> Datenbanken sichern <small>Schemas, Trigger, Routinen, Events und Nutzdaten aller Anwendungsdatenbanken</small></label><label><input type="checkbox" name="mariadb_users_enabled" {% if policy.mariadb_users_enabled %}checked{% endif %}> Datenbankbenutzer und Rechte sichern <small>CREATE USER- und GRANT-Anweisungen, unabhängig von den Datenbanken</small></label></div>
-    </div>
-    <div class="form-block">
-      <div><p class="eyebrow">PostgreSQL</p><h2>PostgreSQL-Sicherung</h2><p class="muted">Der Agent findet lokale Cluster und PostgreSQL-Container unter Docker selbst; Server ohne PostgreSQL bleiben unberührt.</p></div>
-      <div class="checks"><label><input type="checkbox" name="postgresql_databases_enabled" {% if policy.postgresql_databases_enabled %}checked{% endif %}> Datenbanken sichern <small>Konsistenter <code>pg_dump</code> jeder Datenbank als SQL, je Instanz getrennt</small></label><label><input type="checkbox" name="postgresql_roles_enabled" {% if policy.postgresql_roles_enabled %}checked{% endif %}> Rollen und Rechte sichern <small>Rollen, Mitgliedschaften und Tablespaces per <code>pg_dumpall --globals-only</code></small></label></div>
-    </div>
-    <div class="form-block">
-      <div><p class="eyebrow">System</p><h2>Root-Crontab</h2><p class="muted">Hosts ohne cron oder ohne Crontab für root bleiben unberührt.</p></div>
-      <div class="checks"><label><input type="checkbox" name="crontab_enabled" {% if policy.crontab_enabled %}checked{% endif %}> Crontab von root sichern <small>Ausgabe von <code>crontab -l</code> (wie in <code>crontab -e</code> bearbeitet) als <code>system/root-crontab.txt.zst</code></small></label></div>
-    </div>
-    <div class="actions"><button class="primary">Policy speichern</button></div>
-  </form>
+{{ tabs(tab, [('overview', 'Übersicht'), ('paths', 'Ordner', paths|length)] + ([('settings', 'Einstellungen')] if admin else [])) }}
+
+{% if tab == 'overview' %}
+<section class="facts">
+  <div><span class="fact-label">Zeitplan</span><strong>{{ schedule_description }}</strong></div>
+  <div><span class="fact-label">Nächster Termin</span><strong>{{ next_slot.strftime('%d.%m.%Y %H:%M') }}</strong></div>
+  <div><span class="fact-label">Aufbewahrung</span><strong>{{ (policy.retention_days ~ ' Tage') if policy.cleanup_enabled else 'unbegrenzt' }}</strong><small>{{ ('mindestens ' ~ policy.minimum_snapshots_to_keep ~ ' Stände') if policy.cleanup_enabled else 'Aufräumen ist aus' }}</small></div>
+  <div><span class="fact-label">Server</span><strong>{{ clients|length }}</strong></div>
+  <div><span class="fact-label">Mail</span><strong>{{ policy_mail_summary }}</strong></div>
+</section>
+<section class="two-columns">
+  <article class="panel"><div class="panel-head"><h2>Was gesichert wird</h2></div><ul class="plain-list">{% for item in paths %}<li><code>{{ item.source_path }}</code>{{ ' (nur aktueller Stand)' if item.mode == 'sync' }}</li>{% endfor %}{% for label in covered %}<li>{{ label }}</li>{% endfor %}</ul>{% if not paths and not covered %}<p class="muted">Nichts. Der Agent meldet nur seinen Status.</p>{% endif %}</article>
+  <article class="panel"><div class="panel-head"><h2>Zugewiesene Server</h2></div><div class="chips">{% for client in clients %}<a href="/clients/{{ client.id }}">{{ client.slug }}</a>{% endfor %}</div>{% if not clients %}<p class="muted">Noch keiner. Zuweisen lässt sie sich in den Einstellungen eines Servers.</p>{% endif %}</article>
+</section>
+
+{% elif tab == 'paths' %}
+<section class="panel"><div class="table-wrap flush-top"><table><thead><tr><th>Quelle</th><th>Zielname</th><th>Modus</th><th></th></tr></thead><tbody>{% for item in paths %}<tr><td><code>{{ item.source_path }}</code></td><td>{{ item.target_name }}</td><td>{{ 'Aktueller Spiegel' if item.mode == 'sync' else 'Archiv' }}<small>{{ 'Nur der neueste Stand unter current/' if item.mode == 'sync' else 'Ein Tar.Zstd-Archiv je Lauf' }}</small></td><td class="col-actions">{% if admin %}<form method="post" action="/policies/{{ policy.id }}/paths/{{ item.id }}/delete"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Entfernen</button></form>{% endif %}</td></tr>{% else %}<tr><td colspan="4" class="empty">Keine Ordner. Datenbanken und Crontab werden trotzdem gesichert, wenn sie aktiv sind.</td></tr>{% endfor %}</tbody></table></div></section>
+{% if admin %}<section class="panel"><div class="panel-head"><h2>Ordner hinzufügen</h2></div><form method="post" action="/policies/{{ policy.id }}/paths" class="policy-path-form"><input type="hidden" name="csrf_token" value="{{ csrf }}"><label>Absoluter Quellpfad<input name="source_path" required placeholder="/var/lib/app"></label><label>Zielname<input name="target_name" required pattern="[a-z][a-z0-9_-]{0,31}" placeholder="app-data"></label><label>Modus<select name="mode"><option value="tar">Archiv je Lauf</option><option value="sync">Nur aktueller Spiegel</option></select></label><button class="primary">Hinzufügen</button></form></section>{% endif %}
+
+{% else %}
+<form method="post" action="/policies/{{ policy.id }}" class="panel settings"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+  {{ policy_fields(policy, interval_choices, cleanup_defaults) }}
+  <div class="setting-actions"><button class="primary">Policy speichern</button></div>
+</form>
+<section class="panel settings">
+  <form method="post" action="/policies/{{ policy.id }}/duplicate" class="setting"><input type="hidden" name="csrf_token" value="{{ csrf }}"><div><h2>Policy duplizieren</h2><p class="muted">Übernimmt alle Einstellungen und Ordner, aber keine Server.</p></div><div class="setting-body"><div class="inline-form"><label>Name der Kopie<input name="name" value="{{ copy_name }}" minlength="3" maxlength="80" required></label><button class="secondary">Duplizieren</button></div></div></form>
+  <div class="setting danger-row"><div><h2>Policy löschen</h2><p class="muted">{% if policy.is_default %}Die Standard-Policy lässt sich erst löschen, wenn eine andere Standard ist.{% elif clients %}Erst möglich, wenn alle {{ clients|length }} Server eine andere Policy verwenden.{% else %}Policy und Ordner werden dauerhaft gelöscht. Vergangene Aufträge behalten ihre Kopie.{% endif %}</p></div><div class="setting-body"><form method="post" action="/policies/{{ policy.id }}/delete" data-confirm="Policy „{{ policy.name }}“ wirklich dauerhaft löschen?"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger" {% if clients or policy.is_default %}disabled{% endif %}>Policy löschen</button></form></div></div>
 </section>
 {% endif %}
-<section class="panel"><div class="panel-head"><div><p class="eyebrow">Ordnerregeln</p><h2>Quellpfade und Speichermodus</h2></div><span class="muted">Optional · eine Policy darf leer bleiben</span></div><div class="table-wrap"><table><thead><tr><th>Quelle</th><th>Zielname</th><th>Modus</th><th>Verhalten</th><th></th></tr></thead><tbody>{% for item in paths %}<tr><td><code>{{ item.source_path }}</code></td><td>{{ item.target_name }}</td><td><span class="mode mode-{{ item.mode }}">{{ {'sync':'CURRENT SYNC','snapshot':'TAR.ZST','tar':'TAR.ZST'}[item.mode] }}</span></td><td>{{ {'sync':'Aktueller Spiegel unter current/, ältere Stände werden nicht behalten.','snapshot':'Persistentes, direkt gestreamtes Tar.Zstd-Archiv.','tar':'Persistentes, direkt gestreamtes Tar.Zstd-Archiv.'}[item.mode] }}</td><td>{% if user.role == 'admin' %}<form method="post" action="/policies/{{ policy.id }}/paths/{{ item.id }}/delete"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Entfernen</button></form>{% endif %}</td></tr>{% else %}<tr><td colspan="5" class="empty">Keine Dateisystempfade. Sind auch beide MariaDB-Optionen aus, meldet der Agent ausschließlich Status und erfolgreichen Kontrolllauf.</td></tr>{% endfor %}</tbody></table></div></section>
-{% if user.role == 'admin' %}<section class="panel"><div class="panel-head"><div><p class="eyebrow">Ordner hinzufügen</p><h2>Neue Pfadregel</h2></div></div><form method="post" action="/policies/{{ policy.id }}/paths" class="policy-path-form"><input type="hidden" name="csrf_token" value="{{ csrf }}"><label>Absoluter Quellpfad<input name="source_path" required placeholder="/var/lib/app"></label><label>Zielname<input name="target_name" required pattern="[a-z][a-z0-9_-]{0,31}" placeholder="app-data"></label><label>Speichermodus<select name="mode"><option value="sync">Current Sync – nur aktueller Spiegel</option><option value="tar">Persistentes Tar.Zstd-Archiv</option></select></label><button class="primary">Pfad hinzufügen</button></form></section>{% endif %}
-<section class="panel"><div class="panel-head"><h2>Zugewiesene Server</h2><span class="muted">{{ clients|length }}</span></div><div class="server-chips">{% for client in clients %}<a href="/clients/{{ client.id }}">{{ client.slug }}</a>{% else %}<span class="muted">Diese Policy ist noch keinem Server zugewiesen.</span>{% endfor %}</div></section>
-{% if user.role == 'admin' %}
-<section class="panel">
-  <div class="panel-head"><div><p class="eyebrow">Als Vorlage verwenden</p><h2>Policy duplizieren</h2></div><span class="muted">Zeitplan, Mailereignisse, Datenbankoptionen und alle Pfadregeln</span></div>
-  <form method="post" action="/policies/{{ policy.id }}/duplicate" class="stack">
-    <input type="hidden" name="csrf_token" value="{{ csrf }}">
-    <p class="muted">Die Kopie übernimmt sämtliche Einstellungen dieser Policy, bleibt aber zunächst keinem Server zugewiesen. Zuweisen lässt sie sich danach im jeweiligen Serverdetail.</p>
-    <div class="form-grid"><label>Name der Kopie<small>3 bis 80 Zeichen, muss eindeutig sein</small><input name="name" value="{{ copy_name }}" minlength="3" maxlength="80" required></label></div>
-    <div class="actions"><button class="secondary">Policy duplizieren</button></div>
-  </form>
-</section>
-{% endif %}
-{% if user.role == 'admin' %}<section class="panel danger-zone"><div><p class="eyebrow">Gefahrenbereich</p><h2>Policy löschen</h2>{% if policy.is_default %}<p class="muted">Dies ist die Standard-Policy für neue Server. Sie kann erst gelöscht werden, nachdem eine andere Policy als Standard festgelegt wurde.</p>{% elif clients %}<p class="muted">Diese Policy kann erst gelöscht werden, wenn alle {{ clients|length }} zugewiesenen Server eine andere Policy verwenden.</p>{% else %}<p class="muted">Die Policy und ihre Pfadregeln werden dauerhaft gelöscht. Historische Policy-Snapshots in Backup-Aufträgen bleiben erhalten.</p>{% endif %}</div>{% if not clients and not policy.is_default %}<form method="post" action="/policies/{{ policy.id }}/delete" data-confirm="Policy „{{ policy.name }}“ wirklich dauerhaft löschen?"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Unzugewiesene Policy löschen</button></form>{% endif %}</section>{% endif %}
 {% endblock %}

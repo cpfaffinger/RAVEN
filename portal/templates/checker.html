@@ -1,41 +1,46 @@
 {% extends "base.html" %}
+{% from "macros.html" import tabs %}
+{% from "forms.html" import option %}
 {% block title %}Checker · RAVEN{% endblock %}
 {% block content %}
-<div class="page-head"><div><h1>Checker</h1><p class="muted">Prüfung, Alarmierung, Speicherüberwachung und Aufbewahrung ohne Cron.</p></div><span class="status {{ 'success' if settings.enabled else 'interrupted' }}">{{ 'Automatik aktiv' if settings.enabled else 'Automatik pausiert' }}</span></div>
-<section class="metrics checker-metrics"><article class="good"><span>Aktuell</span><strong>{{ statuses.OK }}</strong></article><article class="{{ 'warn' if statuses.STALE }}"><span>Überfällig</span><strong>{{ statuses.STALE }}</strong></article><article class="{{ 'bad' if statuses.ERROR }}"><span>Fehler</span><strong>{{ statuses.ERROR }}</strong></article><article><span>Unbekannt</span><strong>{{ statuses.UNKNOWN }}</strong></article></section>
-<section class="detail-grid checker-controls">
-  <article class="panel"><p class="eyebrow">Zeitplan</p><h2>Portal-Worker</h2><dl><dt>Status</dt><dd>{{ 'Aktiv' if settings.enabled else 'Pausiert' }}</dd><dt>Intervall</dt><dd>{{ settings.interval_minutes }} Minuten</dd><dt>Nächster Lauf</dt><dd>{{ settings.next_run_at|stamp if settings.enabled else '–' }}</dd><dt>Statusdatei</dt><dd>{{ state_updated|stamp if state_updated else 'Noch nicht vorhanden' }}</dd></dl>
-    <p class="muted">Mailauslöser: {{ checker_mail_summary }}</p>
-  </article>
-  <article class="panel"><p class="eyebrow">Aufbewahrung</p><h2>Cleanup-Rahmen</h2><dl><dt>Vollständige Backups</dt><dd>Je Policy konfiguriert</dd><dt>Unvollständige Läufe</dt><dd>{{ cleanup.incomplete_snapshot_retention_hours }} Stunden</dd><dt>Legacy-Dateien</dt><dd>{{ cleanup.legacy_file_retention_days }} Tage</dd><dt>Cleanup-Zeit</dt><dd>{{ '%02d:00'|format(cleanup.run_hour) }}</dd></dl><p class="muted">Policy-Retention und Mindeststände stehen unter <a href="/policies">Policies</a>. Policies mit deaktiviertem Cleanup werden vollständig ausgelassen.</p></article>
-  <article class="panel"><p class="eyebrow">Manuelle Steuerung</p><h2>Checker ausführen</h2><p class="muted">Es kann immer nur ein Lauf gleichzeitig aktiv sein.</p>
-    {% if user.role == 'admin' %}<form method="post" action="/checker/run" class="checker-actions"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="primary" name="mode" value="normal">Jetzt prüfen</button><button class="secondary" name="mode" value="dry_run">Dry-Run</button><button class="secondary" name="mode" value="force">Force-Report</button><button class="secondary" name="mode" value="smtp_check">SMTP prüfen</button><button class="secondary" name="mode" value="smtp_test">Testmail senden</button></form>{% else %}<p class="muted">Manuelle Läufe können nur Administratoren starten.</p>{% endif %}
-    <div class="checker-notes"><small><strong>Jetzt prüfen:</strong> aktualisiert Status und darf zustandsabhängige Alarme sowie konfiguriertes Cleanup ausführen.</small><small><strong>Dry-Run:</strong> keine Statusänderung, keine Mail und keine Löschung.</small><small><strong>Force-Report:</strong> vollständige Ergebnismail unabhängig vom Alarmzustand.</small></div>
-  </article>
+{% set admin = user.role == 'admin' %}
+{% set tab = page_tab(request, ['overview', 'settings'] if admin else ['overview']) %}
+<div class="page-head"><div><div class="title-line"><h1>Checker</h1><span class="status {{ 'success' if settings.enabled else 'stale' }}">{{ 'Automatik aktiv' if settings.enabled else 'Automatik pausiert' }}</span></div><p class="muted">Prüft alle Backups, Spiegel, Snapshots und den Speicher, alarmiert per Mail und räumt auf.</p></div></div>
+{% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
+{% if admin %}{{ tabs(tab, [('overview', 'Übersicht'), ('settings', 'Einstellungen')]) }}{% endif %}
+
+{% if tab == 'overview' %}
+<section class="facts">
+  <div><span class="fact-label">Aktuell</span><strong>{{ statuses.OK }}</strong></div>
+  <div class="{{ 'warn' if statuses.STALE }}"><span class="fact-label">Überfällig</span><strong>{{ statuses.STALE }}</strong></div>
+  <div class="{{ 'bad' if statuses.ERROR }}"><span class="fact-label">Fehler</span><strong>{{ statuses.ERROR }}</strong></div>
+  <div class="{{ 'warn' if statuses.UNKNOWN }}"><span class="fact-label">Unbekannt</span><strong>{{ statuses.UNKNOWN }}</strong></div>
+  <div><span class="fact-label">Letzte Prüfung</span><strong>{{ state_updated|ago if state_updated else 'noch keine' }}</strong><small>{{ state_updated|stamp if state_updated }}</small></div>
+  <div><span class="fact-label">Nächste Prüfung</span><strong>{{ settings.next_run_at|stamp if settings.enabled else 'pausiert' }}</strong><small>alle {{ settings.interval_minutes }} Minuten</small></div>
 </section>
-{% if user.role == 'admin' %}
-<section class="panel">
-  <div class="panel-head"><div><p class="eyebrow">Automatik und Benachrichtigung</p><h2>Checker-Einstellungen</h2></div><span class="muted">Gilt für jeden Lauf des Portal-Workers</span></div>
-  <form method="post" action="/checker/settings" class="stack">
-    <input type="hidden" name="csrf_token" value="{{ csrf }}">
-    <div class="form-grid">
-      <label>Prüfintervall in Minuten<small>Abstand der automatischen Prüfläufe</small><input type="number" name="interval_minutes" min="5" max="1440" value="{{ settings.interval_minutes }}" required></label>
-      <label>Erinnerung alle ... Stunden<small>Abstand, in dem ein weiterhin bestehendes Problem erneut gemeldet wird</small><input type="number" name="reminder_hours" min="1" max="720" value="{{ settings.reminder_hours }}" required></label>
-    </div>
-    <div class="form-block">
-      <div><p class="eyebrow">Benachrichtigungen</p><h2>Mail bei welchen Ergebnissen</h2><p class="muted">Betrifft nur die automatischen und die manuell gestarteten Prüfläufe. Ein Force-Report versendet die Ergebnismail immer, ein Dry-Run niemals.</p></div>
-      <div class="checks">
-        <label><input type="checkbox" name="mail_on_problem" {% if settings.mail_on_problem %}checked{% endif %}> Mail bei Problemen <small>Alarm, sobald eine Prüfung von OK abweicht, danach im Erinnerungsabstand erneut</small></label>
-        <label><input type="checkbox" name="mail_on_recovery" {% if settings.mail_on_recovery %}checked{% endif %}> Mail bei Wiederherstellung <small>Entwarnung, sobald ein zuvor gemeldetes Backup wieder aktuell ist</small></label>
-        <label><input type="checkbox" name="mail_on_clean_run" {% if settings.mail_on_clean_run %}checked{% endif %}> Mail bei fehlerfreiem Lauf <small>Vollständiger Bericht nach jedem Lauf ohne Befund; ohne diese Option bleibt es still</small></label>
-        <label><input type="checkbox" name="alarm_on_unchanged" {% if settings.alarm_on_unchanged %}checked{% endif %}> Unveränderten Inhalt als Fehler werten <small>Zwei Läufe mit identischer Prüfsumme gelten dann als Problem. Auf ruhigen Servern ist unveränderter Inhalt normal, deshalb ist das standardmäßig aus.</small></label>
-        <label><input type="checkbox" name="enabled" {% if settings.enabled %}checked{% endif %}> Automatische Prüfung aktiv <small>Ohne Automatik bleiben nur manuell gestartete Läufe</small></label>
-      </div>
-    </div>
-    <div class="actions"><button class="primary">Checker-Einstellungen speichern</button></div>
-  </form>
+{% if admin %}<section class="panel"><div class="panel-head"><h2>Von Hand ausführen</h2><span class="muted">Immer nur ein Lauf gleichzeitig</span></div>
+<form method="post" action="/checker/run" class="action-list"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+  <div><span><strong>Prüfung</strong><small>Aktualisiert den Status, darf alarmieren und aufräumen</small></span><button class="primary" name="mode" value="normal">Jetzt prüfen</button></div>
+  <div><span><strong>Probelauf (Dry-Run)</strong><small>Ändert keinen Status, verschickt keine Mail, löscht nichts</small></span><button class="secondary" name="mode" value="dry_run">Probelauf starten</button></div>
+  <div><span><strong>Vollständiger Bericht (Force-Report)</strong><small>Verschickt die Ergebnismail unabhängig vom Alarmzustand</small></span><button class="secondary" name="mode" value="force">Bericht senden</button></div>
+  <div><span><strong>Mailversand</strong><small>Prüft die Verbindung zum SMTP-Server oder verschickt eine Testmail</small></span><span class="actions"><button class="secondary" name="mode" value="smtp_check">SMTP prüfen</button><button class="secondary" name="mode" value="smtp_test">Testmail senden</button></span></div>
+</form></section>{% endif %}
+<section class="panel"><div class="panel-head"><h2>Läufe</h2><span class="muted">Letzte 30</span></div><div class="table-wrap"><table><thead><tr><th>Lauf</th><th>Gestartet</th><th>Art</th><th>Status</th><th>Ergebnis</th></tr></thead><tbody>{% for run in runs %}<tr><td><a href="/checker/runs/{{ run.id }}">#{{ run.id }}</a></td><td>{{ (run.started_at or run.requested_at)|stamp }}<small>{{ run.requested_by_name or 'Zeitplan' }}</small></td><td>{{ {'normal':'Prüfung','force':'Vollständiger Bericht','dry_run':'Probelauf','smtp_check':'SMTP-Prüfung','smtp_test':'Testmail'}[run.mode] }}</td><td><span class="status {{ run.status }}">{{ run.status|status_label }}</span></td><td>{{ run.summary or '–' }}</td></tr>{% else %}<tr><td colspan="5" class="empty">Noch keine Läufe.</td></tr>{% endfor %}</tbody></table></div></section>
+
+{% else %}
+<form method="post" action="/checker/settings" class="panel settings"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+  <div class="setting"><div><h2>Zeitplan</h2><p class="muted">Ohne Automatik bleiben nur Läufe von Hand.</p></div><div class="setting-body"><div class="options">{{ option('enabled', 'Automatisch prüfen', settings.enabled) }}</div><div class="form-grid"><label>Prüfintervall in Minuten<input type="number" name="interval_minutes" min="5" max="1440" value="{{ settings.interval_minutes }}" required></label><label>Erinnerung alle … Stunden<small>Solange ein Problem besteht</small><input type="number" name="reminder_hours" min="1" max="720" value="{{ settings.reminder_hours }}" required></label></div></div></div>
+  <div class="setting"><div><h2>Mail</h2><p class="muted">Ein vollständiger Bericht verschickt seine Mail immer, ein Probelauf nie.</p></div><div class="setting-body options">
+    {{ option('mail_on_problem', 'Bei Problemen', settings.mail_on_problem, 'Sobald eine Prüfung von „aktuell“ abweicht, danach im Erinnerungsabstand') }}
+    {{ option('mail_on_recovery', 'Bei Wiederherstellung', settings.mail_on_recovery, 'Entwarnung, sobald ein gemeldetes Backup wieder aktuell ist') }}
+    {{ option('mail_on_clean_run', 'Bei fehlerfreiem Lauf', settings.mail_on_clean_run, 'Vollständiger Bericht nach jedem Lauf ohne Befund') }}
+  </div></div>
+  <div class="setting"><div><h2>Bewertung</h2></div><div class="setting-body options">{{ option('alarm_on_unchanged', 'Unveränderten Inhalt als Fehler werten', settings.alarm_on_unchanged, 'Zwei Läufe mit identischer Prüfsumme gelten als Problem. Auf ruhigen Servern ist das normal, daher ist es standardmäßig aus.') }}</div></div>
+  <div class="setting-actions"><button class="primary">Checker-Einstellungen speichern</button></div>
+</form>
+<section class="two-columns">
+  <article class="panel"><div class="panel-head"><h2>Aufräumen</h2></div><dl><dt>Vollständige Backups</dt><dd>je <a href="/policies">Policy</a></dd><dt>Unvollständige Läufe</dt><dd>{{ cleanup.incomplete_snapshot_retention_hours }} Stunden</dd><dt>Legacy-Dateien</dt><dd>{{ cleanup.legacy_file_retention_days }} Tage</dd><dt>Uhrzeit</dt><dd>{{ '%02d:00'|format(cleanup.run_hour) }}</dd></dl></article>
+  <article class="panel"><div class="panel-head"><h2>Dateien</h2></div><dl><dt>Skript</dt><dd><code>{{ script_path }}</code></dd><dt>Konfiguration</dt><dd><code>{{ config_path }}</code></dd></dl></article>
 </section>
 {% endif %}
-<section class="panel"><div class="panel-head"><h2>Laufhistorie</h2><span class="muted">Letzte 30 Läufe</span></div><div class="table-wrap"><table><thead><tr><th>ID</th><th>Angefordert</th><th>Modus</th><th>Status</th><th>Zeitraum</th><th>Ergebnis</th></tr></thead><tbody>{% for run in runs %}<tr><td><a href="/checker/runs/{{ run.id }}">#{{ run.id }}</a></td><td>{{ run.requested_at|stamp }}<small>{{ run.requested_by_name or 'Portal-Zeitplan' }}</small></td><td>{{ {'normal':'Prüfung','force':'Force-Report','dry_run':'Dry-Run','smtp_check':'SMTP-Prüfung','smtp_test':'Testmail'}[run.mode] }}</td><td><span class="status {{ run.status }}">{{ run.status|status_label }}</span></td><td>{% if run.started_at and run.finished_at %}{{ run.started_at|stamp }} → {{ run.finished_at|stamp }}{% elif run.started_at %}Läuft seit {{ run.started_at|stamp }}{% else %}–{% endif %}</td><td>{{ run.summary or '–' }}</td></tr>{% else %}<tr><td colspan="6" class="empty">Noch keine portal-gesteuerten Checker-Läufe.</td></tr>{% endfor %}</tbody></table></div></section>
-<section class="panel"><h2>Verwaltete Komponenten</h2><div class="path-list"><code>{{ script_path }}</code><span>Vom Portal ausgeführtes Checker-Script</span><code>{{ config_path }}</code><span>Root-only Checker-Konfiguration</span></div></section>
 {% endblock %}

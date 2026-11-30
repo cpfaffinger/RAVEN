@@ -298,7 +298,7 @@ def cloudflare_credentials_update(
     action = "removed" if remove_token else "updated"
     audit(request, "cloudflare.credentials", PORTAL_FQDN, f"{action} zone_id={'set' if zone_id else 'auto'} ttl={ttl}", user_id=user["id"])
     message = "Cloudflare-API-Token+entfernt" if remove_token else "Cloudflare-Einstellungen+gespeichert"
-    return RedirectResponse(f"/certificates?message={message}", status_code=303)
+    return RedirectResponse(f"/certificates?tab=settings&message={message}", status_code=303)
 
 
 @router.post("/certificates/cloudflare/test")
@@ -334,7 +334,7 @@ def cloudflare_credentials_test(request: Request, csrf_token: str = Form(...)):
         )
     audit(request, "cloudflare.test", application_settings(prefer_pending_domain=True)["fqdn"], status, user_id=user["id"])
     return RedirectResponse(
-        f"/certificates?message={quote('Cloudflare-Test erfolgreich' if status == 'success' else 'Cloudflare-Test fehlgeschlagen')}",
+        f"/certificates?tab=settings&message={quote('Cloudflare-Test erfolgreich' if status == 'success' else 'Cloudflare-Test fehlgeschlagen')}",
         status_code=303,
     )
 

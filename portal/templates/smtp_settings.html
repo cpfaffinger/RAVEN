@@ -1,19 +1,14 @@
 {% extends "base.html" %}
+{% from "forms.html" import option %}
 {% block title %}SMTP · Einstellungen · RAVEN{% endblock %}
 {% block content %}
-<div class="page-head"><div><h1>SMTP</h1><p class="muted">Transport und Absender liegen verschlüsselt in SQLite. Empfänger werden ausschließlich bei den Portal-Benutzern verwaltet und dynamisch an Checker und Agenten ausgeliefert.</p></div><span class="status success">SMTP ohne TLS</span></div>
-{% if message %}<div class="alert warning">{{ message }}</div>{% endif %}
-<section class="panel">
-  <div class="panel-head"><div><p class="eyebrow">Transport</p><h2>Server und Absender</h2></div><span class="muted">Verschlüsselt in SQLite</span></div>
-  <form method="post" action="/settings/smtp" class="stack">
-    <input type="hidden" name="csrf_token" value="{{ csrf }}">
-    <div class="form-grid"><label>SMTP-Host<input name="host" value="{{ smtp.host }}" required></label><label>Port<input type="number" name="port" min="1" max="65535" value="{{ smtp.port }}" required></label></div>
-    <div class="form-grid"><label>Benutzername<input name="username" value="{{ smtp.username }}"></label><label>Passwort<small>Leer lassen, um das gespeicherte Passwort beizubehalten.</small><input type="password" name="password" autocomplete="new-password"></label></div>
-    <div class="form-grid"><label>Absender<input type="email" name="from_address" value="{{ smtp.from_address }}" required></label><label>Transport<input value="Plain SMTP (kein STARTTLS, kein SMTPS)" readonly></label></div>
-    <div class="form-grid"><label>Timeout in Sekunden<input type="number" name="timeout_seconds" min="5" max="120" value="{{ smtp.timeout_seconds }}" required></label></div>
-    <div class="checks"><label><input type="checkbox" name="enabled" {% if smtp.enabled %}checked{% endif %}> Mailversand aktiviert</label></div>
-    <div class="actions"><button class="primary">SMTP speichern</button></div>
-  </form>
-</section>
-<section class="panel"><div class="panel-head"><div><p class="eyebrow">Dynamische Empfänger</p><h2>Aktive Mailbenutzer</h2></div><a class="secondary button" href="/users">Benutzer verwalten</a></div><div class="server-chips">{% for recipient in recipients %}<span>{{ recipient }}</span>{% else %}<span class="muted">Derzeit erhält kein Benutzer Mails. SMTP bleibt effektiv deaktiviert, bis mindestens ein aktiver Benutzer die Mailoption aktiviert.</span>{% endfor %}</div></section>
+<div class="page-head"><div><div class="title-line"><h1>SMTP</h1><span class="status {{ 'success' if smtp.enabled else 'stale' }}">{{ 'Versand aktiv' if smtp.enabled else 'Versand aus' }}</span></div><p class="muted">Server und Absender für alle Mails. Liegt verschlüsselt in SQLite.</p></div></div>
+{% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
+<form method="post" action="/settings/smtp" class="panel settings"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+  <div class="setting"><div><h2>Versand</h2></div><div class="setting-body"><div class="options">{{ option('enabled', 'Mails versenden', smtp.enabled) }}</div><label>Absender<input type="email" name="from_address" value="{{ smtp.from_address }}" required></label></div></div>
+  <div class="setting"><div><h2>Server</h2><p class="muted">Plain SMTP, ohne STARTTLS und SMTPS.</p></div><div class="setting-body"><div class="form-grid"><label>Host<input name="host" value="{{ smtp.host }}" required></label><label>Port<input type="number" name="port" min="1" max="65535" value="{{ smtp.port }}" required></label><label>Timeout in Sekunden<input type="number" name="timeout_seconds" min="5" max="120" value="{{ smtp.timeout_seconds }}" required></label></div></div></div>
+  <div class="setting"><div><h2>Anmeldung</h2><p class="muted">Leer, wenn der Server keine verlangt.</p></div><div class="setting-body"><div class="form-grid"><label>Benutzername<input name="username" value="{{ smtp.username }}" autocomplete="off"></label><label>Passwort<small>Leer lassen, um das gespeicherte beizubehalten</small><input type="password" name="password" autocomplete="new-password"></label></div></div></div>
+  <div class="setting-actions"><button class="primary">SMTP speichern</button></div>
+</form>
+<section class="panel"><div class="panel-head"><h2>Empfänger</h2><a class="secondary button" href="/users">Benutzer verwalten</a></div><div class="chips">{% for recipient in recipients %}<span>{{ recipient }}</span>{% endfor %}</div>{% if not recipients %}<p class="muted">Derzeit erhält kein Benutzer Mails. Ohne Empfänger wird nichts versendet.</p>{% endif %}</section>
 {% endblock %}

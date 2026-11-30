@@ -17,7 +17,7 @@
 .fact-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: .75rem; margin: 1.25rem 0; }
 .fact-grid div { display: grid; gap: .25rem; padding: 1rem; border: 1px solid var(--line); border-radius: 9px; overflow-wrap: anywhere; }
 .fact-grid span { color: var(--muted); font-size: 12px; }
-.doc-table { min-width: 640px; }
+.doc-table { display: block; min-width: 0; overflow-x: auto; }
 .doc-table th, .doc-table td { padding: .75rem 1rem; }
 .path-list { display: grid; grid-template-columns: minmax(180px, auto) 1fr; gap: 0; margin: 1rem 0; border-top: 1px solid var(--line); }
 .path-list > * { padding: .75rem; border-bottom: 1px solid var(--line); }

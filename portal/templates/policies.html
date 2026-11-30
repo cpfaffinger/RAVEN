@@ -1,40 +1,21 @@
 {% extends "base.html" %}
+{% from "forms.html" import policy_fields %}
 {% block title %}Policies · RAVEN{% endblock %}
 {% block content %}
-<div class="page-head"><div><h1>Policies</h1><p class="muted">Eine Policy bestimmt Zeitplan, Datenbankumfang und Ordnerregeln aller ihr zugewiesenen Server. Persistente Sicherungen werden ausschließlich als Zstandard-Archive geschrieben; nur Current Sync bleibt ein direkt nutzbarer Spiegel.</p></div></div>
+<div class="page-head"><div><h1>Policies</h1><p class="muted">Eine Policy bestimmt, wann die zugewiesenen Server sichern, was sie sichern und wie lange es bleibt.</p></div></div>
 {% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
-<section class="policy-grid">{% for policy in policies %}<a class="panel policy-card" href="/policies/{{ policy.id }}"><div><p class="eyebrow">{{ policy.client_count }} Server · {{ policy.path_count }} Pfade{% if policy.is_default %} · Standard für neue Server{% endif %}</p><h2>{{ policy.name }}</h2><p class="muted">{{ policy.description or 'Keine Beschreibung' }}</p></div><span class="status {{ 'ok' if policy.active else 'stale' }}">{{ 'Aktiv' if policy.active else 'Inaktiv' }}</span><small>{{ schedules[policy.id] }} · Retention {{ (policy.retention_days ~ ' Tage / min. ' ~ policy.minimum_snapshots_to_keep) if policy.cleanup_enabled else 'deaktiviert' }} · Datenbanken {{ 'aktiv' if policy.mariadb_databases_enabled else 'aus' }} · Benutzer/Rechte {{ 'aktiv' if policy.mariadb_users_enabled else 'aus' }} · PostgreSQL {{ 'aktiv' if policy.postgresql_databases_enabled or policy.postgresql_roles_enabled else 'aus' }} · Crontab {{ 'aktiv' if policy.crontab_enabled else 'aus' }} · Mail {{ mail_summaries[policy.id] }}</small></a>{% else %}<div class="panel empty">Noch keine Policies vorhanden.</div>{% endfor %}</section>
+<section class="policy-grid">{% for policy in policies %}<article class="panel record-card">
+  <div class="panel-head"><h2><a href="/policies/{{ policy.id }}">{{ policy.name }}</a></h2>{% if not policy.active %}<span class="status stale">Inaktiv</span>{% elif policy.is_default %}<span class="status ok">Standard für neue Server</span>{% endif %}</div>
+  {% if policy.description %}<p class="muted">{{ policy.description }}</p>{% endif %}
+  <dl><dt>Server</dt><dd>{{ policy.client_count }}</dd><dt>Zeitplan</dt><dd>{{ schedules[policy.id] }}</dd><dt>Aufbewahrung</dt><dd>{{ (policy.retention_days ~ ' Tage, mind. ' ~ policy.minimum_snapshots_to_keep ~ ' Stände') if policy.cleanup_enabled else 'unbegrenzt' }}</dd><dt>Umfang</dt><dd>{{ policy.path_count }} Ordner{{ ', MariaDB' if policy.mariadb_databases_enabled or policy.mariadb_users_enabled }}{{ ', PostgreSQL' if policy.postgresql_databases_enabled or policy.postgresql_roles_enabled }}{{ ', Crontab' if policy.crontab_enabled }}</dd><dt>Mail</dt><dd>{{ mail_summaries[policy.id] }}</dd></dl>
+</article>{% else %}<div class="panel empty">Noch keine Policies vorhanden.</div>{% endfor %}</section>
 {% if user.role == 'admin' %}
+{% set blank = {'name': '', 'description': '', 'schedule_hour': defaults.default_schedule_hour, 'schedule_minute': defaults.default_schedule_minute, 'interval_hours': defaults.default_interval_hours, 'start_offset_minutes': 0, 'cleanup_enabled': cleanup_defaults.enabled, 'retention_days': cleanup_defaults.snapshot_retention_days, 'minimum_snapshots_to_keep': cleanup_defaults.minimum_snapshots_to_keep, 'mariadb_databases_enabled': true, 'mariadb_users_enabled': true, 'postgresql_databases_enabled': true, 'postgresql_roles_enabled': true, 'crontab_enabled': true, 'mail_on_success': true, 'mail_on_failure': true, 'mail_on_skipped': false} %}
 <details class="panel disclosure"{% if not policies %} open{% endif %}>
   <summary>Policy anlegen</summary>
-  <p class="muted">Der Zeitplan gilt für alle zugewiesenen Server.</p>
-  <form method="post" action="/policies" class="stack">
-    <input type="hidden" name="csrf_token" value="{{ csrf }}">
-    <div class="form-grid">
-      <label>Name<input name="name" minlength="3" maxlength="80" required placeholder="Webserver Standard"></label>
-      <label>Beschreibung<input name="description" maxlength="1000" placeholder="Zweck und Aufbewahrungsmodell"></label>
-    </div>
-    <div class="form-grid">
-      <label>Wunschzeit<small>Anker des Zeitplans, Stunde und Minute</small><span class="time-inputs"><input type="number" name="schedule_hour" min="0" max="23" value="{{ defaults.default_schedule_hour }}" required aria-label="Stunde"><input type="number" name="schedule_minute" min="0" max="59" value="{{ defaults.default_schedule_minute }}" required aria-label="Minute"></span></label>
-      <label>Backup-Intervall<small>Abstand zwischen zwei fälligen Backups</small><select name="interval_hours">{% for choice in interval_choices %}<option value="{{ choice }}" {% if choice == defaults.default_interval_hours %}selected{% endif %}>{% if choice < 24 %}alle {{ choice }} Stunden{% elif choice == 24 %}alle 24 Stunden (täglich){% else %}alle {{ choice }} Stunden ({{ (choice / 24)|int }} Tage){% endif %}</option>{% endfor %}</select></label>
-      <label>Zufälliger Startversatz<small>± Minuten um die Wunschzeit; 0 schaltet ihn ab</small><input type="number" name="start_offset_minutes" min="0" max="120" value="0" required></label>
-    </div>
-    <div class="form-block">
-      <div><p class="eyebrow">Aufbewahrung</p><h2>Automatisches Cleanup</h2><p class="muted">Gilt für die datierten Backup-Ordner aller zugewiesenen <code>backup_*</code>-Konten. <code>current/</code> wird nie durch die Retention gelöscht.</p></div>
-      <div class="form-grid"><label>Retention in Tagen<input type="number" name="retention_days" min="1" max="3650" value="{{ cleanup_defaults.snapshot_retention_days }}" required></label><label>Mindestens behaltene Stände<input type="number" name="minimum_snapshots_to_keep" min="1" max="100" value="{{ cleanup_defaults.minimum_snapshots_to_keep }}" required></label></div>
-      <div class="checks"><label><input type="checkbox" name="cleanup_enabled" {% if cleanup_defaults.enabled %}checked{% endif %}> Cleanup für diese Policy aktiv</label></div>
-    </div>
-    <div class="checks">
-      <label><input type="checkbox" name="mariadb_databases_enabled" checked> MariaDB-Datenbanken: Schemas und Daten</label>
-      <label><input type="checkbox" name="mariadb_users_enabled" checked> MariaDB-Benutzer und Rechte</label>
-      <label><input type="checkbox" name="postgresql_databases_enabled" checked> PostgreSQL-Datenbanken</label>
-      <label><input type="checkbox" name="postgresql_roles_enabled" checked> PostgreSQL-Rollen und Rechte</label>
-      <label><input type="checkbox" name="crontab_enabled" checked> Root-Crontab (<code>crontab -l</code>)</label>
-      <label><input type="checkbox" name="mail_on_success" checked> Mail bei erfolgreichem Backup</label>
-      <label><input type="checkbox" name="mail_on_failure" checked> Mail bei fehlgeschlagenem Backup</label>
-      <label><input type="checkbox" name="mail_on_skipped"> Mail bei abgelehntem Backup</label>
-    </div>
-    <div class="actions"><button class="primary">Policy anlegen</button></div>
+  <form method="post" action="/policies"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+    {{ policy_fields(blank, interval_choices, cleanup_defaults) }}
+    <div class="setting-actions"><button class="primary">Policy anlegen</button></div>
   </form>
 </details>
 {% endif %}
