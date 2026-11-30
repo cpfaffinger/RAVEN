@@ -968,7 +968,7 @@ def snapshot_account_values(account: sqlite3.Row) -> dict[str, str]:
     try:
         return json.loads(decrypt_deployment_token(account["values_ciphertext"]))
     except (RuntimeError, ValueError):
-        LOG.error("Zugang %s kann nicht entschluesselt werden", account["name"])
+        LOG.error("Snapshot-Profil %s kann nicht entschluesselt werden", account["name"])
         return {}
 
 

@@ -7,10 +7,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from portal_harness import (  # noqa: E402
     PortalTestCase, hours_ago, hours_ahead, portal_app as app, portal_core as core,
-    portal_routes_dashboard as routes_dashboard, portal_workers as workers,
+    portal_routes_dashboard as routes_dashboard, portal_routes_snapshots as routes_snapshots,
+    portal_workers as workers,
 )
+import backup_check  # noqa: E402
 import snapshots  # noqa: E402
 from snapshot_providers import PROVIDERS  # noqa: E402
 
@@ -76,7 +80,7 @@ class SnapshotTestCase(PortalTestCase):
 
 class AccountTests(SnapshotTestCase):
     def test_every_registered_provider_offers_its_own_form(self):
-        page = self.admin.get("/snapshots").text
+        page = self.admin.get("/snapshots/accounts").text
         for provider in PROVIDERS.values():
             self.assertIn(f'name="provider" value="{provider.key}"', page)
             for field in provider.fields:
@@ -85,7 +89,7 @@ class AccountTests(SnapshotTestCase):
     def test_values_are_encrypted_and_secrets_never_shown(self):
         self.assertEqual(self.create_account().status_code, 303)
         self.assertNotIn("streng-geheim", str(self.rows("SELECT * FROM snapshot_accounts")))
-        page = self.admin.get("/snapshots").text
+        page = self.admin.get("/snapshots/accounts").text
         self.assertNotIn("streng-geheim", page)
         self.assertIn('value="p1"', page)
 
@@ -109,7 +113,10 @@ class AccountTests(SnapshotTestCase):
     def test_the_connection_test_hands_over_the_values_and_offers_the_instances(self):
         account_id = self.account()
         self.assertEqual(OtherProvider.seen, {"project": "p1", "token": "streng-geheim"})
-        self.assertIn(f'<option value="{account_id}:srv-7">', self.admin.get("/snapshots").text)
+        self.assertIn(f'<option value="{account_id}:srv-7" selected>', self.admin.get("/snapshots/targets/new").text)
+        overview = self.admin.get("/snapshots").text
+        self.assertIn("OHNE SNAPSHOT", overview)
+        self.assertIn(f"/snapshots/targets/new?instance={account_id}%3Asrv-7", overview)
 
     def test_a_failed_connection_test_shows_the_reason(self):
         self.create_account()
@@ -138,14 +145,19 @@ class AccountTests(SnapshotTestCase):
         self.admin.submit(path)
         self.assertEqual(self.count("snapshot_accounts"), 0)
 
+    def assert_pages_render(self):
+        for path in ("/snapshots", "/snapshots/accounts", "/snapshots/targets/new"):
+            with self.subTest(path):
+                self.assertEqual(self.admin.get(path).status_code, 200)
+
     def test_unreadable_values_and_removed_providers_do_not_break_the_page(self):
         self.account()
         self.execute("UPDATE snapshot_accounts SET values_ciphertext='kaputt'")
-        self.assertEqual(self.admin.get("/snapshots").status_code, 200)
+        self.assert_pages_render()
         with self.assertRaisesRegex(RuntimeError, "API-Token"):
             workers.snapshot_provider(self.row("SELECT * FROM snapshot_accounts"))
         self.execute("UPDATE snapshot_accounts SET provider='weg'")
-        self.assertEqual(self.admin.get("/snapshots").status_code, 200)
+        self.assert_pages_render()
         with self.assertRaisesRegex(RuntimeError, "Unbekannter"):
             workers.snapshot_provider(self.row("SELECT * FROM snapshot_accounts"))
 
@@ -200,6 +212,71 @@ class TargetTests(SnapshotTestCase):
         self.assertFalse(self.admin.get(f"/snapshots/runs/{run_id}/output").json()["running"])
         self.assertIn(f"/snapshots/runs/{run_id}", self.admin.get("/?activity=snapshot").text)
         self.assertEqual(len(routes_dashboard.activity_feed("snapshot")), 1)
+
+
+class OverviewTests(SnapshotTestCase):
+    def state(self, name="host0", run=None, **columns):
+        target_id = self.add_target(name, **columns)
+        if run:
+            self.add_run(target_id, **run)
+        with closing(core.db()) as connection:
+            row = connection.execute(routes_snapshots.TARGETS_SQL + "WHERE t.id=?", (target_id,)).fetchone()
+            return routes_snapshots.target_view(connection, row)
+
+    def test_the_state_matches_what_the_checker_would_say(self):
+        fresh = {"status": "success", "finished_at": hours_ago(3), "summary": "raven-20261201-040000 angelegt, x entfernt"}
+        old = {**fresh, "finished_at": hours_ago(40)}
+        for label, run, columns in (
+            ("AKTUELL", fresh, {"last_status": "success"}),
+            ("ÜBERFÄLLIG", old, {"last_status": "success"}),
+            ("FEHLER", fresh, {"last_status": "failure", "last_message": "HTTP 409"}),
+            ("FEHLER", fresh, {"last_status": "interrupted"}),
+            ("AUSSTEHEND", None, {}),
+            ("ÜBERFÄLLIG", None, {"created_at": hours_ago(40)}),
+            ("PAUSIERT", fresh, {"enabled": 0, "last_status": "failure"}),
+            ("LÄUFT", {"status": "running"}, {"last_status": "failure"}),
+        ):
+            with self.subTest(label, columns=columns):
+                name = f"srv{self.count('snapshot_targets')}"
+                self.assertEqual(self.state(name, run, **columns)["state"]["label"], label)
+        self.assertEqual(routes_snapshots.MAX_AGE_HOURS, backup_check.SNAPSHOT_MAX_AGE_HOURS)
+
+    def test_the_view_names_the_snapshot_and_its_age(self):
+        view = self.state(run={
+            "status": "success", "finished_at": hours_ago(3.5), "summary": "raven-20261201-040000 angelegt, x entfernt",
+        })
+        self.assertEqual(view["snapshot_name"], "raven-20261201-040000")
+        self.assertEqual(view["last_success_age"], "vor 3 Std.")
+        self.assertEqual(routes_snapshots.age_text(0.5), "vor 30 Min.")
+        self.assertEqual(routes_snapshots.age_text(73), "vor 3 Tagen")
+
+    def test_the_history_holds_the_newest_runs_oldest_first(self):
+        target_id = self.add_target()
+        ids = [self.add_run(target_id, "success") for _ in range(routes_snapshots.HISTORY_RUNS + 2)]
+        with closing(core.db()) as connection:
+            row = connection.execute(routes_snapshots.TARGETS_SQL).fetchone()
+            view = routes_snapshots.target_view(connection, row)
+        self.assertEqual([run["id"] for run in view["history"]], ids[2:])
+
+    def test_the_overview_shows_profile_status_and_problems_first(self):
+        self.add_target("aaa-gut", last_status="success")
+        self.add_target("zzz-kaputt", last_status="failure", last_message="HTTP 409 Limit")
+        page = self.admin.get("/snapshots").text
+        for text in ("Zugang A", "Other Hoster", "FEHLER", "HTTP 409 Limit", "OHNE SNAPSHOT"):
+            self.assertIn(text, page)
+        self.assertLess(page.index("zzz-kaputt"), page.index("aaa-gut"))
+
+    def test_the_pages_use_no_inline_styles(self):
+        target_id = self.add_target(last_status="success")
+        self.add_run(target_id, "success", started_at=hours_ago(1), finished_at=core.now_iso())
+        for path in ("/snapshots", f"/snapshots/targets/{target_id}", "/snapshots/accounts", "/snapshots/targets/new"):
+            with self.subTest(path):
+                response = self.admin.get(path)
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn(" style=", response.text)
+
+    def test_an_unknown_target_is_not_found(self):
+        self.assertEqual(self.admin.get("/snapshots/targets/99").status_code, 404)
 
 
 class ScheduleTests(SnapshotTestCase):

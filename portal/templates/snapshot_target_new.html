@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% from "snapshot_macros.html" import time_fields %}
+{% block title %}Server hinzufügen · Snapshots{% endblock %}
+{% block content %}
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/snapshots">Snapshots</a><span class="sep">/</span><span class="current">Server hinzufügen</span></p><h1>Server hinzufügen</h1><p class="muted">Zur Auswahl stehen alle Server der geprüften Profile, die noch keinen Snapshot haben.</p></div></div>
+<section class="panel">
+  {% if uncovered %}<form method="post" action="/snapshots/targets" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    <div class="form-grid">
+      <label>Server<small>Profil, Name, Adresse und Instanz-ID</small><select name="instance" required>{% for item in uncovered %}<option value="{{ item.value }}" {% if item.value == selected.value %}selected{% endif %}>{{ item.account_name }}: {{ item.label }} · ID {{ item.ref }}</option>{% endfor %}</select></label>
+      <label>Name<small>Erscheint im Checker als SNAPSHOT_Name</small><input name="name" value="{{ selected.name }}" minlength="3" maxlength="60" required></label>
+    </div>
+    <div class="form-grid">{{ time_fields(5, 0) }}</div>
+    <div class="actions"><a class="secondary button" href="/snapshots">Abbrechen</a><button class="primary">Server hinzufügen</button></div>
+  </form>{% else %}<p class="muted">Alle bekannten Server haben bereits einen Snapshot. Neue Server erscheinen, sobald die Verbindung ihres Profils erneut geprüft wurde.</p><div class="actions"><a class="secondary button" href="/snapshots/accounts">Profile verwalten</a></div>{% endif %}
+</section>
+{% endblock %}

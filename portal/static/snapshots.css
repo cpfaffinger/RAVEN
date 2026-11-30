@@ -1,0 +1,19 @@
+.snapshot-table { min-width: 1080px; }
+.snapshot-table td small code { font-size: 11px; }
+.snapshot-hint { max-width: 34ch; overflow-wrap: anywhere; }
+.snapshot-actions { text-align: right; }
+.snapshot-actions form { display: inline-block; margin: 0 .75rem 0 0; }
+.snapshot-actions button, .snapshot-actions .button { padding: 6px 11px; font-size: 13px; }
+.snapshot-actions button:disabled { opacity: .45; cursor: not-allowed; }
+.snapshot-actions .button { color: var(--ink); }
+.snapshot-edit { margin-top: 1rem; }
+tr.uncovered td { background: #fffaf1; }
+
+/* One bar per run, oldest on the left. */
+.run-history { display: inline-flex; gap: 3px; align-items: center; }
+.run-dot { display: block; width: 8px; height: 22px; border-radius: 3px; background: #c7d3d9; }
+.run-dot:hover { outline: 2px solid rgba(22, 160, 133, .35); }
+.run-dot.success { background: #3aa87c; }
+.run-dot.failure, .run-dot.interrupted { background: var(--bad); }
+.run-dot.queued, .run-dot.running { background: #6f9bcf; }
+.snapshot-facts a:not(.run-dot) { color: var(--accent2); font-weight: 700; text-decoration: none; }

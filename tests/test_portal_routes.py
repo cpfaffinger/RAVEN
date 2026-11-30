@@ -30,7 +30,7 @@ PAGES_FOR_EVERY_USER = {
     "/", "/manual", "/account", "/checker", "/policies", "/policies/{policy_id}", "/clients/{client_id}",
 }
 ADMIN_PAGES = (
-    "/users", "/mirrors", "/snapshots", "/processes", "/settings/smtp", "/settings/application",
+    "/users", "/mirrors", "/snapshots", "/snapshots/accounts", "/snapshots/targets/new", "/processes", "/settings/smtp", "/settings/application",
     "/certificates", "/clients/new", "/explorer",
 )
 LOGIN_POSTS = {"/login", "/login/passkey/options", "/login/passkey"}

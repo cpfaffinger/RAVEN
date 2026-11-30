@@ -296,13 +296,15 @@ Wird ein Ziel im Portal entfernt, verschwinden Zugangsdaten, Zeitplan und Histor
 
 RAVEN kann einmal täglich einen Snapshot ganzer Server direkt beim Hoster anlegen. Verwaltet wird das admin-only unter **Snapshots**. Snapshots sind von den Backups getrennt: eigene Ziele, eigener Zeitplan, eigener Worker, kein Bezug zu Policies oder Agenten. Gesteuert werden sie vom Portal und nicht vom gesicherten Server; ein kompromittierter Quellserver hat damit keinen Zugriff auf die API.
 
-1. Einen **Zugang** zum Anbieter anlegen. Alle Werte liegen verschlüsselt in SQLite, geheime werden nie wieder angezeigt. Mehrere Zugänge je Anbieter sind möglich.
+1. Unter **Profile verwalten** ein **Profil** mit den API-Daten des Anbieters anlegen. Alle Werte liegen verschlüsselt in SQLite, geheime werden nie wieder angezeigt. Mehrere Profile je Anbieter sind möglich.
 2. **Verbindung prüfen** meldet sich an und liest die Instanzen.
-3. Instanz als **Ziel** auswählen und Uhrzeit festlegen; Standard ist 05:00 Uhr.
+3. Unter **Server hinzufügen** den Server auswählen und die Uhrzeit festlegen; Standard ist 05:00 Uhr.
+
+Die Übersicht zeigt je Server Profil, Status, letzten Snapshot, die letzten 14 Läufe und den nächsten Termin. Server, die ein Profil kennt, die aber keinen Snapshot haben, stehen als **Ohne Snapshot** in derselben Tabelle.
 
 Jeder Lauf legt zuerst den neuen Snapshot `raven-JJJJMMTT-HHMMSS` (UTC) an, wartet, bis ihn der Anbieter in zwei aufeinanderfolgenden Abfragen fertig meldet, und löscht erst dann den vorherigen. Gelöscht werden ausschließlich Snapshots mit genau diesem Namensmuster. Von Hand angelegte bleiben unberührt, belegen aber einen Platz, wenn der Anbieter die Anzahl begrenzt; für die Rotation muss einer frei sein. Schlägt das Anlegen fehl, bleibt der bisherige Snapshot erhalten. Hat ein früherer Lauf mehrere eigene Snapshots hinterlassen, behält der nächste nur den neuesten fertigen.
 
-Ein fehlgeschlagener oder unterbrochener Lauf wird nach zwei Stunden wiederholt. Der Checker führt jedes aktive Ziel als `SNAPSHOT_<Name>` und meldet es, wenn der letzte Lauf fehlgeschlagen ist oder seit mehr als 36 Stunden kein Snapshot gelungen ist. Wird ein Ziel entfernt, bleiben seine Snapshots beim Anbieter bestehen. Ein Snapshot liegt auf derselben Infrastruktur wie der Server und ersetzt kein Backup.
+Ein fehlgeschlagener oder unterbrochener Lauf wird nach zwei Stunden wiederholt. Der Checker führt jeden aktiven Server als `SNAPSHOT_<Name>` und meldet es, wenn der letzte Lauf fehlgeschlagen ist oder seit mehr als 36 Stunden kein Snapshot gelungen ist. Wird ein Server entfernt, bleiben seine Snapshots beim Anbieter bestehen. Ein Snapshot liegt auf derselben Infrastruktur wie der Server und ersetzt kein Backup.
 
 ### Anbieter
 
@@ -310,9 +312,9 @@ Ein fehlgeschlagener oder unterbrochener Lauf wird nach zwei Stunden wiederholt.
 |---|---|---|
 | Contabo | Benutzername, Kunden-ID, Client-Secret, Passwort des API-Benutzers | Meldet keinen Snapshot-Status; „fertig“ heißt, dass Contabo ihn auflistet |
 
-Ein weiterer Anbieter ist eine Unterklasse von `snapshots.Provider` mit vier Operationen (Instanzen lesen, Snapshots lesen, anlegen, löschen) und den Feldern seines Zugangs, eingetragen in `portal/snapshot_providers.py`. Rotation, Datenbank, Formulare und Alarme bleiben unverändert.
+Ein weiterer Anbieter ist eine Unterklasse von `snapshots.Provider` mit vier Operationen (Instanzen lesen, Snapshots lesen, anlegen, löschen) und den Feldern seines Profils, eingetragen in `portal/snapshot_providers.py`. Rotation, Datenbank, Formulare und Alarme bleiben unverändert.
 
-Ein Zugang kann so viel wie der Benutzer, zu dem er gehört. Empfohlen ist ein eigener Benutzer beim Anbieter, der nur Instanzen lesen sowie Snapshots lesen, anlegen und löschen darf.
+Ein Profil kann so viel wie der Benutzer, zu dem es gehört. Empfohlen ist ein eigener Benutzer beim Anbieter, der nur Instanzen lesen sowie Snapshots lesen, anlegen und löschen darf.
 
 ## Anmeldung mit Passkey
 

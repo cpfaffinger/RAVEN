@@ -1,0 +1,15 @@
+{% macro history(runs) -%}
+<span class="run-history" role="img" aria-label="Letzte {{ runs|length }} Läufe">{% for run in runs %}<a class="run-dot {{ run.status }}" href="/snapshots/runs/{{ run.id }}" title="{{ (run.finished_at or run.requested_at)|stamp }} · {{ run.status|upper }}"></a>{% else %}<span class="muted">–</span>{% endfor %}</span>
+{%- endmacro %}
+
+{% macro runs_table(runs, with_target) -%}
+<div class="table-wrap"><table><thead><tr><th>Lauf</th>{% if with_target %}<th>Server</th>{% endif %}<th>Gestartet</th><th>Auslöser</th><th>Status</th><th>Dauer</th><th>Ergebnis</th></tr></thead><tbody>{% for run in runs %}<tr><td><a href="/snapshots/runs/{{ run.id }}">#{{ run.id }}</a></td>{% if with_target %}<td><a href="/snapshots/targets/{{ run.target_id }}">{{ run.target_name }}</a></td>{% endif %}<td>{{ (run.started_at or run.requested_at)|stamp }}</td><td>{{ run.requested_by_name or 'Zeitplan' }}</td><td><span class="status {{ run.status }}">{{ run.status|upper }}</span></td><td>{{ run.duration }}</td><td>{{ run.summary or '–' }}</td></tr>{% else %}<tr><td colspan="7" class="empty">Noch keine Läufe.</td></tr>{% endfor %}</tbody></table></div>
+{%- endmacro %}
+
+{% macro field_inputs(fields, stored) -%}
+<div class="form-grid">{% for field in fields %}<label>{{ field.label }}<small>{% if stored and field.secret %}Hinterlegt; leer lassen, um den Wert beizubehalten{% else %}{{ field.hint }}{% endif %}</small><input {% if field.secret %}type="password" autocomplete="new-password"{% else %}value="{{ field.value or '' }}" autocomplete="off"{% endif %} name="field_{{ field.key }}" maxlength="2000" {% if not (stored and field.secret) %}required{% endif %}></label>{% endfor %}</div>
+{%- endmacro %}
+
+{% macro time_fields(hour, minute) -%}
+<label>Uhrzeit<small>Täglich, Ortszeit des Portals; Stunde und Minute</small><span class="time-inputs"><input type="number" name="schedule_hour" min="0" max="23" value="{{ hour }}" required aria-label="Stunde"><input type="number" name="schedule_minute" min="0" max="59" value="{{ minute }}" required aria-label="Minute"></span></label>
+{%- endmacro %}
