@@ -279,7 +279,7 @@ SORTS = ("state", "server", "volume", "storage", "agent")
 AGENT_PROBLEMS = {"unconverted", "offline", "legacy"}
 STATE_VIEWS = {
     "OK": ("ok", "Aktuell"), "STALE": ("stale", "Überfällig"), "ERROR": ("error", "Fehler"),
-    "FAILURE": ("error", "Fehler"), "RUNNING": ("running", "Läuft"), "SUCCESS": ("unknown", "Ungeprüft"),
+    "FAILURE": ("error", "Fehler"), "RUNNING": ("running", "Läuft"), "SUCCESS": ("unknown", "Noch nicht geprüft"),
 }
 STATE_RANKS = {"error": 0, "stale": 1, "unknown": 2}
 
@@ -363,13 +363,13 @@ def server_view(client: dict[str, Any], result: dict[str, Any], script_digest: s
     except (TypeError, json.JSONDecodeError):
         payload = {}
     status = result.get("status") or ("RUNNING" if client["last_event"] == "started" else client["last_event"])
-    css, label = STATE_VIEWS.get(str(status or "").upper(), ("unknown", "Unbekannt"))
+    css, label = STATE_VIEWS.get(str(status or "").upper(), ("unknown", "Noch nicht geprüft"))
     # Without its account the server cannot deliver backups, whatever the last check said.
     if not client["account_exists"]:
         css, label = "error", "Systemkonto fehlt"
     client["state"] = {"css": css, "label": label}
     client["result"] = result
-    client["last_backup_at"] = result.get("latest") or client["last_event_at"]
+    client["last_backup_at"] = result.get("latest") or client["last_success_at"]
     client["volume_bytes"] = backup_volume(result, payload)
     client["volume"] = format_size(client["volume_bytes"]) if client["volume_bytes"] is not None else "Noch keine Messung"
     client["volume_source"] = (
@@ -413,7 +413,7 @@ def overview_summary(clients: list[dict[str, Any]], counts: dict[str, int]) -> s
         text for text in (
             count_text(counts["error"], "Server mit Fehler", "Server mit Fehler") if counts["error"] else "",
             count_text(counts["stale"], "Backup überfällig", "Backups überfällig") if counts["stale"] else "",
-            count_text(counts["unknown"], "Server ungeprüft", "Server ungeprüft") if counts["unknown"] else "",
+            count_text(counts["unknown"], "Server noch nicht geprüft", "Server noch nicht geprüft") if counts["unknown"] else "",
             count_text(counts["agent"], "Agent braucht Aufmerksamkeit", "Agenten brauchen Aufmerksamkeit")
             if counts["agent"] else "",
         ) if text

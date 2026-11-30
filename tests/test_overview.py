@@ -148,7 +148,13 @@ class OverviewTests(PortalTestCase):
     def test_an_agent_report_alone_is_not_a_checked_backup(self):
         self.add_client("alpha", last_event="success", last_event_at=hours_ago(1), last_poll_at=hours_ago(0.01),
                         agent_script_sha256=core.agent_script_asset()[0])
-        self.assertIn("1 Server ungeprüft", self.admin.get("/").text)
+        self.assertIn("1 Server noch nicht geprüft", self.admin.get("/").text)
+
+    def test_a_heartbeat_is_not_taken_for_a_backup(self):
+        self.add_client("alpha", last_event="heartbeat", last_event_at=hours_ago(1), last_success_at=hours_ago(30))
+        page = self.admin.get("/").text
+        self.assertIn("vor 30 Std.", page)
+        self.assertNotIn("vor 1 Std.", page)
 
     def test_the_page_shows_the_share_of_all_backup_data(self):
         self.server("alpha", storage_bytes=300)
