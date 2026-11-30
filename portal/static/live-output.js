@@ -23,7 +23,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (stick) output.scrollTop = output.scrollHeight;
       }
       if (badge) {
-        badge.textContent = data.status.toUpperCase();
+        badge.textContent = data.label;
         badge.className = "status live-status " + data.status;
       }
       if (!data.running) {

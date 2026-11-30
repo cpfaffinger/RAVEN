@@ -131,7 +131,6 @@ class RoleTests(PortalTestCase):
         link = f'href="/clients/{self.agent.id}/explorer"'
         admin_page = self.admin.get("/").text
         self.assertIn(link, admin_page)
-        self.assertIn('class="mode-icon', admin_page)
         self.assertNotIn(link, self.viewer.get("/").text)
 
     def test_every_other_page_is_forbidden_for_a_viewer(self):

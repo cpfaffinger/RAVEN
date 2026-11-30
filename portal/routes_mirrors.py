@@ -14,7 +14,7 @@ import mirror as mirror_module
 
 from core import HOME_ROOT, db, encrypt_deployment_token, format_size, now_iso, parsed_timestamp
 from auth import audit, require_user, verify_csrf
-from rendering import render
+from rendering import render, status_label
 from workers import MIRROR_WAKEUP
 
 
@@ -323,6 +323,7 @@ def mirror_run_output(request: Request, run_id: int):
         raise HTTPException(404)
     return JSONResponse({
         "status": str(run["status"]),
+        "label": status_label(run["status"]),
         "running": str(run["status"]) in {"queued", "running"},
         "output": str(run["output"] or ""),
         "summary": str(run["summary"] or ""),

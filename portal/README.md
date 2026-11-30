@@ -44,7 +44,7 @@ Der admin-only **Backup Explorer** durchsucht bestehende Client-Homes read-only.
 
 Der zentrale Checker läuft als eigener Worker innerhalb des Portalprozesses. Aktivierung und Intervall sowie normale, erzwungene, Dry-Run- und SMTP-Prüfungen werden unter **Checker** gesteuert. SQLite verhindert überlappende Läufe und hält die letzten 100 Ergebnisse; der frühere Checker-Cronjob wird nicht mehr benötigt. Bei jedem Lauf erhält der Checker die Cleanup-Vorgaben der aktuell zugewiesenen Policies. `current/` bleibt von der Rotation ausgenommen; globale Fristen gelten weiterhin für unvollständige und historische Legacy-Reste.
 
-Die Übersicht weist den gesamten, belegten und freien Platz des Backup-Zieldateisystems aus. Ein eigener Storage-Worker misst beim Portalstart und danach stündlich den vollständig belegten Platz jedes aktiven Client-Homes; die Werte bleiben in SQLite erhalten, sind nach Größe sortierbar und können admin-only sofort aktualisiert werden. „Letztes Backup“ und „Gesamt auf Ziel“ sind getrennte Werte.
+Die Übersicht weist den gesamten, belegten und freien Platz des Backup-Zieldateisystems aus. Ein eigener Storage-Worker misst beim Portalstart und danach stündlich den vollständig belegten Platz jedes aktiven Client-Homes; die Werte bleiben in SQLite erhalten, sind nach Größe sortierbar und können admin-only sofort aktualisiert werden. „Letztes Backup“ und „Belegt am Ziel“ sind getrennte Werte.
 
 ## Relevante Dateien
 

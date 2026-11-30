@@ -115,7 +115,7 @@ class AccountTests(SnapshotTestCase):
         self.assertEqual(OtherProvider.seen, {"project": "p1", "token": "streng-geheim"})
         self.assertIn(f'<option value="{account_id}:srv-7" selected>', self.admin.get("/snapshots/targets/new").text)
         overview = self.admin.get("/snapshots").text
-        self.assertIn("OHNE SNAPSHOT", overview)
+        self.assertIn('stale">Ohne Snapshot<', overview)
         self.assertIn(f"/snapshots/targets/new?instance={account_id}%3Asrv-7", overview)
 
     def test_a_failed_connection_test_shows_the_reason(self):
@@ -227,14 +227,14 @@ class OverviewTests(SnapshotTestCase):
         fresh = {"status": "success", "finished_at": hours_ago(3), "summary": "raven-20261201-040000 angelegt, x entfernt"}
         old = {**fresh, "finished_at": hours_ago(40)}
         for label, run, columns in (
-            ("AKTUELL", fresh, {"last_status": "success"}),
-            ("ÜBERFÄLLIG", old, {"last_status": "success"}),
-            ("FEHLER", fresh, {"last_status": "failure", "last_message": "HTTP 409"}),
-            ("FEHLER", fresh, {"last_status": "interrupted"}),
-            ("AUSSTEHEND", None, {}),
-            ("ÜBERFÄLLIG", None, {"created_at": hours_ago(40)}),
-            ("PAUSIERT", fresh, {"enabled": 0, "last_status": "failure"}),
-            ("LÄUFT", {"status": "running"}, {"last_status": "failure"}),
+            ("Aktuell", fresh, {"last_status": "success"}),
+            ("Überfällig", old, {"last_status": "success"}),
+            ("Fehler", fresh, {"last_status": "failure", "last_message": "HTTP 409"}),
+            ("Fehler", fresh, {"last_status": "interrupted"}),
+            ("Ausstehend", None, {}),
+            ("Überfällig", None, {"created_at": hours_ago(40)}),
+            ("Pausiert", fresh, {"enabled": 0, "last_status": "failure"}),
+            ("Läuft", {"status": "running"}, {"last_status": "failure"}),
         ):
             with self.subTest(label, columns=columns):
                 name = f"srv{self.count('snapshot_targets')}"
@@ -262,7 +262,7 @@ class OverviewTests(SnapshotTestCase):
         self.add_target("aaa-gut", last_status="success")
         self.add_target("zzz-kaputt", last_status="failure", last_message="HTTP 409 Limit")
         page = self.admin.get("/snapshots").text
-        for text in ("Zugang A", "Other Hoster", "FEHLER", "HTTP 409 Limit", "OHNE SNAPSHOT"):
+        for text in ("Zugang A", "Other Hoster", "Fehler", "HTTP 409 Limit", 'stale">Ohne Snapshot<'):
             self.assertIn(text, page)
         self.assertLess(page.index("zzz-kaputt"), page.index("aaa-gut"))
 

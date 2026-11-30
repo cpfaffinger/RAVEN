@@ -3,14 +3,14 @@
 {% block title %}Snapshots · RAVEN{% endblock %}
 {% block body_class %}layout-wide{% endblock %}
 {% block content %}
-<div class="page-head"><div><p class="eyebrow">Kontrolle</p><h1>Snapshots</h1><p class="muted">Einmal täglich ein Snapshot je Server direkt beim Hoster, unabhängig von Backups und Policies.</p></div><div class="page-actions"><a class="secondary button" href="/snapshots/accounts">Profile verwalten</a>{% if accounts %}<a class="primary button" href="/snapshots/targets/new">Server hinzufügen</a>{% endif %}</div></div>
+<div class="page-head"><div><h1>Snapshots</h1><p class="muted">Einmal täglich ein Snapshot je Server direkt beim Hoster, unabhängig von Backups und Policies.</p></div><div class="page-actions"><a class="secondary button" href="/snapshots/accounts">Profile verwalten</a>{% if accounts %}<a class="primary button" href="/snapshots/targets/new">Server hinzufügen</a>{% endif %}</div></div>
 {% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
 <section class="metrics">
   <article><span>Server mit Snapshot</span><strong>{{ targets|length }}</strong></article>
-  <article class="good"><span>Aktuell</span><strong>{{ counts.ok }}</strong></article>
-  <article class="{{ 'bad' if counts.problem else 'good' }}"><span>Probleme</span><strong>{{ counts.problem }}</strong></article>
+  <article><span>Aktuell</span><strong>{{ counts.ok }}</strong></article>
+  <article class="{{ 'bad' if counts.problem }}"><span>Probleme</span><strong>{{ counts.problem }}</strong></article>
   <article><span>Pausiert</span><strong>{{ counts.paused }}</strong></article>
-  <article class="{{ 'warn' if uncovered else 'good' }}"><span>Ohne Snapshot</span><strong>{{ uncovered|length }}</strong></article>
+  <article class="{{ 'warn' if uncovered }}"><span>Ohne Snapshot</span><strong>{{ uncovered|length }}</strong></article>
   <article><span>Profile</span><strong>{{ accounts|length }}</strong></article>
 </section>
 {% if not accounts %}<section class="panel"><div class="onboarding-hint"><strong>Noch kein Profil</strong><span>Ein Profil enthält die API-Daten eines Anbieters. Lege zuerst eines an und prüfe die Verbindung; danach erscheinen dessen Server hier.</span></div><div class="actions"><a class="primary button" href="/snapshots/accounts">Profil anlegen</a></div></section>{% endif %}
@@ -24,12 +24,12 @@
     <td>{% if target.last_success_at %}<strong class="nowrap">{{ target.last_success_age }}</strong><small>{{ target.last_success_at|stamp }}{% if target.snapshot_name %}<br><code>{{ target.snapshot_name }}</code>{% endif %}</small>{% else %}<span class="muted">noch keiner</span>{% endif %}</td>
     <td>{{ history(target.history) }}</td>
     <td class="nowrap">{% if target.enabled %}<strong>{{ target.next_run_at|stamp }}</strong><small>täglich {{ target.schedule }}</small>{% else %}<span class="muted">pausiert</span>{% endif %}</td>
-    <td class="nowrap snapshot-actions"><form method="post" action="/snapshots/targets/{{ target.id }}/run"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary" {% if target.busy %}disabled{% endif %}>Jetzt anlegen</button></form><a href="/snapshots/targets/{{ target.id }}">Details →</a></td>
+    <td class="nowrap snapshot-actions"><form method="post" action="/snapshots/targets/{{ target.id }}/run"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary" {% if target.busy %}disabled{% endif %}>Jetzt anlegen</button></form><a href="/snapshots/targets/{{ target.id }}">Details</a></td>
   </tr>{% endfor %}
   {% for item in uncovered %}<tr class="uncovered">
     <td class="col-server"><strong>{{ item.name }}</strong><small>{{ item.label }}</small></td>
     <td><a href="/snapshots/accounts#profil-{{ item.account_id }}">{{ item.account_name }}</a><small>{{ item.provider_title }}</small></td>
-    <td><span class="status stale">OHNE SNAPSHOT</span></td>
+    <td><span class="status stale">Ohne Snapshot</span></td>
     <td class="muted">–</td><td class="muted">–</td><td class="muted">–</td>
     <td class="nowrap snapshot-actions"><a class="secondary button" href="/snapshots/targets/new?instance={{ item.value|urlencode }}">Einrichten</a></td>
   </tr>{% endfor %}

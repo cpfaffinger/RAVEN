@@ -1008,6 +1008,21 @@ def format_stamp(value: str | None) -> str:
     return parsed.astimezone().strftime("%d.%m.%Y %H:%M")
 
 
+def hours_since(value: str | None) -> float | None:
+    moment = parsed_timestamp(value)
+    return (datetime.now(timezone.utc) - moment).total_seconds() / 3600 if moment else None
+
+
+def age_text(hours: float | None) -> str:
+    if hours is None:
+        return ""
+    if hours < 1:
+        return f"vor {max(0, int(hours * 60))} Min."
+    if hours < 48:
+        return f"vor {int(hours)} Std."
+    return f"vor {int(hours // 24)} Tagen"
+
+
 def system_account_exists(username: str) -> bool:
     try:
         pwd.getpwnam(str(username))

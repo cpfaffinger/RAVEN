@@ -1,0 +1,96 @@
+/* Server overview */
+.overview-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 18px; margin-bottom: 18px; }
+.overview-card { display: grid; align-content: start; gap: 9px; margin: 0; }
+.card-line { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 16px; color: var(--muted); }
+.card-figure { font-size: 22px; font-weight: 650; line-height: 1.3; font-variant-numeric: tabular-nums; }
+.card-figure small { color: var(--muted); font-size: 14px; font-weight: 400; }
+.card-line form { margin: 0; }
+.text-button { min-height: 0; padding: 2px 0; border: 0; background: none; color: var(--accent2); }
+.text-button:hover { text-decoration: underline; }
+
+/* Amounts and shares, drawn as SVG because the Content-Security-Policy drops inline styles. */
+.space-bar { display: block; width: 100%; height: 8px; border-radius: 4px; background: var(--fill); overflow: hidden; margin: 8px 0 4px; }
+.space-bar rect { fill: var(--amount); }
+.space-bar .limit { fill: var(--bad-mark); }
+.space-bar .part-ok { fill: var(--good-mark); }
+.space-bar.full rect { fill: var(--bad-mark); }
+.space-bar .part-running { fill: var(--info-mark); }
+.space-bar .part-unknown { fill: var(--idle-mark); }
+.space-bar .part-stale { fill: var(--warn-mark); }
+.space-bar .part-error { fill: var(--bad-mark); }
+.overview-card .space-bar { margin: 0; }
+td .space-bar { width: 100%; max-width: 130px; height: 4px; border-radius: 2px; margin: 5px 0 0; }
+
+/* One bar per day or run, oldest on the left. Success is solid, a missed day is hollow. */
+.run-history { display: inline-flex; gap: 3px; align-items: center; vertical-align: middle; }
+.run-dot { display: block; width: 8px; height: 20px; border-radius: 2px; background: var(--fill); }
+.run-dot.success { background: var(--good-mark); }
+.run-dot.failure, .run-dot.interrupted { background: var(--bad-mark); }
+.run-dot.queued, .run-dot.running { background: var(--info-mark); }
+.run-dot.missing { border: 2px solid var(--warn-mark); background: none; }
+.run-dot.pending, .run-dot.idle { background: none; border: 1px dashed var(--idle-mark); }
+a.run-dot:hover { outline: 2px solid rgba(23, 160, 133, .4); }
+
+/* Toolbar above a list */
+.list-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; margin: -8px -8px 12px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 2px; }
+.tabs a { padding: 6px 12px; border-radius: 7px; color: var(--muted); text-decoration: none; }
+.tabs a:hover { background: var(--subtle); color: var(--ink); }
+.tabs a.active { background: var(--fill); color: var(--ink); font-weight: 600; }
+.tabs b { margin-left: 4px; font-weight: inherit; font-variant-numeric: tabular-nums; }
+.list-search { display: block; width: 230px; max-width: 100%; }
+.list-search input { min-height: 36px; }
+
+.sort-link { display: inline-flex; align-items: center; gap: 4px; color: inherit; text-decoration: none; }
+.sort-link:hover { color: var(--accent2); }
+.sort-link.active { color: var(--ink); font-weight: 600; }
+
+/* overview.js opens the server on a click anywhere in its row. */
+.server-list { container-type: inline-size; }
+.server-table { min-width: 0; }
+.server-table tr[data-search] { cursor: pointer; }
+.server-table .row-link { color: var(--ink); font-weight: 600; }
+.server-table .nowrap { white-space: nowrap; }
+.server-name { display: grid; grid-template-columns: 9px minmax(0, 1fr); gap: 11px; }
+.server-name .status { align-self: start; margin-top: 6px; gap: 0; font-size: 0; }
+.server-name small { overflow-wrap: anywhere; }
+.server-name .problem { color: var(--bad); font-weight: 600; }
+.server-name .problem.stale, .server-name .problem.unknown { color: var(--warn); }
+.col-actions { width: 1%; white-space: nowrap; }
+.col-actions > span { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.icon-button { display: grid; place-items: center; width: 34px; height: 34px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--muted); }
+.icon-button:hover { border-color: var(--accent2); color: var(--accent2); }
+.col-actions .icon-chevron { color: var(--idle-mark); }
+tr:hover .icon-chevron { color: var(--accent2); }
+
+@container (max-width: 1020px) { .server-table .col-policy { display: none; } }
+@container (max-width: 860px) { .server-table .col-history { display: none; } }
+@container (max-width: 700px) { .server-table .col-storage { display: none; } }
+@container (max-width: 540px) {
+  .server-table thead { display: none; }
+  .server-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 6px 0; border-top: 1px solid var(--line-soft); }
+  .server-table td { padding: 3px var(--pad); border: 0; }
+  .server-table .col-server, .server-table .col-backup, .server-table .col-agent { grid-column: 1; }
+  .server-table .col-backup, .server-table .col-agent { padding-left: 40px; }
+  .server-table .col-actions { grid-column: 2; grid-row: 1 / span 3; align-self: center; width: auto; }
+  .server-table td.empty { grid-column: 1 / -1; padding: 30px var(--pad); }
+}
+
+/* Activity */
+.activity-feed { display: grid; margin: 0; padding: 0; list-style: none; }
+.activity-feed > li { display: grid; grid-template-columns: 96px 90px minmax(0, 1fr); gap: 14px; align-items: baseline; padding: 8px 0; border-top: 1px solid var(--line-soft); }
+.activity-feed > li.empty { display: block; padding: 2rem 0; }
+.activity-feed time { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.activity-kind { color: var(--muted); font-size: 13px; }
+.activity-text { min-width: 0; overflow-wrap: anywhere; }
+.activity-text strong { font-weight: 500; }
+.activity-text a { color: var(--accent2); font-weight: 600; text-decoration: none; }
+.activity-text small { display: block; color: var(--muted); font-size: 12.5px; }
+.activity-feed .status { gap: 0; margin-right: 8px; }
+.activity-failure strong { color: var(--bad); font-weight: 600; }
+.activity-skipped strong, .activity-warning strong { color: var(--warn); font-weight: 600; }
+
+@media (max-width: 700px) {
+  .activity-feed > li { grid-template-columns: auto 1fr; gap: 2px 12px; }
+  .activity-text { grid-column: 1 / -1; }
+}

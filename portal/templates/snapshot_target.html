@@ -7,7 +7,7 @@
 {% if target.state.hint %}<div class="alert {{ 'error' if target.state.css == 'error' else 'warning' }}">{{ target.state.hint }}</div>{% endif %}
 <section class="panel control-panel">
   <div><p class="eyebrow">Snapshot</p><h2>Jetzt anlegen</h2><p class="muted">Legt einen neuen Snapshot an und entfernt danach den vorherigen RAVEN-Snapshot. Der Zeitplan bleibt davon unberührt.</p></div>
-  <div class="control-facts"><span>Letzter Snapshot<strong>{{ target.last_success_age or 'noch keiner' }}</strong></span><span>Nächster Lauf<strong>{{ (target.next_run_at|stamp) if target.enabled else 'PAUSIERT' }}</strong></span>{% if target.busy and runs %}<span>Aktiver Lauf<strong><a href="/snapshots/runs/{{ runs[0].id }}">#{{ runs[0].id }} verfolgen</a></strong></span>{% endif %}</div>
+  <div class="control-facts"><span>Letzter Snapshot<strong>{{ target.last_success_age or 'noch keiner' }}</strong></span><span>Nächster Lauf<strong>{{ (target.next_run_at|stamp) if target.enabled else 'Pausiert' }}</strong></span>{% if target.busy and runs %}<span>Aktiver Lauf<strong><a href="/snapshots/runs/{{ runs[0].id }}">#{{ runs[0].id }} verfolgen</a></strong></span>{% endif %}</div>
   <form method="post" action="/snapshots/targets/{{ target.id }}/run"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="primary" {% if target.busy %}disabled{% endif %}>Snapshot anlegen</button></form>
 </section>
 <section class="detail-grid">

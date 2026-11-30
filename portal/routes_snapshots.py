@@ -13,9 +13,9 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from core import db, encrypt_deployment_token, now_iso, parsed_timestamp
+from core import age_text, db, encrypt_deployment_token, hours_since, now_iso, parsed_timestamp
 from auth import audit, require_user, verify_csrf
-from rendering import render, validated_schedule
+from rendering import render, status_label, validated_schedule
 from snapshot_providers import PROVIDERS
 from snapshots import SNAPSHOT_NAME_RE, Instance, Provider
 from workers import (
@@ -34,21 +34,6 @@ def redirect(message: str, path: str = "/snapshots") -> RedirectResponse:
     return RedirectResponse(f"{path}?message={quote(message)}", status_code=303)
 
 
-def hours_since(value: str | None) -> float | None:
-    moment = parsed_timestamp(value)
-    return (datetime.now(timezone.utc) - moment).total_seconds() / 3600 if moment else None
-
-
-def age_text(hours: float | None) -> str:
-    if hours is None:
-        return ""
-    if hours < 1:
-        return f"vor {max(0, int(hours * 60))} Min."
-    if hours < 48:
-        return f"vor {int(hours)} Std."
-    return f"vor {int(hours // 24)} Tagen"
-
-
 def duration_text(run: sqlite3.Row) -> str:
     started, finished = parsed_timestamp(run["started_at"]), parsed_timestamp(run["finished_at"])
     if not started or not finished:
@@ -63,17 +48,17 @@ def target_state(target: dict[str, Any]) -> dict[str, str]:
         return {"css": css, "label": label, "hint": hint}
 
     if target["busy"]:
-        return state("running", "LÄUFT")
+        return state("running", "Läuft")
     if not target["enabled"]:
-        return state("skipped", "PAUSIERT")
+        return state("skipped", "Pausiert")
     if target["last_status"] in ("failure", "interrupted"):
-        return state("error", "FEHLER", str(target["last_message"] or ""))
+        return state("error", "Fehler", str(target["last_message"] or ""))
     waiting = hours_since(target["last_success_at"] or target["created_at"]) or 0
     if waiting > MAX_AGE_HOURS:
-        return state("error", "ÜBERFÄLLIG", f"Seit {int(waiting)} Stunden kein erfolgreicher Snapshot")
+        return state("error", "Überfällig", f"Seit {int(waiting)} Stunden kein erfolgreicher Snapshot")
     if not target["last_success_at"]:
-        return state("unknown", "AUSSTEHEND")
-    return state("ok", "AKTUELL")
+        return state("unknown", "Ausstehend")
+    return state("ok", "Aktuell")
 
 
 TARGETS_SQL = (
@@ -467,6 +452,7 @@ def snapshot_run_output(request: Request, run_id: int):
     run = run_row(run_id)
     return JSONResponse({
         "status": str(run["status"]),
+        "label": status_label(run["status"]),
         "running": str(run["status"]) in {"queued", "running"},
         "output": str(run["output"] or ""),
         "summary": str(run["summary"] or ""),

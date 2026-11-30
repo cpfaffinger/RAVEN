@@ -1,52 +1,57 @@
 {% extends "base.html" %}
-{% from "macros.html" import space_bar %}
-{% block title %}Übersicht · RAVEN{% endblock %}
+{% from "macros.html" import bars, icon, space_bar %}
+{% block title %}Server · RAVEN{% endblock %}
 {% block body_class %}layout-wide{% endblock %}
 {% block content %}
-{% macro mode_icon(mode) -%}
-{%- set labels = {'timestamped': 'Zeitstempel-Ordner', 'mirror': 'Spiegel', 'none': 'Kein Backup erkannt', 'account': 'Konto fehlt', 'imported': 'Importiert', 'agent': 'Agent'} -%}
-{%- set label = labels.get(mode, mode) -%}
-<span class="mode-icon mode-{{ mode }}" title="{{ label }}" role="img" aria-label="{{ label }}">
-{%- if mode == 'timestamped' -%}<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-{%- elif mode == 'mirror' -%}<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>
-{%- elif mode == 'none' or mode == 'account' -%}<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5v.5"/></svg>
-{%- else -%}<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="6" rx="1.5"/><rect x="4" y="13" width="16" height="6" rx="1.5"/><path d="M8 8h.01M8 16h.01"/></svg>
-{%- endif -%}
-</span>
+{% macro sort_head(key, label, css, first='asc') -%}
+{%- set active = sort == key -%}
+{%- set next = ('desc' if direction == 'asc' else 'asc') if active else first -%}
+<th class="{{ css }}" aria-sort="{{ ('ascending' if direction == 'asc' else 'descending') if active else 'none' }}"><a class="sort-link{{ ' active' if active }}" href="/?show={{ show }}&amp;sort={{ key }}&amp;direction={{ next }}&amp;activity={{ activity }}">{{ label }}{% if active %} <span aria-hidden="true">{{ '↑' if direction == 'asc' else '↓' }}</span>{% endif %}</a></th>
 {%- endmacro %}
-<div class="page-head"><div><p class="eyebrow">Sicherung</p><h1>Server</h1><p class="muted">Aktueller Zustand aller registrierten Quellserver und des Backup-Ziels.</p></div>{% if user.role == 'admin' %}<div class="page-actions"><a class="primary button" href="/clients/new">Neuen Server onboarden</a></div>{% endif %}</div>
+<div class="page-head"><div><h1>Server</h1><p class="muted">{{ summary }}</p></div>{% if user.role == 'admin' %}<div class="page-actions"><a class="primary button" href="/clients/new">Neuen Server onboarden</a></div>{% endif %}</div>
 {% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
-<section class="metrics">
-  <article><span>Server</span><strong>{{ clients|length }}</strong></article>
-  <article class="good"><span>Aktuell</span><strong>{{ counts.OK }}</strong></article>
-  <article class="warn"><span>Überfällig</span><strong>{{ counts.STALE }}</strong></article>
-  <article class="bad"><span>Fehler</span><strong>{{ counts.ERROR }}</strong></article>
-  <article class="{{ 'warn' if pending_agents else 'good' }}"><span>Agent offen</span><strong>{{ pending_agents }}</strong></article>
-  <article class="{{ 'bad' if orphaned else 'good' }}"><span>Konto fehlt</span><strong>{{ orphaned }}</strong></article>
-</section>
-<section class="panel storage-overview {{ 'storage-error' if target_storage.status == 'error' else '' }}">
-  <div class="panel-head"><div><p class="eyebrow">Backup-Ziel {{ target_storage.path }}</p><h2>Speicherplatz</h2></div><span class="status {{ target_storage.status }}">{{ target_storage.free_percent }} % FREI</span></div>
-  {{ space_bar(target_storage.used_percent, target_storage.used ~ ' belegt von ' ~ target_storage.total) }}
-  <div class="storage-facts"><span>Frei<strong>{{ target_storage.free }}</strong></span><span>Belegt<strong>{{ target_storage.used }}</strong></span><span>Gesamt<strong>{{ target_storage.total }}</strong></span><span>Alarmgrenze<strong>{{ target_storage.minimum_free_percent }} % frei</strong></span><span>Home-Messung<strong>{{ storage_worker.message }}</strong><small>{{ (storage_worker.finished_at or storage_worker.started_at)|stamp if storage_worker.finished_at or storage_worker.started_at else 'startet' }}</small></span></div>
-  {% if user.role == 'admin' %}<form method="post" action="/storage/refresh" class="actions"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary" {% if storage_worker.running %}disabled{% endif %}>Home-Größen jetzt neu messen</button></form>{% endif %}
+<section class="overview-cards">
+  <article class="panel overview-card">
+    <div class="card-line"><span>Backups</span><span>Geprüft {{ checked_at|ago if checked_at else 'noch nie' }}</span></div>
+    <div class="card-figure">{{ counts.ok }} von {{ counts.all }} aktuell</div>
+    <svg class="space-bar" viewBox="0 0 {{ [counts.all, 1]|max }} 1" preserveAspectRatio="none" role="img" aria-label="{{ counts.ok }} aktuell, {{ counts.running }} laufend, {{ counts.unknown }} ungeprüft, {{ counts.stale }} überfällig, {{ counts.error }} mit Fehler">{% set ns = namespace(x=0) %}{% for part in ['ok', 'running', 'unknown', 'stale', 'error'] %}{% if counts[part] %}<rect class="part-{{ part }}" x="{{ ns.x }}" width="{{ counts[part] }}" height="1"/>{% set ns.x = ns.x + counts[part] %}{% endif %}{% endfor %}</svg>
+  </article>
+  <article class="panel overview-card">
+    <div class="card-line"><span>Backup-Ziel <code>{{ target_storage.path }}</code></span><span class="status {{ target_storage.status }}">{{ 'Alarm unter' if target_storage.status == 'ok' else 'Unter der Alarmgrenze von' }} {{ target_storage.minimum_free_percent }} % frei</span></div>
+    <div class="card-figure">{{ target_storage.free }} frei <small>von {{ target_storage.total }}</small></div>
+    {{ space_bar(target_storage.used_percent, target_storage.used ~ ' belegt von ' ~ target_storage.total, 100 - target_storage.minimum_free_percent, target_storage.status == 'error') }}
+    <div class="card-line"><span>{{ storage_worker.message }}{% if storage_worker.finished_at %}, {{ storage_worker.finished_at|ago }}{% endif %}</span>{% if user.role == 'admin' %}<form method="post" action="/storage/refresh"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="text-button" {% if storage_worker.running %}disabled{% endif %}>Neu messen</button></form>{% endif %}</div>
+  </article>
 </section>
 <section class="panel">
-  <div class="panel-head"><h2>Backup-Server</h2><span class="muted">Letzter Lauf, gesamter Zielverbrauch und Policy-Retention getrennt ausgewiesen</span></div>
-  <div class="table-wrap"><table class="dashboard-table"><thead><tr><th aria-sort="{{ ('ascending' if direction == 'asc' else 'descending') if sort == 'server' else 'none' }}"><a class="sort-link" href="/?sort=server&amp;direction={{ 'desc' if sort == 'server' and direction == 'asc' else 'asc' }}">Server <span aria-hidden="true">{{ '▲' if sort == 'server' and direction == 'asc' else '▼' if sort == 'server' else '↕' }}</span></a></th><th>Status</th><th>Letztes Signal</th><th aria-sort="{{ ('ascending' if direction == 'asc' else 'descending') if sort == 'volume' else 'none' }}"><a class="sort-link" href="/?sort=volume&amp;direction={{ 'asc' if sort == 'volume' and direction == 'desc' else 'desc' }}">Letztes Backup <span aria-hidden="true">{{ '▲' if sort == 'volume' and direction == 'asc' else '▼' if sort == 'volume' else '↕' }}</span></a></th><th aria-sort="{{ ('ascending' if direction == 'asc' else 'descending') if sort == 'storage' else 'none' }}"><a class="sort-link" href="/?sort=storage&amp;direction={{ 'asc' if sort == 'storage' and direction == 'desc' else 'desc' }}">Gesamt auf Ziel <span aria-hidden="true">{{ '▲' if sort == 'storage' and direction == 'asc' else '▼' if sort == 'storage' else '↕' }}</span></a></th><th>Retention</th><th aria-sort="{{ ('ascending' if direction == 'asc' else 'descending') if sort == 'agent' else 'none' }}"><a class="sort-link" href="/?sort=agent&amp;direction={{ 'desc' if sort == 'agent' and direction == 'asc' else 'asc' }}">Agent <span aria-hidden="true">{{ '▲' if sort == 'agent' and direction == 'asc' else '▼' if sort == 'agent' else '↕' }}</span></a></th><th>Typ</th><th></th></tr></thead><tbody>
+  <div class="list-toolbar">
+    <nav class="tabs" aria-label="Server filtern">{% for key, label, count in filters %}<a{% if key == show %} class="active" aria-current="true"{% endif %} href="/?show={{ key }}&amp;sort={{ sort }}&amp;direction={{ direction }}&amp;activity={{ activity }}">{{ label }} <b>{{ count }}</b></a>{% endfor %}</nav>
+    <label class="list-search" data-list-search hidden><input type="search" placeholder="Server suchen" aria-label="Server suchen" autocomplete="off"></label>
+  </div>
+  <div class="table-wrap server-list"><table class="server-table"><thead><tr>{{ sort_head('server', 'Server', 'col-server') }}{{ sort_head('volume', 'Letztes Backup', 'col-backup', 'desc') }}<th class="col-history">14 Tage</th>{{ sort_head('storage', 'Belegt am Ziel', 'col-storage', 'desc') }}<th class="col-policy">Policy</th>{{ sort_head('agent', 'Agent', 'col-agent') }}<th class="col-actions"></th></tr></thead><tbody>
   {% for client in clients %}
-  <tr><td class="col-server"><strong>{{ client.slug }}</strong><small>{{ client.source_hostname or client.username }}{% if not client.account_exists %} · Systemkonto fehlt{% endif %}</small></td><td class="nowrap"><span class="status {{ client.status|lower }}">{{ client.status }}</span></td><td class="nowrap">{{ (client.result.latest or client.last_event_at)|stamp }}</td><td data-volume-bytes="{{ client.volume_bytes if client.volume_bytes is not none else '' }}"><strong class="nowrap">{{ client.volume }}</strong><small>{{ client.volume_source }}</small></td><td data-storage-bytes="{{ client.storage_bytes if client.storage_bytes is not none else '' }}"><strong class="nowrap">{{ client.storage }}</strong><small>{{ client.storage_hint }}</small></td><td><strong class="nowrap">{{ client.retention }}</strong><small>{{ client.policy_name or 'Keine Policy' }}</small></td><td><span class="status agent-{{ client.agent_state }}">{{ client.agent_label }}</span><small>{{ client.agent_hint }}</small></td><td class="col-type">{{ mode_icon(client.result.mode or ('imported' if client.imported else 'agent')) }}</td><td class="nowrap col-actions"><a href="/clients/{{ client.id }}">Details →</a>{% if user.role == 'admin' %}<a href="/clients/{{ client.id }}/explorer">Durchsuchen →</a>{% endif %}{% if not client.account_exists and user.role == 'admin' %}<a class="remove-link" href="/clients/{{ client.id }}#entfernen">Entfernen</a>{% endif %}</td></tr>
-  {% else %}<tr><td colspan="9" class="empty">Noch keine Backupserver registriert.</td></tr>{% endfor %}
+  <tr data-search="{{ (client.slug ~ ' ' ~ (client.source_hostname or '') ~ ' ' ~ client.username ~ ' ' ~ (client.policy_name or ''))|lower }}">
+    <td class="col-server"><div class="server-name"><span class="status {{ client.state.css }}" title="{{ client.state.label }}">{{ client.state.label }}</span><div><a class="row-link" href="/clients/{{ client.id }}">{{ client.slug }}</a><small>{{ client.source_hostname or client.username }}</small>{% if client.state.css not in ['ok', 'running'] %}<small class="problem {{ client.state.css }}">{{ client.state.label }}{% if client.account_exists and client.result.detail %}: {{ client.result.detail }}{% endif %}</small>{% endif %}</div></div></td>
+    <td class="col-backup nowrap" data-volume-bytes="{{ client.volume_bytes if client.volume_bytes is not none else '' }}"><span title="{{ client.last_backup_at|stamp }}">{{ client.last_backup_at|ago if client.last_backup_at else 'noch keines' }}</span><small title="{{ client.volume_source if client.volume_bytes is not none else '' }}">{{ client.volume }}</small></td>
+    <td class="col-history">{{ bars(client.history) }}</td>
+    <td class="col-storage nowrap" data-storage-bytes="{{ client.storage_bytes if client.storage_bytes is not none else '' }}">{% if client.storage_error %}<span title="{{ client.storage_error }}">Messfehler</span>{% elif client.storage_bytes is none %}<span class="muted">wird gemessen</span>{% else %}<span title="Stand {{ client.storage_checked_at|stamp }}">{{ client.storage_bytes|size }}</span>{{ space_bar(client.storage_share, client.storage_share ~ ' % aller Backup-Daten') }}{% endif %}</td>
+    <td class="col-policy">{{ client.policy_name or 'Keine Policy' }}<small>{{ client.retention }}</small></td>
+    <td class="col-agent"><span class="status {{ {'current': 'ok', 'outdated': 'running', 'unconverted': 'error'}.get(client.agent.state, 'stale') }}" title="{{ client.agent.hint }}">{{ client.agent.label }}</span></td>
+    <td class="col-actions"><span>{% if not client.account_exists and user.role == 'admin' %}<a class="remove-link" href="/clients/{{ client.id }}#entfernen">Entfernen</a>{% endif %}{% if user.role == 'admin' %}<a class="icon-button" href="/clients/{{ client.id }}/explorer" title="Backups durchsuchen" aria-label="Backups von {{ client.slug }} durchsuchen">{{ icon('folder') }}</a>{% endif %}{{ icon('chevron') }}</span></td>
+  </tr>
+  {% else %}<tr><td colspan="7" class="empty">{{ 'Noch keine Backupserver registriert.' if show == 'all' else 'Kein Server in dieser Auswahl.' }}</td></tr>{% endfor %}
+  {% if clients %}<tr data-search-empty hidden><td colspan="7" class="empty">Kein Server passt zur Suche.</td></tr>{% endif %}
   </tbody></table></div>
 </section>
 <section class="panel">
   <div class="panel-head">
-    <div><p class="eyebrow">Letzte Ereignisse</p><h2>Aktivität</h2></div>
-    <nav class="activity-filter">{% for key, label in [('all', 'Alle'), ('backup', 'Backups'), ('checker', 'Checker'), ('mirror', 'Spiegel'), ('snapshot', 'Snapshots'), ('admin', 'Verwaltung')] %}<a class="{{ 'active' if activity == key else '' }}" href="/?sort={{ sort }}&amp;direction={{ direction }}&amp;activity={{ key }}">{{ label }}</a>{% endfor %}</nav>
+    <h2>Aktivität</h2>
+    <nav class="tabs" aria-label="Aktivität filtern">{% for key, label in [('all', 'Alle'), ('backup', 'Backups'), ('checker', 'Checker'), ('mirror', 'Spiegel'), ('snapshot', 'Snapshots'), ('admin', 'Verwaltung')] %}<a{% if activity == key %} class="active" aria-current="true"{% endif %} href="/?show={{ show }}&amp;sort={{ sort }}&amp;direction={{ direction }}&amp;activity={{ key }}#aktivitaet">{{ label }}</a>{% endfor %}</nav>
   </div>
-  <ol class="activity-feed">{% for entry in activity_entries %}<li class="activity-{{ entry.status }}">
+  <ol class="activity-feed" id="aktivitaet">{% for entry in activity_entries %}<li class="activity-{{ entry.status }}">
     <time datetime="{{ entry.at }}">{{ entry.when }}</time>
-    <span class="activity-kind kind-{{ entry.kind }}">{{ {'backup': 'BACKUP', 'checker': 'CHECKER', 'mirror': 'SPIEGEL', 'snapshot': 'SNAPSHOT', 'admin': 'VERWALTUNG'}[entry.kind] }}</span>
-    <span class="activity-text"><strong>{{ entry.title }}</strong>{% if entry.link %} <a href="{{ entry.link }}">{{ entry.subject }}</a>{% else %} <span>{{ entry.subject }}</span>{% endif %}{% if entry.detail %}<small>{{ entry.detail }}</small>{% endif %}</span>
+    <span class="activity-kind">{{ {'backup': 'Backup', 'checker': 'Checker', 'mirror': 'Spiegel', 'snapshot': 'Snapshot', 'admin': 'Verwaltung'}[entry.kind] }}</span>
+    <span class="activity-text"><span class="status {{ {'success': 'success', 'failure': 'failure', 'running': 'running', 'skipped': 'stale', 'warning': 'stale'}.get(entry.status, '') }}"></span><strong>{{ entry.title }}</strong>{% if entry.link %} <a href="{{ entry.link }}">{{ entry.subject }}</a>{% else %} <span>{{ entry.subject }}</span>{% endif %}{% if entry.detail %}<small>{{ entry.detail }}</small>{% endif %}</span>
   </li>{% else %}<li class="empty">Noch keine Ereignisse aufgezeichnet.</li>{% endfor %}</ol>
 </section>
 {% endblock %}

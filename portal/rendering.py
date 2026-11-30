@@ -12,13 +12,34 @@ from fastapi.templating import Jinja2Templates
 
 import backup_schedule
 
-from core import BASE_DIR, CHECKER_STATE, format_size, format_stamp
+from core import BASE_DIR, CHECKER_STATE, age_text, format_size, format_stamp, hours_since
 from auth import session_user
 
 
 templates = Jinja2Templates(directory=BASE_DIR / "templates")
 templates.env.filters["stamp"] = format_stamp
+templates.env.filters["ago"] = lambda value: age_text(hours_since(value)) or "–"
 templates.env.filters["size"] = lambda value: format_size(value) if value is not None else "–"
+
+STATUS_LABELS = {
+    "active": "Aktiv", "api_error": "API-Fehler", "claimed": "Übernommen", "cleaned": "Aufgeräumt",
+    "cleanup_error": "Aufräumen fehlgeschlagen", "cleanup_required": "Aufräumen nötig",
+    "creating_dns": "DNS-Eintrag wird angelegt", "error": "Fehler", "expired": "Abgelaufen",
+    "failed": "Fehlgeschlagen", "failure": "Fehlgeschlagen", "heartbeat": "Lebenszeichen",
+    "interrupted": "Abgebrochen", "ok": "Aktuell", "problems": "Mit Befund", "propagated": "Verteilt",
+    "queued": "Wartet", "running": "Läuft", "satisfied": "Erledigt", "skipped": "Übersprungen",
+    "stale": "Überfällig", "started": "Gestartet", "success": "Erfolgreich", "timeout": "Zeit abgelaufen",
+    "unknown": "Unbekannt", "waiting_dns": "Wartet auf DNS",
+}
+
+
+def status_label(value: Any) -> str:
+    """German wording of a status; an unknown one is shown as it is."""
+    text = str(value or "unknown")
+    return STATUS_LABELS.get(text.lower(), text)
+
+
+templates.env.filters["status_label"] = status_label
 
 STATIC_DIR = BASE_DIR / "static"
 

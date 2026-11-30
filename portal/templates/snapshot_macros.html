@@ -1,9 +1,9 @@
 {% macro history(runs) -%}
-<span class="run-history" role="img" aria-label="Letzte {{ runs|length }} Läufe">{% for run in runs %}<a class="run-dot {{ run.status }}" href="/snapshots/runs/{{ run.id }}" title="{{ (run.finished_at or run.requested_at)|stamp }} · {{ run.status|upper }}"></a>{% else %}<span class="muted">–</span>{% endfor %}</span>
+<span class="run-history" role="img" aria-label="Letzte {{ runs|length }} Läufe">{% for run in runs %}<a class="run-dot {{ run.status }}" href="/snapshots/runs/{{ run.id }}" title="{{ (run.finished_at or run.requested_at)|stamp }} · {{ run.status|status_label }}"></a>{% else %}<span class="muted">–</span>{% endfor %}</span>
 {%- endmacro %}
 
 {% macro runs_table(runs, with_target) -%}
-<div class="table-wrap"><table><thead><tr><th>Lauf</th>{% if with_target %}<th>Server</th>{% endif %}<th>Gestartet</th><th>Auslöser</th><th>Status</th><th>Dauer</th><th>Ergebnis</th></tr></thead><tbody>{% for run in runs %}<tr><td><a href="/snapshots/runs/{{ run.id }}">#{{ run.id }}</a></td>{% if with_target %}<td><a href="/snapshots/targets/{{ run.target_id }}">{{ run.target_name }}</a></td>{% endif %}<td>{{ (run.started_at or run.requested_at)|stamp }}</td><td>{{ run.requested_by_name or 'Zeitplan' }}</td><td><span class="status {{ run.status }}">{{ run.status|upper }}</span></td><td>{{ run.duration }}</td><td>{{ run.summary or '–' }}</td></tr>{% else %}<tr><td colspan="7" class="empty">Noch keine Läufe.</td></tr>{% endfor %}</tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Lauf</th>{% if with_target %}<th>Server</th>{% endif %}<th>Gestartet</th><th>Auslöser</th><th>Status</th><th>Dauer</th><th>Ergebnis</th></tr></thead><tbody>{% for run in runs %}<tr><td><a href="/snapshots/runs/{{ run.id }}">#{{ run.id }}</a></td>{% if with_target %}<td><a href="/snapshots/targets/{{ run.target_id }}">{{ run.target_name }}</a></td>{% endif %}<td>{{ (run.started_at or run.requested_at)|stamp }}</td><td>{{ run.requested_by_name or 'Zeitplan' }}</td><td><span class="status {{ run.status }}">{{ run.status|status_label }}</span></td><td>{{ run.duration }}</td><td>{{ run.summary or '–' }}</td></tr>{% else %}<tr><td colspan="7" class="empty">Noch keine Läufe.</td></tr>{% endfor %}</tbody></table></div>
 {%- endmacro %}
 
 {% macro field_inputs(fields, stored) -%}
