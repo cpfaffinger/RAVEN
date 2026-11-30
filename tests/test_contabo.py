@@ -85,6 +85,17 @@ class ClientTests(unittest.TestCase):
         self.assertIn("limit reached", str(raised.exception))
         self.assertNotIn("geheim", str(raised.exception))
 
+    def test_a_json_content_type_never_comes_without_a_body(self):
+        client = self.client({"data": []}, {}, b"")
+        client.snapshots("7")
+        client.create_snapshot("7", NEW)
+        client.delete_snapshot("7", "snap1")
+        _token, listing, create, delete = self.http.requests
+        self.assertEqual((listing.get_method(), listing.data, listing.get_header("Content-type")), ("GET", None, None))
+        self.assertEqual(json.loads(create.data)["name"], NEW)
+        self.assertEqual((delete.get_method(), delete.data), ("DELETE", b"{}"))
+        self.assertEqual(delete.get_header("Content-type"), "application/json")
+
     def test_a_snapshot_that_is_already_gone_counts_as_deleted(self):
         self.client(http_error(404)).delete_snapshot("7", "snap1")
         with self.assertRaises(snapshots.SnapshotError):

@@ -71,11 +71,14 @@ class ContaboProvider(Provider):
     ) -> dict[str, Any]:
         headers = {
             "Authorization": f"Bearer {self._access_token()}",
-            "Content-Type": "application/json",
             "Accept": "application/json",
             "x-request-id": str(uuid.uuid4()),
         }
-        data = json.dumps(body).encode("utf-8") if body is not None else None
+        data = None
+        # Contabo refuses a JSON content type without a body.
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
         request = Request(API_URL + path, data=data, headers=headers, method=method)
         return request_json(self._opener, request, label, timeout)
 
@@ -128,7 +131,7 @@ class ContaboProvider(Provider):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", snapshot_id):
             raise SnapshotError("Snapshot löschen: ungültige Snapshot-ID")
         try:
-            self._call("DELETE", f"{self._snapshot_path(instance_id)}/{snapshot_id}", "Snapshot löschen")
+            self._call("DELETE", f"{self._snapshot_path(instance_id)}/{snapshot_id}", "Snapshot löschen", {})
         except SnapshotError as exc:
             if exc.status != 404:
                 raise
