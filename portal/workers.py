@@ -1049,7 +1049,14 @@ def finish_snapshot_run(run_id: int, target_id: int, status: str, *, summary: st
             "UPDATE snapshot_targets SET last_status=?,last_run_at=?,last_message=? WHERE id=?",
             (status, now_iso(), summary[:1000], target_id),
         )
-        if status != "success":
+        if status == "success":
+            # A success also settles the retry an earlier failure had asked for.
+            target = connection.execute("SELECT * FROM snapshot_targets WHERE id=?", (target_id,)).fetchone()
+            connection.execute(
+                "UPDATE snapshot_targets SET next_run_at=? WHERE id=?",
+                (next_snapshot_slot(int(target["schedule_hour"]), int(target["schedule_minute"])), target_id),
+            )
+        else:
             schedule_snapshot_retry(connection, target_id)
         connection.execute(
             "DELETE FROM snapshot_runs WHERE target_id=? AND id IN "

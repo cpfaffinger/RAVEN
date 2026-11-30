@@ -248,6 +248,12 @@ class ExecuteTests(SnapshotTestCase):
         self.assertIsInstance(self.rotate.call_args.args[0], OtherProvider)
         self.assertEqual(self.rotate.call_args.args[1], "srv-7")
 
+    def test_a_success_settles_the_retry_of_an_earlier_failure(self):
+        target_id = self.add_target(next_run_at=hours_ahead(0.5), schedule_hour=5)
+        run_id = self.add_run(target_id, "running")
+        workers.finish_snapshot_run(run_id, target_id, "success", summary="ok", output="")
+        self.assertEqual(self.target(target_id)["next_run_at"], workers.next_snapshot_slot(5, 0))
+
     def test_a_failure_is_recorded_and_retried_soon(self):
         run, target = self.run_once(side_effect=snapshots.SnapshotError("HTTP 409", 409))
         self.assertEqual((run["status"], run["summary"]), ("failure", "HTTP 409"))
