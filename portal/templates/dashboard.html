@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "macros.html" import space_bar %}
 {% block title %}Übersicht · RAVEN{% endblock %}
 {% block body_class %}layout-wide{% endblock %}
 {% block content %}
@@ -25,8 +26,8 @@
 </section>
 <section class="panel storage-overview {{ 'storage-error' if target_storage.status == 'error' else '' }}">
   <div class="panel-head"><div><p class="eyebrow">Backup-Ziel {{ target_storage.path }}</p><h2>Speicherplatz</h2></div><span class="status {{ target_storage.status }}">{{ target_storage.free_percent }} % FREI</span></div>
-  <div class="space-bar" title="{{ target_storage.used }} belegt von {{ target_storage.total }}"><span style="width: {{ target_storage.used_percent }}%"></span></div>
-  <div class="storage-facts"><span>Frei<strong>{{ target_storage.free }}</strong></span><span>Belegt<strong>{{ target_storage.used }}</strong></span><span>Gesamt<strong>{{ target_storage.total }}</strong></span><span>Alarmgrenze<strong>{{ target_storage.minimum_free_percent }} % frei</strong></span><span>Home-Messung<strong>{{ storage_worker.message }}</strong><small>{{ storage_worker.finished_at or storage_worker.started_at or 'startet' }}</small></span></div>
+  {{ space_bar(target_storage.used_percent, target_storage.used ~ ' belegt von ' ~ target_storage.total) }}
+  <div class="storage-facts"><span>Frei<strong>{{ target_storage.free }}</strong></span><span>Belegt<strong>{{ target_storage.used }}</strong></span><span>Gesamt<strong>{{ target_storage.total }}</strong></span><span>Alarmgrenze<strong>{{ target_storage.minimum_free_percent }} % frei</strong></span><span>Home-Messung<strong>{{ storage_worker.message }}</strong><small>{{ (storage_worker.finished_at or storage_worker.started_at)|stamp if storage_worker.finished_at or storage_worker.started_at else 'startet' }}</small></span></div>
   {% if user.role == 'admin' %}<form method="post" action="/storage/refresh" class="actions"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary" {% if storage_worker.running %}disabled{% endif %}>Home-Größen jetzt neu messen</button></form>{% endif %}
 </section>
 <section class="panel">

@@ -1,0 +1,4 @@
+{# The Content-Security-Policy drops inline styles, so the width is an SVG attribute. #}
+{% macro space_bar(used_percent, label) -%}
+<svg class="space-bar" viewBox="0 0 100 10" preserveAspectRatio="none" role="img" aria-label="{{ label }}"><title>{{ label }}</title><rect width="{{ used_percent }}" height="10"/></svg>
+{%- endmacro %}

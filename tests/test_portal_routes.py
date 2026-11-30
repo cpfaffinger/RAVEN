@@ -17,7 +17,8 @@ from fastapi.routing import APIRoute  # noqa: E402
 
 from portal_harness import (  # noqa: E402
     AGENT_SCRIPT, PORTAL_MODULES, WORKER_THREADS, PortalTestCase, hours_ago, hours_ahead, portal_app as app,
-    portal_auth as auth, portal_core as core, portal_workers as workers,
+    portal_auth as auth, portal_core as core, portal_routes_dashboard as routes_dashboard,
+    portal_workers as workers,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -166,6 +167,21 @@ class RoleTests(PortalTestCase):
         for path in ADMIN_PAGES:
             with self.subTest(path):
                 self.assertEqual(self.admin.get(path).status_code, 200)
+
+    def test_no_template_relies_on_inline_styles(self):
+        # The Content-Security-Policy of the portal drops them silently.
+        for template in sorted((Path(app.__file__).parent / "templates").glob("*.html")):
+            with self.subTest(template.name):
+                self.assertNotIn(" style=", template.read_text(encoding="utf-8"))
+
+    def test_the_storage_bar_shows_the_used_share(self):
+        storage = {**workers.backup_target_storage(), "used_percent": 55.1}
+        self.patch(routes_dashboard, "backup_target_storage", return_value=storage)
+        self.assertIn('<rect width="55.1"', self.admin.get("/").text)
+        target_id = self.add_mirror_target(total_bytes=1000, free_bytes=750)
+        for path in ("/mirrors", f"/mirrors/{target_id}"):
+            with self.subTest(path):
+                self.assertIn('<rect width="25.0"', self.admin.get(path).text)
 
     def test_an_admin_reaches_the_detail_pages(self):
         target_id = self.add_mirror_target(next_run_at=hours_ahead(24))
