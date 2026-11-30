@@ -22,12 +22,17 @@ import sqlite3
 import sys
 
 connection = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
-print(sum(connection.execute(query).fetchone()[0] for query in (
+tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+queries = [
     "SELECT COUNT(*) FROM mirror_runs WHERE status='running'",
     "SELECT COUNT(*) FROM checker_runs WHERE status='running'",
     "SELECT COUNT(*) FROM policy_cleanup_runs WHERE status='running'",
     "SELECT COUNT(*) FROM backup_commands WHERE status IN ('claimed','running')",
-)))
+]
+# The table only arrives with the release that brings the snapshots.
+if "snapshot_runs" in tables:
+    queries.append("SELECT COUNT(*) FROM snapshot_runs WHERE status='running'")
+print(sum(connection.execute(query).fetchone()[0] for query in queries))
 PY
 }
 

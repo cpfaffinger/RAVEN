@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Snapshot-Lauf #{{ run.id }} · RAVEN{% endblock %}
+{% block content %}
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/snapshots">Snapshots</a><span class="sep">/</span><span class="current">Lauf #{{ run.id }}</span></p><h1>{{ run.target_name }}</h1><p class="muted">{{ run.instance_label }} · {{ run.requested_at|stamp }} · {{ run.requested_by_name or 'Zeitplan' }}</p></div></div>
+<section class="panel" data-live-source="/snapshots/runs/{{ run.id }}/output">
+  <div class="panel-head"><div><p class="eyebrow">Contabo-API</p><h2>Ablauf</h2></div><span class="status live-status {{ run.status }}">{{ run.status|upper }}</span></div>
+  <dl><dt>Gestartet</dt><dd>{{ run.started_at|stamp }}</dd><dt>Beendet</dt><dd>{{ run.finished_at|stamp }}</dd><dt>Ergebnis</dt><dd>{{ run.summary or '–' }}</dd></dl>
+  <pre class="agent-log live-output">{{ run.output or 'Noch keine Ausgabe.' }}</pre>
+  <span class="muted live-note">{% if run.status in ['queued', 'running'] %}Live · aktualisiert alle 3 Sekunden{% else %}Abgeschlossener Lauf{% endif %}</span>
+</section>
+{% endblock %}

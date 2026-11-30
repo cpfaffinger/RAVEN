@@ -441,6 +441,31 @@ def init_db() -> None:
               started_at TEXT, finished_at TEXT, exit_code INTEGER,
               transferred_bytes INTEGER, summary TEXT, output TEXT
             );
+            CREATE TABLE IF NOT EXISTS contabo_settings (
+              id INTEGER PRIMARY KEY CHECK(id=1),
+              client_id TEXT NOT NULL DEFAULT '', client_secret_ciphertext TEXT NOT NULL DEFAULT '',
+              api_user TEXT NOT NULL DEFAULT '', api_password_ciphertext TEXT NOT NULL DEFAULT '',
+              instances_json TEXT NOT NULL DEFAULT '[]', instances_checked_at TEXT,
+              updated_by INTEGER REFERENCES users(id), updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS snapshot_targets (
+              id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
+              instance_id INTEGER UNIQUE NOT NULL, instance_label TEXT NOT NULL DEFAULT '',
+              schedule_hour INTEGER NOT NULL DEFAULT 5, schedule_minute INTEGER NOT NULL DEFAULT 0,
+              enabled INTEGER NOT NULL DEFAULT 1,
+              next_run_at TEXT,
+              last_status TEXT, last_run_at TEXT, last_message TEXT,
+              updated_by INTEGER REFERENCES users(id),
+              created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS snapshot_runs (
+              id INTEGER PRIMARY KEY,
+              target_id INTEGER NOT NULL REFERENCES snapshot_targets(id) ON DELETE CASCADE,
+              mode TEXT NOT NULL CHECK(mode IN ('scheduled','manual')),
+              status TEXT NOT NULL CHECK(status IN ('queued','running','success','failure','interrupted')),
+              requested_by INTEGER REFERENCES users(id), requested_at TEXT NOT NULL,
+              started_at TEXT, finished_at TEXT, summary TEXT, output TEXT
+            );
             CREATE TABLE IF NOT EXISTS cloudflare_test_runs (
               id INTEGER PRIMARY KEY,
               status TEXT NOT NULL CHECK(status IN ('success','failure')),
@@ -472,6 +497,8 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_policy_cleanup_runs_policy ON policy_cleanup_runs(policy_id,id DESC);
             CREATE INDEX IF NOT EXISTS idx_mirror_runs_target ON mirror_runs(target_id,id DESC);
             CREATE INDEX IF NOT EXISTS idx_mirror_runs_status ON mirror_runs(status,id);
+            CREATE INDEX IF NOT EXISTS idx_snapshot_runs_target ON snapshot_runs(target_id,id DESC);
+            CREATE INDEX IF NOT EXISTS idx_snapshot_runs_status ON snapshot_runs(status,id);
             CREATE INDEX IF NOT EXISTS idx_cloudflare_tests_time ON cloudflare_test_runs(id DESC);
             """
         )

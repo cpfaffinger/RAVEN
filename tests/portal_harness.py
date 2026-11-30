@@ -41,8 +41,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 
 PORTAL_DIR = Path(__file__).resolve().parents[1] / "portal"
-WORKER_THREADS = {"backup-scheduler", "checker-worker", "mirror-worker", "storage-worker"}
-WORKER_LOOPS = ("scheduler_loop", "checker_loop", "mirror_loop", "storage_loop")
+WORKER_THREADS = {"backup-scheduler", "checker-worker", "mirror-worker", "snapshot-worker", "storage-worker"}
+WORKER_LOOPS = ("scheduler_loop", "checker_loop", "mirror_loop", "snapshot_loop", "storage_loop")
 AGENT_SCRIPT = b"#!/usr/bin/env python3\nprint('agent')\n"
 
 _ROOT = tempfile.TemporaryDirectory(prefix="raven-portal-tests-")
@@ -156,6 +156,7 @@ import routes_settings as portal_routes_settings  # noqa: E402
 import routes_checker as portal_routes_checker  # noqa: E402
 import routes_dashboard as portal_routes_dashboard  # noqa: E402
 import routes_mirrors as portal_routes_mirrors  # noqa: E402
+import routes_snapshots as portal_routes_snapshots  # noqa: E402
 import routes_explorer as portal_routes_explorer  # noqa: E402
 import routes_policies as portal_routes_policies  # noqa: E402
 import routes_clients as portal_routes_clients  # noqa: E402
@@ -164,7 +165,7 @@ import routes_agent_api as portal_routes_agent_api  # noqa: E402
 PORTAL_MODULES = (
     portal_app, portal_core, portal_auth, portal_rendering, portal_workers, portal_system_status,
     portal_routes_auth, portal_routes_settings, portal_routes_checker, portal_routes_dashboard,
-    portal_routes_mirrors, portal_routes_explorer, portal_routes_policies, portal_routes_clients,
+    portal_routes_mirrors, portal_routes_snapshots, portal_routes_explorer, portal_routes_policies, portal_routes_clients,
     portal_routes_agent_api,
 )
 SCRATCH = ROOT / "scratch"
@@ -198,7 +199,7 @@ def reset_portal() -> None:
     portal_auth.LOGIN_FAILURES.clear()
     portal_auth.PASSKEY_FLOWS.clear()
     portal_core.AGENT_SCRIPT_CACHE = None
-    for name in ("SCHEDULER_THREAD", "CHECKER_THREAD", "MIRROR_THREAD", "STORAGE_THREAD"):
+    for name in ("SCHEDULER_THREAD", "CHECKER_THREAD", "MIRROR_THREAD", "SNAPSHOT_THREAD", "STORAGE_THREAD"):
         setattr(portal_app, name, None)
 
 

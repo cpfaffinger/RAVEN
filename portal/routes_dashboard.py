@@ -23,7 +23,7 @@ router = APIRouter()
 
 
 ACTIVITY_LIMIT = 30
-ACTIVITY_KINDS = ("all", "backup", "checker", "mirror", "admin")
+ACTIVITY_KINDS = ("all", "backup", "checker", "mirror", "snapshot", "admin")
 AUDIT_LABELS = {
     "backup.trigger": "Backup manuell angefordert",
     "backup.download": "Datei aus Backup geladen",
@@ -37,6 +37,12 @@ AUDIT_LABELS = {
     "mirror.host_key": "Hostschlüssel gepinnt",
     "mirror.trigger": "Replikation angefordert",
     "mirror.update": "Spiegelziel geändert",
+    "contabo.credentials": "Contabo-Zugang geändert",
+    "contabo.test": "Contabo-Zugang geprüft",
+    "snapshot.create": "Snapshot-Ziel angelegt",
+    "snapshot.delete": "Snapshot-Ziel entfernt",
+    "snapshot.trigger": "Snapshot angefordert",
+    "snapshot.update": "Snapshot-Ziel geändert",
     "client.agent_config": "Agent-Konfiguration geändert",
     "client.create": "Server angelegt",
     "client.delete": "Server entfernt",
@@ -174,6 +180,22 @@ def activity_feed(kind: str = "all", limit: int = ACTIVITY_LIMIT) -> list[dict[s
                     "subject": str(row["name"]),
                     "detail": str(row["summary"] or ""),
                     "link": f"/mirrors/runs/{int(row['id'])}",
+                })
+        if kind in {"all", "snapshot"}:
+            for row in connection.execute(
+                "SELECT r.id,r.status,r.summary,r.finished_at,r.mode,t.name "
+                "FROM snapshot_runs r JOIN snapshot_targets t ON t.id=r.target_id "
+                "WHERE r.finished_at IS NOT NULL ORDER BY r.id DESC LIMIT ?",
+                (limit if kind == "snapshot" else 5,),
+            ):
+                entries.append({
+                    "at": parsed_timestamp(row["finished_at"]),
+                    "kind": "snapshot",
+                    "status": "success" if row["status"] == "success" else "failure",
+                    "title": "Snapshot manuell" if row["mode"] == "manual" else "Snapshot",
+                    "subject": str(row["name"]),
+                    "detail": str(row["summary"] or ""),
+                    "link": f"/snapshots/runs/{int(row['id'])}",
                 })
         if kind in {"all", "admin"}:
             for row in connection.execute(

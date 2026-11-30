@@ -21,9 +21,10 @@ from core import (
 from auth import audit, require_user
 from rendering import BUILD_INFO, render
 from workers import (
-    CHECKER_STOP, CHECKER_WAKEUP, MIRROR_STOP, MIRROR_WAKEUP, SCHEDULER_STOP, STORAGE_STOP,
-    STORAGE_WAKEUP, checker_loop, discard_stale_mirror_credentials, enqueue_due_schedules,
-    mirror_loop, schedule_mirror_retry, scheduler_loop, storage_loop, storage_worker_state,
+    CHECKER_STOP, CHECKER_WAKEUP, MIRROR_STOP, MIRROR_WAKEUP, SCHEDULER_STOP, SNAPSHOT_STOP,
+    SNAPSHOT_WAKEUP, STORAGE_STOP, STORAGE_WAKEUP, checker_loop, discard_stale_mirror_credentials, enqueue_due_schedules,
+    mirror_loop, schedule_mirror_retry, schedule_snapshot_retry, scheduler_loop, snapshot_loop, storage_loop,
+    storage_worker_state,
 )
 from system_status import MANAGED_SYSTEMD_UNITS, read_acme_state, systemd_unit_details
 import routes_auth
@@ -31,6 +32,7 @@ import routes_settings
 import routes_checker
 import routes_dashboard
 import routes_mirrors
+import routes_snapshots
 import routes_explorer
 import routes_policies
 import routes_clients
@@ -42,6 +44,7 @@ import routes_agent_api
 SCHEDULER_THREAD: threading.Thread | None = None
 CHECKER_THREAD: threading.Thread | None = None
 MIRROR_THREAD: threading.Thread | None = None
+SNAPSHOT_THREAD: threading.Thread | None = None
 STORAGE_THREAD: threading.Thread | None = None
 
 app = FastAPI(title="RAVEN", docs_url=None, redoc_url=None, openapi_url=None)
@@ -65,7 +68,7 @@ async def security_headers(request: Request, call_next):
 
 @app.on_event("startup")
 def startup() -> None:
-    global SCHEDULER_THREAD, CHECKER_THREAD, MIRROR_THREAD, STORAGE_THREAD
+    global SCHEDULER_THREAD, CHECKER_THREAD, MIRROR_THREAD, SNAPSHOT_THREAD, STORAGE_THREAD
     init_db()
     imported = import_existing_clients()
     if imported:
@@ -98,6 +101,20 @@ def startup() -> None:
                 (now_iso(), target_id),
             )
             schedule_mirror_retry(connection, target_id)
+        for row in connection.execute(
+            "SELECT DISTINCT target_id FROM snapshot_runs WHERE status='running'"
+        ).fetchall():
+            connection.execute(
+                "UPDATE snapshot_targets SET last_status='interrupted',last_run_at=?,"
+                "last_message='Portal wurde waehrend des Laufs beendet' WHERE id=?",
+                (now_iso(), row["target_id"]),
+            )
+            schedule_snapshot_retry(connection, row["target_id"])
+        connection.execute(
+            "UPDATE snapshot_runs SET status='interrupted',finished_at=?,"
+            "summary='Portal wurde waehrend des Laufs beendet' WHERE status='running'",
+            (now_iso(),),
+        )
     SCHEDULER_STOP.clear()
     SCHEDULER_THREAD = threading.Thread(target=scheduler_loop, name="backup-scheduler", daemon=True)
     SCHEDULER_THREAD.start()
@@ -110,6 +127,10 @@ def startup() -> None:
     discard_stale_mirror_credentials()
     MIRROR_THREAD = threading.Thread(target=mirror_loop, name="mirror-worker", daemon=True)
     MIRROR_THREAD.start()
+    SNAPSHOT_STOP.clear()
+    SNAPSHOT_WAKEUP.clear()
+    SNAPSHOT_THREAD = threading.Thread(target=snapshot_loop, name="snapshot-worker", daemon=True)
+    SNAPSHOT_THREAD.start()
     STORAGE_STOP.clear()
     STORAGE_WAKEUP.clear()
     STORAGE_THREAD = threading.Thread(target=storage_loop, name="storage-worker", daemon=True)
@@ -123,6 +144,8 @@ def shutdown() -> None:
     CHECKER_WAKEUP.set()
     MIRROR_STOP.set()
     MIRROR_WAKEUP.set()
+    SNAPSHOT_STOP.set()
+    SNAPSHOT_WAKEUP.set()
     STORAGE_STOP.set()
     STORAGE_WAKEUP.set()
     if SCHEDULER_THREAD:
@@ -131,6 +154,8 @@ def shutdown() -> None:
         CHECKER_THREAD.join(timeout=5)
     if MIRROR_THREAD:
         MIRROR_THREAD.join(timeout=5)
+    if SNAPSHOT_THREAD:
+        SNAPSHOT_THREAD.join(timeout=5)
     if STORAGE_THREAD:
         STORAGE_THREAD.join(timeout=5)
 
@@ -165,6 +190,7 @@ def readiness_result() -> tuple[bool, dict[str, Any]]:
     checks["checker_state_available"] = CHECKER_STATE.is_file() and os.access(CHECKER_STATE, os.R_OK)
     checks["scheduler"] = bool(SCHEDULER_THREAD and SCHEDULER_THREAD.is_alive())
     checks["mirror_worker"] = bool(MIRROR_THREAD and MIRROR_THREAD.is_alive())
+    checks["snapshot_worker"] = bool(SNAPSHOT_THREAD and SNAPSHOT_THREAD.is_alive())
     checks["storage_worker"] = bool(STORAGE_THREAD and STORAGE_THREAD.is_alive())
     checks["checker_script"] = CHECKER_SCRIPT.is_file() and os.access(CHECKER_SCRIPT, os.R_OK)
     checks["checker_config"] = CHECKER_CONFIG_PATH.is_file() and os.access(CHECKER_CONFIG_PATH, os.R_OK)
@@ -180,7 +206,8 @@ def readiness_result() -> tuple[bool, dict[str, Any]]:
             checks["cloudflare_token_error"] = type(exc).__name__
     critical = [
         "database", "backup_script", "bootstrap_script", "home_root", "token_encryption",
-        "scheduler", "checker_script", "checker_config", "checker_worker", "mirror_worker", "storage_worker",
+        "scheduler", "checker_script", "checker_config", "checker_worker", "mirror_worker",
+        "snapshot_worker", "storage_worker",
     ]
     if ACME_CONFIG.get("mode") in {"dns-manual", "dns-cloudflare"}:
         critical.append("acme_dns_hook")
@@ -226,6 +253,12 @@ def processes_page(request: Request):
                 "status": "success" if MIRROR_THREAD and MIRROR_THREAD.is_alive() else "failure",
                 "result": "läuft" if MIRROR_THREAD and MIRROR_THREAD.is_alive() else "gestoppt",
                 "started_at": "Portalstart", "finished_at": "", "details": "Replikation auf Spiegelserver",
+            },
+            {
+                "name": "Snapshot-Worker", "kind": "Portal-Thread",
+                "status": "success" if SNAPSHOT_THREAD and SNAPSHOT_THREAD.is_alive() else "failure",
+                "result": "läuft" if SNAPSHOT_THREAD and SNAPSHOT_THREAD.is_alive() else "gestoppt",
+                "started_at": "Portalstart", "finished_at": "", "details": "Snapshot-Rotation bei Contabo",
             },
             {
                 "name": "Storage-Worker", "kind": "Portal-Thread",
@@ -318,6 +351,7 @@ app.include_router(routes_settings.router)
 app.include_router(routes_checker.router)
 app.include_router(routes_dashboard.router)
 app.include_router(routes_mirrors.router)
+app.include_router(routes_snapshots.router)
 app.include_router(routes_explorer.router)
 app.include_router(routes_policies.router)
 app.include_router(routes_clients.router)

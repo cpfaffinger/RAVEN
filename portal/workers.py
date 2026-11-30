@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import logging
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import backup_schedule
+import contabo
 import mirror as mirror_module
 from runtime_config import effective_settings
 
@@ -33,6 +35,8 @@ CHECKER_STOP = threading.Event()
 CHECKER_WAKEUP = threading.Event()
 MIRROR_STOP = threading.Event()
 MIRROR_WAKEUP = threading.Event()
+SNAPSHOT_STOP = threading.Event()
+SNAPSHOT_WAKEUP = threading.Event()
 STORAGE_STOP = threading.Event()
 STORAGE_WAKEUP = threading.Event()
 STORAGE_STATE_LOCK = threading.Lock()
@@ -46,6 +50,8 @@ STORAGE_STATE: dict[str, Any] = {
 # home-line uplink. The limit only catches a hung transfer.
 MIRROR_TIMEOUT_SECONDS = 86400
 MIRROR_RETRY_HOURS = 12
+SNAPSHOT_RETRY_HOURS = 2
+SNAPSHOT_INTERVAL_HOURS = 24
 SILENT_AGENT_HOURS = 48
 
 # Below this the target cannot even hold rsync's temporary files, so a run
@@ -286,6 +292,17 @@ def checker_mirror_states() -> dict[str, Any]:
     return {"mirrors": [dict(row) for row in rows]}
 
 
+def checker_snapshot_states() -> dict[str, Any]:
+    """Return the enabled snapshot targets so a missing snapshot alarms like a stale backup."""
+    with db() as connection:
+        rows = connection.execute(
+            "SELECT t.name,t.last_status,t.last_message,t.created_at,"
+            "(SELECT MAX(r.finished_at) FROM snapshot_runs r WHERE r.target_id=t.id AND r.status='success') "
+            "AS last_success_at FROM snapshot_targets t WHERE t.enabled=1 ORDER BY t.id"
+        ).fetchall()
+    return {"snapshots": [dict(row) for row in rows]}
+
+
 def checker_age_limits() -> dict[str, float]:
     """Return the backup age per target account after which the checker alarms."""
     with db() as connection:
@@ -508,6 +525,8 @@ def execute_checker_run(run: sqlite3.Row) -> None:
         payload_paths.append(cleanup_path)
         mirrors_path = write_run_payload("mirrors", run, checker_mirror_states())
         payload_paths.append(mirrors_path)
+        snapshots_path = write_run_payload("snapshots", run, checker_snapshot_states())
+        payload_paths.append(snapshots_path)
         command = [
             sys.executable,
             str(CHECKER_SCRIPT),
@@ -523,6 +542,8 @@ def execute_checker_run(run: sqlite3.Row) -> None:
             str(cleanup_path),
             "--mirrors-json-file",
             str(mirrors_path),
+            "--snapshots-json-file",
+            str(snapshots_path),
             *flags[str(run["mode"])],
         ]
         process = subprocess.run(
@@ -939,6 +960,147 @@ def mirror_loop() -> None:
             LOG.exception("Spiegel-Worker fehlgeschlagen")
         MIRROR_WAKEUP.wait(30)
         MIRROR_WAKEUP.clear()
+
+
+def contabo_client() -> contabo.ContaboClient:
+    with db() as connection:
+        row = connection.execute("SELECT * FROM contabo_settings WHERE id=1").fetchone()
+    required = ("client_id", "client_secret_ciphertext", "api_user", "api_password_ciphertext")
+    if not row or not all(str(row[column]) for column in required):
+        raise RuntimeError("Die Contabo-Zugangsdaten sind unvollständig")
+    return contabo.ContaboClient(
+        str(row["client_id"]), decrypt_deployment_token(row["client_secret_ciphertext"]),
+        str(row["api_user"]), decrypt_deployment_token(row["api_password_ciphertext"]),
+    )
+
+
+def next_snapshot_slot(hour: int, minute: int, now: datetime | None = None) -> str:
+    local_now = now or datetime.now().astimezone()
+    _current, upcoming = backup_schedule.schedule_window(local_now, hour, minute, SNAPSHOT_INTERVAL_HOURS)
+    # Resolve the local time again, so the slot keeps its wall-clock time over a DST change.
+    return upcoming.replace(tzinfo=None).astimezone(timezone.utc).isoformat()
+
+
+def enqueue_due_snapshots() -> None:
+    now = datetime.now(timezone.utc)
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        for target in connection.execute("SELECT * FROM snapshot_targets WHERE enabled=1").fetchall():
+            due = parsed_timestamp(target["next_run_at"])
+            if due and due.astimezone(timezone.utc) > now:
+                continue
+            pending = connection.execute(
+                "SELECT 1 FROM snapshot_runs WHERE target_id=? AND status IN ('queued','running')",
+                (target["id"],),
+            ).fetchone()
+            # A target without a slot was never scheduled; it waits for its first night.
+            if due and not pending:
+                connection.execute(
+                    "INSERT INTO snapshot_runs(target_id,mode,status,requested_at) VALUES(?,'scheduled','queued',?)",
+                    (target["id"], now_iso()),
+                )
+            connection.execute(
+                "UPDATE snapshot_targets SET next_run_at=? WHERE id=?",
+                (next_snapshot_slot(int(target["schedule_hour"]), int(target["schedule_minute"])), target["id"]),
+            )
+
+
+def claim_snapshot_run() -> sqlite3.Row | None:
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if connection.execute("SELECT 1 FROM snapshot_runs WHERE status='running'").fetchone():
+            return None
+        run = connection.execute(
+            "SELECT * FROM snapshot_runs WHERE status='queued' ORDER BY id LIMIT 1"
+        ).fetchone()
+        if not run:
+            return None
+        connection.execute(
+            "UPDATE snapshot_runs SET status='running',started_at=? WHERE id=? AND status='queued'",
+            (now_iso(), run["id"]),
+        )
+        return connection.execute("SELECT * FROM snapshot_runs WHERE id=?", (run["id"],)).fetchone()
+
+
+def schedule_snapshot_retry(connection: sqlite3.Connection, target_id: int) -> None:
+    retry_at = (datetime.now(timezone.utc) + timedelta(hours=SNAPSHOT_RETRY_HOURS)).isoformat()
+    connection.execute(
+        "UPDATE snapshot_targets SET next_run_at=? WHERE id=? AND next_run_at>?",
+        (retry_at, target_id, retry_at),
+    )
+
+
+def finish_snapshot_run(run_id: int, target_id: int, status: str, *, summary: str, output: str) -> None:
+    with db() as connection:
+        connection.execute(
+            "UPDATE snapshot_runs SET status=?,finished_at=?,summary=?,output=? WHERE id=?",
+            (status, now_iso(), summary[:1000], output[-MIRROR_OUTPUT_LIMIT:], run_id),
+        )
+        connection.execute(
+            "UPDATE snapshot_targets SET last_status=?,last_run_at=?,last_message=? WHERE id=?",
+            (status, now_iso(), summary[:1000], target_id),
+        )
+        if status != "success":
+            schedule_snapshot_retry(connection, target_id)
+        connection.execute(
+            "DELETE FROM snapshot_runs WHERE target_id=? AND id IN "
+            "(SELECT id FROM snapshot_runs WHERE target_id=? ORDER BY id DESC LIMIT -1 OFFSET 100)",
+            (target_id, target_id),
+        )
+
+
+def execute_snapshot_run(run: sqlite3.Row) -> None:
+    """Rotate the snapshot of one Contabo instance."""
+    run_id = int(run["id"])
+    target_id = int(run["target_id"])
+    lines: list[str] = []
+
+    def log(text: str) -> None:
+        lines.append(f"{datetime.now().astimezone():%H:%M:%S}  {text}")
+        try:
+            with db() as connection:
+                connection.execute("UPDATE snapshot_runs SET output=? WHERE id=?", ("\n".join(lines), run_id))
+        except sqlite3.Error:
+            LOG.debug("Zwischenstand des Snapshot-Laufs konnte nicht gespeichert werden", exc_info=True)
+
+    def wait(seconds: float) -> None:
+        if SNAPSHOT_STOP.wait(seconds):
+            raise contabo.RotationStopped
+
+    with db() as connection:
+        target = connection.execute("SELECT * FROM snapshot_targets WHERE id=?", (target_id,)).fetchone()
+    if not target:
+        return
+    try:
+        summary = contabo.rotate(contabo_client(), int(target["instance_id"]), log=log, wait=wait)
+        status = "success"
+    except contabo.RotationStopped:
+        summary, status = "Portal wurde waehrend des Laufs beendet", "interrupted"
+    except RuntimeError as exc:
+        summary, status = str(exc), "failure"
+    except Exception as exc:
+        summary, status = f"{type(exc).__name__}: {exc}", "failure"
+        LOG.exception("Snapshot-Lauf #%s fehlgeschlagen", run_id)
+    log(summary)
+    finish_snapshot_run(run_id, target_id, status, summary=summary, output="\n".join(lines))
+    LOG.log(
+        logging.INFO if status == "success" else logging.ERROR,
+        "Snapshot %s beendet: %s (%s)", target["name"], status, summary,
+    )
+
+
+def snapshot_loop() -> None:
+    while not SNAPSHOT_STOP.is_set():
+        try:
+            enqueue_due_snapshots()
+            run = claim_snapshot_run()
+            if run:
+                execute_snapshot_run(run)
+                continue
+        except Exception:
+            LOG.exception("Snapshot-Worker fehlgeschlagen")
+        SNAPSHOT_WAKEUP.wait(30)
+        SNAPSHOT_WAKEUP.clear()
 
 
 def measure_client_storage(client: sqlite3.Row) -> int:

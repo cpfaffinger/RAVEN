@@ -65,6 +65,10 @@ def parse_args() -> argparse.Namespace:
         help="Root-only Zustand der Spiegelserver aus dem Portal",
     )
     parser.add_argument(
+        "--snapshots-json-file",
+        help="Root-only Zustand der Snapshot-Ziele aus dem Portal",
+    )
+    parser.add_argument(
         "--alerts-json-file",
         help="Root-only Mailausloeser des Checkers aus dem Portal",
     )
@@ -448,6 +452,30 @@ def mirror_results(mirrors: list[dict[str, Any]], now: datetime) -> list[Result]
         elif not mirror.get("last_status"):
             detail = "noch kein Lauf"
         results.append(Result(f"MIRROR_{mirror['name']}", status, "replica", last_success, age_hours, detail))
+    return results
+
+
+# A daily snapshot may be half a day late before it counts as missing.
+SNAPSHOT_MAX_AGE_HOURS = 36
+
+
+def snapshot_results(targets: list[dict[str, Any]], now: datetime) -> list[Result]:
+    """Judge every enabled daily snapshot by its last run and the age of its last success."""
+    results: list[Result] = []
+    for target in targets:
+        last_success = target.get("last_success_at")
+        # Without any success the clock starts when the target was created.
+        since = datetime.fromisoformat(str(last_success or target["created_at"]))
+        waiting_hours = (now - since).total_seconds() / 3600
+        status, detail = "OK", "letzter Snapshot erfolgreich" if last_success else "noch kein Snapshot"
+        if target.get("last_status") in ("failure", "interrupted"):
+            status, detail = "ERROR", f"letzter Snapshot fehlgeschlagen: {target.get('last_message') or 'unbekannt'}"
+        elif waiting_hours > SNAPSHOT_MAX_AGE_HOURS:
+            status, detail = "ERROR", f"seit {waiting_hours:.0f} h kein erfolgreicher Snapshot"
+        results.append(Result(
+            f"SNAPSHOT_{target['name']}", status, "replica", last_success,
+            waiting_hours if last_success else None, detail,
+        ))
     return results
 
 
@@ -883,6 +911,12 @@ def main() -> int:
                 results.extend(mirror_results(list(mirrors.get("mirrors", [])), local_now()))
             except Exception as exc:
                 results.append(Result("MIRROR_CHECK", "ERROR", "replica", None, None, str(exc)))
+        if args.snapshots_json_file:
+            try:
+                snapshots = read_json_override(args.snapshots_json_file, "Snapshot-Override-Datei")
+                results.extend(snapshot_results(list(snapshots.get("snapshots", [])), local_now()))
+            except Exception as exc:
+                results.append(Result("SNAPSHOT_CHECK", "ERROR", "replica", None, None, str(exc)))
         try:
             storage_result = storage_check(cfg)
             if storage_result:

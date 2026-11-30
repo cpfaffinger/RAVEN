@@ -30,7 +30,7 @@ PAGES_FOR_EVERY_USER = {
     "/", "/manual", "/account", "/checker", "/policies", "/policies/{policy_id}", "/clients/{client_id}",
 }
 ADMIN_PAGES = (
-    "/users", "/mirrors", "/processes", "/settings/smtp", "/settings/application",
+    "/users", "/mirrors", "/snapshots", "/processes", "/settings/smtp", "/settings/application",
     "/certificates", "/clients/new", "/explorer",
 )
 LOGIN_POSTS = {"/login", "/login/passkey/options", "/login/passkey"}
@@ -1252,7 +1252,9 @@ class StartupTests(MirrorScheduleTestCase):
 
     def test_startup_starts_the_workers_and_shutdown_ends_them(self):
         app.startup()
-        threads = [app.SCHEDULER_THREAD, app.CHECKER_THREAD, app.MIRROR_THREAD, app.STORAGE_THREAD]
+        threads = [
+            app.SCHEDULER_THREAD, app.CHECKER_THREAD, app.MIRROR_THREAD, app.SNAPSHOT_THREAD, app.STORAGE_THREAD,
+        ]
         self.assertEqual({thread.name for thread in threads}, WORKER_THREADS)
         app.shutdown()
         self.assertFalse(any(thread.is_alive() for thread in threads))
