@@ -19,3 +19,12 @@ document.addEventListener("submit", (event) => {
   const message = event.target.dataset.confirm;
   if (message && !window.confirm(message)) event.preventDefault();
 });
+
+// Keeps a page with a running job current, but never while someone is typing.
+document.addEventListener("DOMContentLoaded", () => {
+  const marker = document.querySelector("[data-reload-seconds]");
+  if (!marker) return;
+  window.setInterval(() => {
+    if (!document.activeElement.matches("input, select, textarea")) window.location.reload();
+  }, Number(marker.dataset.reloadSeconds) * 1000);
+});

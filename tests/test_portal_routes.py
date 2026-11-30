@@ -168,11 +168,14 @@ class RoleTests(PortalTestCase):
             with self.subTest(path):
                 self.assertEqual(self.admin.get(path).status_code, 200)
 
-    def test_no_template_relies_on_inline_styles(self):
-        # The Content-Security-Policy of the portal drops them silently.
+    def test_no_template_relies_on_inline_styles_or_scripts(self):
+        # The Content-Security-Policy of the portal drops both silently.
         for template in sorted((Path(app.__file__).parent / "templates").glob("*.html")):
             with self.subTest(template.name):
-                self.assertNotIn(" style=", template.read_text(encoding="utf-8"))
+                self.assertNotRegex(
+                    template.read_text(encoding="utf-8"),
+                    r"""\sstyle=|<style|\son[a-z]+=["']|javascript:|<script(?![^>]*\ssrc=)""",
+                )
 
     def test_the_storage_bar_shows_the_used_share(self):
         storage = {**workers.backup_target_storage(), "used_percent": 55.1}
