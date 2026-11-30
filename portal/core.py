@@ -1004,6 +1004,10 @@ def format_stamp(value: str | None) -> str:
     """Compact local display of an ISO timestamp: 10.11.2026 02:01."""
     parsed = parsed_timestamp(value)
     if parsed is None:
+        # systemd writes "Mon 2026-11-30 17:30:57 CET", already in local time.
+        systemd = re.fullmatch(r"[A-Z][a-z]{2} (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) [A-Z]+", str(value or ""))
+        if systemd:
+            return format_stamp(systemd.group(1))
         return str(value) if value else "–"
     return parsed.astimezone().strftime("%d.%m.%Y %H:%M")
 

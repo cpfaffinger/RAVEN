@@ -159,6 +159,11 @@ class SubpageTests(PortalTestCase):
         created = self.row("SELECT * FROM backup_policies WHERE name='Neue Policy'")
         self.assertEqual((created["mail_on_failure"], created["mail_on_skipped"], created["crontab_enabled"]), (1, 0, 1))
 
+    def test_a_stamp_reads_the_notation_of_systemd(self):
+        for value, text in (("Mon 2026-11-30 17:30:57 CET", "30.11.2026 17:30"), ("Portalstart", "Portalstart"), ("", "–")):
+            with self.subTest(value):
+                self.assertEqual(core.format_stamp(value), text)
+
     def test_a_duration_is_spelled_out(self):
         for seconds, text in ((6.8, "6 s"), (312, "5 min 12 s"), (7300, "2 h 1 min"), ("x", "–"), (None, "–")):
             with self.subTest(seconds):

@@ -12,7 +12,7 @@
 
 {% if tab == 'overview' %}
 {% if certificate.available %}<section class="facts">
-  <div class="{{ 'bad' if certificate.days_remaining < 7 else 'warn' if certificate.days_remaining < 21 }}"><span class="fact-label">Gültig noch</span><strong>{{ certificate.days_remaining }} Tage</strong><small>bis {{ certificate.not_after }}</small></div>
+  <div class="{{ 'bad' if certificate.days_remaining < 7 else 'warn' if certificate.days_remaining < 21 }}"><span class="fact-label">Gültig noch</span><strong>{{ certificate.days_remaining }} Tage</strong><small>bis {{ certificate.not_after|stamp }}</small></div>
   <div><span class="fact-label">Aussteller</span><strong>{{ certificate.issuer }}</strong></div>
   <div><span class="fact-label">Erneuerung</span><strong><span class="status {{ 'ok' if timer_active else 'stale' }}">{{ 'Automatisch' if timer_active else 'Timer inaktiv' }}</span></strong><small>{{ {'dns-cloudflare': 'DNS-01 über Cloudflare', 'dns-manual': 'DNS-01 von Hand'}.get(acme.mode, 'nicht verwaltet') }}</small></div>
 </section>{% else %}<div class="alert error">{{ certificate.error or 'Zertifikatsdatei fehlt.' }}</div>{% endif %}
