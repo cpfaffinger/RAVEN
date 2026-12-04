@@ -754,6 +754,34 @@ def run_pipeline(pipeline: str, timeout: int = STREAM_TIMEOUT_SECONDS) -> subpro
     return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 
 
+PG_DUMP_CIRCULAR_FK = "there are circular foreign-key constraints"
+
+
+def harmless_dump_diagnostics(lines: list[str]) -> bool:
+    """Tell whether pg_dump only warned about circular foreign keys.
+
+    TimescaleDB's catalog (hypertables, continuous aggregates) always has them.
+    They matter for a --data-only dump; a full plain dump restores them fine.
+    The table names follow the warning as "detail" lines, or indented before
+    PostgreSQL 15, and two hints close the block.
+    """
+    in_block = False
+    for line in lines:
+        text = line.strip()
+        if text.startswith("pg_dump:") and PG_DUMP_CIRCULAR_FK in text:
+            in_block = True
+            continue
+        if in_block and (
+            text.startswith("pg_dump: detail:")
+            or re.match(r"^pg_dump:\s{2,}\S", line)
+            or "--disable-triggers" in text
+            or "instead of a --data-only dump" in text
+        ):
+            continue
+        return False
+    return in_block
+
+
 def stream_compressed(
     cfg: dict[str, Any], producer: list[str], remote_file: str, *, attempts: int,
     tolerated_exit_codes: frozenset[int] = frozenset(),
@@ -792,7 +820,12 @@ def stream_compressed(
             raise RuntimeError(
                 f"Streaming-Pipeline endete mit Status {proc.returncode}" + (f": {detail}" if detail else "")
             )
-        if diagnostics:
+        if diagnostics and harmless_dump_diagnostics(diagnostics):
+            LOG.info(
+                "%s geschrieben; pg_dump meldet zirkulaere Fremdschluessel (bei TimescaleDB normal, "
+                "fuer einen vollstaendigen Dump unkritisch)", remote_file,
+            )
+        elif diagnostics:
             shown = diagnostics[:20]
             LOG.warning(
                 "%s mit %d Hinweisen geschrieben:\n%s%s",
@@ -1011,10 +1044,10 @@ def postgres_conninfo(database: str) -> str:
     return f"dbname='{escaped}'"
 
 
-def postgres_query(instance: dict[str, Any], sql: str) -> list[list[str]]:
+def postgres_query(instance: dict[str, Any], sql: str, database: str = "postgres") -> list[list[str]]:
     args = postgres_command(
         instance, "psql", "--no-password", "--no-psqlrc", "--quiet", "--tuples-only",
-        "--no-align", "--field-separator=\t", "--dbname=postgres", "--command", sql,
+        "--no-align", "--field-separator=\t", f"--dbname={postgres_conninfo(database)}", "--command", sql,
     )
     proc = run(args, capture=True, timeout=120)
     return [line.split("\t") for line in proc.stdout.splitlines() if line]
@@ -1146,6 +1179,216 @@ def dumped_data_directories(cfg: dict[str, Any], instances: list[dict[str, Any]]
     return sorted({str(item["data_directory"]) for item in instances if item.get("data_directory")})
 
 
+POSTGRES_EXTENSIONS = (
+    "SELECT e.extname, e.extversion, n.nspname FROM pg_extension e "
+    "JOIN pg_namespace n ON n.oid = e.extnamespace ORDER BY e.oid"
+)
+POSTGRES_CHANGED_SETTINGS = (
+    "SELECT name, setting, COALESCE(unit, ''), source FROM pg_settings "
+    "WHERE source NOT IN ('default', 'override') ORDER BY name"
+)
+# The files a fresh cluster lacks when the data directory is restored from the
+# dump alone, by the name they get in the backup.
+POSTGRES_CONFIG_FILES = (
+    ("postgresql.conf", "SELECT setting FROM pg_settings WHERE name = 'config_file'"),
+    ("pg_hba.conf", "SELECT setting FROM pg_settings WHERE name = 'hba_file'"),
+    ("pg_ident.conf", "SELECT setting FROM pg_settings WHERE name = 'ident_file'"),
+    ("postgresql.auto.conf", "SELECT current_setting('data_directory') || '/postgresql.auto.conf'"),
+    ("PG_VERSION", "SELECT current_setting('data_directory') || '/PG_VERSION'"),
+)
+# Settings a restore has to carry over before the services connect again.
+POSTGRES_KEY_SETTINGS = (
+    "max_connections", "max_locks_per_transaction", "max_worker_processes", "max_parallel_workers",
+    "shared_buffers", "shared_preload_libraries", "timescaledb.max_background_workers",
+)
+
+
+def postgres_extensions(instance: dict[str, Any], database: str) -> list[dict[str, str]]:
+    """Name the extensions of a database with their exact version.
+
+    A plain dump creates extensions without a version. TimescaleDB keeps its
+    catalog as table data, which only fits the version it was dumped from.
+    """
+    try:
+        rows = postgres_query(instance, POSTGRES_EXTENSIONS, database)
+    except RuntimeError as exc:
+        LOG.warning("Extensions von %s/%s nicht ermittelt: %s", instance["label"], database, str(exc)[-300:])
+        return []
+    return [{"name": row[0], "version": row[1], "schema": row[2]} for row in rows if len(row) >= 3]
+
+
+def postgres_changed_settings(instance: dict[str, Any]) -> list[dict[str, str]]:
+    try:
+        rows = postgres_query(instance, POSTGRES_CHANGED_SETTINGS)
+    except RuntimeError as exc:
+        LOG.warning("Einstellungen von %s nicht ermittelt: %s", instance["label"], str(exc)[-300:])
+        return []
+    return [
+        {"name": row[0], "setting": row[1], "unit": row[2], "source": row[3]}
+        for row in rows if len(row) >= 4
+    ]
+
+
+def write_remote_text(cfg: dict[str, Any], remote_file: str, text: str, mode: str = "600") -> None:
+    temp = remote_file + ".partial"
+    command = (
+        f"umask 077; mkdir -p {shlex.quote(str(Path(remote_file).parent))} && cat > {shlex.quote(temp)} && "
+        f"chmod {mode} {shlex.quote(temp)} && mv -f {shlex.quote(temp)} {shlex.quote(remote_file)}"
+    )
+    ssh(cfg, command, input_text=text, timeout=120)
+
+
+def backup_postgres_config(cfg: dict[str, Any], instance: dict[str, Any], base: str) -> dict[str, int]:
+    """Save the configuration files through the server itself.
+
+    The data directory is left out of the file backup because the dump covers
+    it, and with it go postgresql.conf, postgresql.auto.conf and pg_hba.conf.
+    Reading them through PostgreSQL works the same for a local cluster and a
+    container, wherever the files live. A file that cannot be read is skipped.
+    """
+    saved: dict[str, int] = {}
+    for name, locate in POSTGRES_CONFIG_FILES:
+        try:
+            located = postgres_query(instance, locate)
+            path = located[0][0] if located and located[0] else ""
+            if not path:
+                continue
+            literal = "'" + path.replace("'", "''") + "'"
+            encoded = postgres_query(instance, f"SELECT encode(pg_read_binary_file({literal}), 'base64')")
+            content = base64.b64decode("".join(row[0] for row in encoded if row))
+        except (RuntimeError, ValueError) as exc:
+            LOG.warning("PostgreSQL %s: %s nicht gesichert: %s", instance["label"], name, str(exc)[-300:])
+            continue
+        write_remote_text(cfg, f"{base}/config/{name}", content.decode("utf-8", "replace"))
+        saved[name] = len(content)
+    return saved
+
+
+def shell_word(value: str) -> str:
+    return shlex.quote(value)
+
+
+def sql_identifier(value: str) -> str:
+    return '"' + value.replace('"', '""') + '"'
+
+
+def sql_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def postgres_restore_script(
+    instance: dict[str, Any], entry: dict[str, Any], run_id: str, base: str, hashes: dict[str, str],
+) -> str:
+    """Write the restore of one instance as a shell script that lives beside its dumps.
+
+    It checks every file against the checksum the target computed, creates
+    each database from template0, creates its extensions in the version of the
+    source, wraps the TimescaleDB import in pre/post restore and analyzes at
+    the end. psql stops at the first error so a half import does not go unseen.
+    """
+    prefix = base.rstrip("/") + "/"
+    local = {path[len(prefix):]: digest for path, digest in hashes.items() if path.startswith(prefix)}
+    settings = {item["name"]: item for item in entry.get("settings", [])}
+    lines = [
+        "#!/bin/sh",
+        "# RAVEN: Wiederherstellung PostgreSQL " + instance["label"],
+        f"# Version {instance.get('version') or 'unbekannt'}, Quelle {socket.getfqdn()}, Lauf {run_id}",
+        "#",
+        "# Ziel ist ein frisch initialisierter Cluster mit demselben Image bzw. derselben",
+        "# Hauptversion und denselben Extensions. Den Dienst, der die Datenbanken nutzt,",
+        "# vorher anhalten (auch Watchdogs, die ihn neu starten). Aufruf im Ordner dieses Skripts:",
+        "#",
+        '#   PSQL="docker exec -i <container> psql -U postgres" sh restore.sh          alle Datenbanken',
+        '#   PSQL="docker exec -i <container> psql -U postgres" sh restore.sh <name>   nur diese',
+        "#",
+        "# Die Datenbanken duerfen im Ziel noch nicht existieren. Rollen kommen zuerst aus",
+        "# globals.sql.zst (SKIP_GLOBALS=1 laesst das aus). Jede Datei wird vorher gegen ihre",
+        "# SHA-256-Pruefsumme geprueft.",
+        "#",
+        "# Konfiguration der Quelle: config/ (postgresql.conf, postgresql.auto.conf, pg_hba.conf)",
+        "# und manifest.json des Laufs. Vor dem Start der Dienste im Ziel uebernehmen:",
+    ]
+    for name in POSTGRES_KEY_SETTINGS:
+        if name in settings:
+            item = settings[name]
+            unit = item["unit"]
+            # Pages are counted in a unit such as 8kB: 16384 pages, not 163848 kB.
+            value = f"{item['setting']} x {unit}" if unit[:1].isdigit() else f"{item['setting']}{unit}"
+            lines.append(f"#   {name} = {value}  ({item['source']})")
+    databases = entry.get("databases", {})
+    lines += [
+        "",
+        "set -eu",
+        'cd "$(dirname "$0")"',
+        'PSQL=${PSQL:-psql}',
+        "",
+        "check() {",
+        """    printf '%s  %s\\n' "$2" "$1" | sha256sum -c --quiet - || { echo "Pruefsumme falsch: $1" >&2; exit 1; }""",
+        "}",
+        "",
+        "sql() {",
+        '    $PSQL -X -q -v ON_ERROR_STOP=1 -d "$1" -c "$2"',
+        "}",
+        "",
+        "restore_globals() {",
+        '    [ "${SKIP_GLOBALS:-0}" = 1 ] && return 0',
+        "    [ -f globals.sql.zst ] || return 0",
+        '    echo "== Rollen und Rechte"',
+    ]
+    if "globals.sql.zst" in local:
+        lines.append(f"    check globals.sql.zst {local['globals.sql.zst']}")
+    lines += [
+        "    # Ohne ON_ERROR_STOP: die Rolle des Superusers gibt es im Ziel schon.",
+        "    zstd -dc globals.sql.zst | $PSQL -X -q -d postgres",
+        "}",
+        "",
+    ]
+    cases: list[str] = []
+    for number, (db, details) in enumerate(sorted(databases.items()), start=1):
+        dump = f"databases/{quote(db, safe='._-')}.sql.zst"
+        target = shell_word(postgres_conninfo(db))
+        extensions = details.get("extensions", [])
+        timescale = any(item["name"] == "timescaledb" for item in extensions)
+        lines += [f"restore_{number}() {{", f"    echo {shell_word('== ' + db)}"]
+        if dump in local:
+            lines.append(f"    check {shell_word(dump)} {local[dump]}")
+        lines.append(f"    sql postgres {shell_word(f'CREATE DATABASE {sql_identifier(db)} TEMPLATE template0')}")
+        for item in extensions:
+            if item["name"] == "plpgsql":
+                continue
+            statement = (
+                f"CREATE EXTENSION IF NOT EXISTS {sql_identifier(item['name'])} "
+                f"WITH SCHEMA {sql_identifier(item['schema'])} VERSION {sql_literal(item['version'])}"
+            )
+            if item["schema"] == "public":
+                lines.append(f"    sql {target} {shell_word(statement)}")
+            else:
+                # The dump creates this schema itself; creating it first would stop the import.
+                lines.append(f"    # Legt der Dump an, Version der Quelle: {statement}")
+        if timescale:
+            lines.append(f"    sql {target} 'SELECT timescaledb_pre_restore()'")
+        lines.append(f"    zstd -dc {shell_word(dump)} | $PSQL -X -q -v ON_ERROR_STOP=1 -d {target}")
+        if timescale:
+            lines.append(f"    sql {target} 'SELECT timescaledb_post_restore()'")
+        lines += [f"    sql {target} 'ANALYZE'", "}", ""]
+        cases.append(f"        {shell_word(db)}) restore_{number} ;;")
+    lines += [
+        "restore_globals",
+        'if [ "$#" -eq 0 ]; then',
+        "    set -- " + " ".join(shell_word(db) for db in sorted(databases)),
+        "fi",
+        'for database in "$@"; do',
+        '    case "$database" in',
+        *cases,
+        '        *) echo "Keine Sicherung fuer Datenbank $database in diesem Lauf" >&2; exit 2 ;;',
+        "    esac",
+        "done",
+        'echo "Fertig. Einstellungen pruefen, dann die Dienste wieder starten."',
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def postgres_database_inventory(instance: dict[str, Any]) -> tuple[list[str], dict[str, int]]:
     rows = postgres_query(instance, POSTGRES_LIST_DATABASES)
     sizes = {row[0]: int(row[1]) for row in rows if len(row) >= 2}
@@ -1184,6 +1427,8 @@ def backup_postgresql(
             "version": instance.get("version"),
             "roles_bytes": 0,
             "databases": {},
+            "settings": postgres_changed_settings(instance) if databases_enabled else [],
+            "config_files": {},
         }
         if roles_enabled:
             destination = f"{base}/globals.sql.zst"
@@ -1212,13 +1457,26 @@ def backup_postgresql(
                     attempts=attempts,
                 )
                 stored = remote_file_size(cfg, destination)
-                entry["databases"][db] = {"estimated_bytes": estimated, "data_bytes": stored}
+                entry["databases"][db] = {
+                    "estimated_bytes": estimated,
+                    "data_bytes": stored,
+                    "extensions": postgres_extensions(instance, db),
+                }
                 report["database_count"] += 1
                 report["estimated_bytes"] += estimated
                 report["data_compressed_bytes"] += stored
+        if databases_enabled:
+            entry["config_files"] = backup_postgres_config(cfg, instance, base)
+        if entry["databases"]:
+            script = postgres_restore_script(instance, entry, run_id_of(run_dir), base, RUN_CONTENT_HASHES)
+            write_remote_text(cfg, f"{base}/restore.sh", script, mode="700")
         report["compressed_bytes"] = report["roles_bytes"] + report["data_compressed_bytes"]
         report["instances"][instance["name"]] = entry
     return report
+
+
+def run_id_of(run_dir: str) -> str:
+    return run_dir.rstrip("/").rsplit("/", 1)[-1]
 
 
 def backup_crontab(cfg: dict[str, Any], run_dir: str) -> dict[str, Any]:

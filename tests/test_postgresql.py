@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import shutil
 import subprocess
 import sys
@@ -125,30 +127,167 @@ class DataDirectoryTests(unittest.TestCase):
         self.assertEqual(backup_job.dumped_data_directories(disabled, instances), [])
 
 
+def fake_server_query(instance, sql, database="postgres"):
+    """Answers the queries of a backup like a TimescaleDB container would."""
+    if "FROM pg_extension" in sql:
+        if database == "app":
+            return [["plpgsql", "1.0", "pg_catalog"], ["timescaledb", "2.30.2", "public"],
+                    ["postgis", "3.5.2", "public"], ["postgis_topology", "3.5.2", "topology"]]
+        return [["plpgsql", "1.0", "pg_catalog"]]
+    if "FROM pg_settings WHERE source" in sql:
+        return [["max_connections", "100", "", "configuration file"],
+                ["max_locks_per_transaction", "256", "", "configuration file"],
+                ["shared_buffers", "16384", "8kB", "configuration file"]]
+    if "name = 'config_file'" in sql:
+        return [["/var/lib/postgresql/data/postgresql.conf"]]
+    if "name = 'hba_file'" in sql:
+        return [["/var/lib/postgresql/data/pg_hba.conf"]]
+    if "name = 'ident_file'" in sql:
+        raise RuntimeError("permission denied")
+    if "current_setting('data_directory')" in sql:
+        return [["/var/lib/postgresql/data/" + sql.split("'/")[-1].rstrip("'")]]
+    if "pg_read_binary_file" in sql:
+        name = sql.split("/")[-1].split("'")[0]
+        return [[base64.b64encode(f"# {name}\n".encode()).decode()]]
+    raise AssertionError(f"unexpected query: {sql}")
+
+
 class BackupTests(unittest.TestCase):
-    def test_every_database_and_the_globals_land_per_instance(self):
+    def backup(self, cfg, instances, hashes=None):
         recorded: list[tuple[list[str], str]] = []
+        written: dict[str, tuple[str, str]] = {}
 
         def record(cfg, producer, destination, attempts, **kwargs):
             recorded.append((producer, destination))
+            if hashes is not None:
+                backup_job.RUN_CONTENT_HASHES[destination] = hashes.get(destination, "0" * 64)
 
-        cfg = {"backup": {"postgresql_databases_enabled": True, "postgresql_roles_enabled": True}}
+        def write(cfg, path, text, mode="600"):
+            written[path] = (text, mode)
+
         with mock.patch.object(backup_job, "stream_compressed", record), \
                 mock.patch.object(backup_job, "remote_file_size", return_value=10), \
+                mock.patch.object(backup_job, "postgres_query", fake_server_query), \
+                mock.patch.object(backup_job, "write_remote_text", write), \
+                mock.patch.dict(backup_job.RUN_CONTENT_HASHES, clear=True), \
                 mock.patch.object(backup_job, "postgres_database_inventory",
                                   return_value=(["app", "postgres"], {"app": 100, "postgres": 5})):
-            report = backup_job.backup_postgresql(cfg, "/run", [dict(DOCKER, version="17")])
+            report = backup_job.backup_postgresql(cfg, "/run/20261204035501846", instances)
+        return report, recorded, written
+
+    def test_every_database_and_the_globals_land_per_instance(self):
+        cfg = {"backup": {"postgresql_databases_enabled": True, "postgresql_roles_enabled": True}}
+        report, recorded, _written = self.backup(cfg, [dict(DOCKER, version="17")])
         destinations = [destination for _producer, destination in recorded]
         self.assertEqual(destinations, [
-            "/run/postgresql/docker_db-1/globals.sql.zst",
-            "/run/postgresql/docker_db-1/databases/app.sql.zst",
-            "/run/postgresql/docker_db-1/databases/postgres.sql.zst",
+            "/run/20261204035501846/postgresql/docker_db-1/globals.sql.zst",
+            "/run/20261204035501846/postgresql/docker_db-1/databases/app.sql.zst",
+            "/run/20261204035501846/postgresql/docker_db-1/databases/postgres.sql.zst",
         ])
         self.assertIn("--globals-only", recorded[0][0])
         self.assertIn("--dbname=dbname='app'", recorded[1][0])
         self.assertEqual(report["database_count"], 2)
         self.assertEqual(report["estimated_bytes"], 105)
         self.assertEqual(report["compressed_bytes"], 30)
+
+    def test_the_manifest_names_extension_versions_and_changed_settings(self):
+        cfg = {"backup": {"postgresql_databases_enabled": True, "postgresql_roles_enabled": True}}
+        report, _recorded, _written = self.backup(cfg, [dict(DOCKER, version="17")])
+        entry = report["instances"]["docker_db-1"]
+        self.assertIn({"name": "timescaledb", "version": "2.30.2", "schema": "public"},
+                      entry["databases"]["app"]["extensions"])
+        self.assertEqual(entry["databases"]["postgres"]["extensions"],
+                         [{"name": "plpgsql", "version": "1.0", "schema": "pg_catalog"}])
+        self.assertIn({"name": "max_connections", "setting": "100", "unit": "", "source": "configuration file"},
+                      entry["settings"])
+
+    def test_the_configuration_is_saved_although_the_data_directory_is_left_out(self):
+        cfg = {"backup": {"postgresql_databases_enabled": True, "postgresql_roles_enabled": False}}
+        with self.assertLogs("raven-backup", level="WARNING") as logs:
+            report, _recorded, written = self.backup(cfg, [dict(DOCKER, version="17")])
+        base = "/run/20261204035501846/postgresql/docker_db-1/config/"
+        self.assertEqual(written[base + "postgresql.conf"][0], "# postgresql.conf\n")
+        self.assertEqual(written[base + "pg_hba.conf"][0], "# pg_hba.conf\n")
+        self.assertEqual(written[base + "PG_VERSION"][0], "# PG_VERSION\n")
+        self.assertNotIn(base + "pg_ident.conf", written)
+        self.assertIn("pg_ident.conf nicht gesichert", logs.output[0])
+        self.assertEqual(set(report["instances"]["docker_db-1"]["config_files"]),
+                         {"postgresql.conf", "pg_hba.conf", "postgresql.auto.conf", "PG_VERSION"})
+
+    def restore_script(self):
+        cfg = {"backup": {"postgresql_databases_enabled": True, "postgresql_roles_enabled": True}}
+        base = "/run/20261204035501846/postgresql/docker_db-1"
+        hashes = {
+            f"{base}/globals.sql.zst": hashlib.sha256(b"globals").hexdigest(),
+            f"{base}/databases/app.sql.zst": hashlib.sha256(b"app").hexdigest(),
+            f"{base}/databases/postgres.sql.zst": hashlib.sha256(b"postgres").hexdigest(),
+        }
+        _report, _recorded, written = self.backup(cfg, [dict(DOCKER, version="17")], hashes)
+        text, mode = written[f"{base}/restore.sh"]
+        self.assertEqual(mode, "700")
+        return text
+
+    def run_restore(self, text, *args, app=b"app"):
+        """Run the script with stand-ins: psql logs what it gets, zstd only copies."""
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "docker_db-1"
+            (folder / "databases").mkdir(parents=True)
+            (folder / "globals.sql.zst").write_bytes(b"globals")
+            (folder / "databases" / "app.sql.zst").write_bytes(app)
+            (folder / "databases" / "postgres.sql.zst").write_bytes(b"postgres")
+            (folder / "restore.sh").write_text(text)
+            tools = Path(root) / "bin"
+            tools.mkdir()
+            log = Path(root) / "psql.log"
+            (tools / "zstd").write_text("#!/bin/sh\nexec cat \"$2\"\n")
+            (tools / "fake-psql").write_text(
+                "#!/bin/sh\n{ printf '%s|' \"$@\"; [ -t 0 ] || cat; echo; } >> \"$PSQL_LOG\"\n"
+            )
+            for tool in tools.iterdir():
+                tool.chmod(0o755)
+            environment = {
+                "PATH": f"{tools}:/usr/bin:/bin", "PSQL": "fake-psql -U postgres", "PSQL_LOG": str(log),
+            }
+            result = subprocess.run(
+                ["sh", str(folder / "restore.sh"), *args], env=environment,
+                capture_output=True, text=True, stdin=subprocess.DEVNULL,
+            )
+            return result, log.read_text() if log.exists() else ""
+
+    @unittest.skipUnless(shutil.which("sha256sum"), "sha256sum is required")
+    def test_the_restore_script_rebuilds_timescaledb_in_the_source_version(self):
+        result, log = self.run_restore(self.restore_script(), "app")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = log.strip().splitlines()
+        self.assertIn("globals", calls[0])
+        app = [line for line in calls if "dbname='app'" in line]
+        steps = [line.split("-c|")[-1].rstrip("|") if "-c|" in line else "<dump>" for line in app]
+        self.assertEqual(steps, [
+            'CREATE EXTENSION IF NOT EXISTS "timescaledb" WITH SCHEMA "public" VERSION \'2.30.2\'',
+            'CREATE EXTENSION IF NOT EXISTS "postgis" WITH SCHEMA "public" VERSION \'3.5.2\'',
+            "SELECT timescaledb_pre_restore()",
+            "<dump>",
+            "SELECT timescaledb_post_restore()",
+            "ANALYZE",
+        ])
+        self.assertTrue(any('CREATE DATABASE "app" TEMPLATE template0' in line for line in calls))
+        self.assertTrue(all("ON_ERROR_STOP=1" in line for line in app))
+        self.assertFalse(any("dbname='postgres'|" in line and "ANALYZE" in line for line in calls))
+
+    @unittest.skipUnless(shutil.which("sha256sum"), "sha256sum is required")
+    def test_the_restore_script_refuses_a_damaged_dump(self):
+        result, log = self.run_restore(self.restore_script(), "app", app=b"damaged")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Pruefsumme falsch: databases/app.sql.zst", result.stderr)
+        self.assertNotIn("CREATE DATABASE", log)
+
+    def test_the_restore_script_names_the_settings_to_carry_over(self):
+        text = self.restore_script()
+        self.assertIn("#   max_connections = 100  (configuration file)", text)
+        self.assertIn("#   shared_buffers = 16384 x 8kB  (configuration file)", text)
+        self.assertIn("# Legt der Dump an, Version der Quelle: CREATE EXTENSION", text)
+        syntax = subprocess.run(["sh", "-n"], input=text, text=True, capture_output=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
     def test_disabled_policy_dumps_nothing(self):
         cfg = {"backup": {"postgresql_databases_enabled": False, "postgresql_roles_enabled": False}}
@@ -165,6 +304,34 @@ class BackupTests(unittest.TestCase):
         }})
         self.assertTrue(cfg["backup"]["postgresql_databases_enabled"])
         self.assertFalse(cfg["backup"]["postgresql_roles_enabled"])
+
+
+class DumpDiagnosticsTests(unittest.TestCase):
+    """TimescaleDB's catalog always makes pg_dump warn about circular foreign keys."""
+
+    CURRENT = [
+        "pg_dump: warning: there are circular foreign-key constraints on this table:",
+        "pg_dump: detail: hypertable",
+        "pg_dump: hint: You might not be able to restore the dump without using --disable-triggers or temporarily dropping the constraints.",
+        "pg_dump: hint: Consider using a full dump instead of a --data-only dump to avoid this problem.",
+        "pg_dump: warning: there are circular foreign-key constraints on this table:",
+        "pg_dump: detail: continuous_agg",
+    ]
+    BEFORE_15 = [
+        "pg_dump: warning: there are circular foreign-key constraints on this table:",
+        "pg_dump:   chunk",
+        "pg_dump: You might not be able to restore the dump without using --disable-triggers or temporarily dropping the constraints.",
+        "pg_dump: Consider using a full dump instead of a --data-only dump to avoid this problem.",
+    ]
+
+    def test_circular_foreign_keys_alone_are_harmless(self):
+        self.assertTrue(backup_job.harmless_dump_diagnostics(self.CURRENT))
+        self.assertTrue(backup_job.harmless_dump_diagnostics(self.BEFORE_15))
+
+    def test_anything_else_stays_a_warning(self):
+        self.assertFalse(backup_job.harmless_dump_diagnostics(["pg_dump: warning: could not read file"]))
+        self.assertFalse(backup_job.harmless_dump_diagnostics(self.CURRENT + ["raven: producer exit 1 toleriert"]))
+        self.assertFalse(backup_job.harmless_dump_diagnostics(["pg_dump: detail: hypertable"]))
 
 
 TAR = shutil.which("tar")
