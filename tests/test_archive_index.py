@@ -5,11 +5,21 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
+import subprocess
 import threading
 import time
 import unittest
 
 from portal_harness import PortalTestCase, portal_archive_index as archive_index, portal_core as core
+
+# The harness refuses subprocesses during a test; these were taken before it does.
+REAL_POPEN = subprocess.Popen
+
+
+def subprocess_run_real(command, data):
+    with REAL_POPEN(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        return process.communicate(data)[0]
 
 
 class FakeTar:
@@ -148,12 +158,16 @@ class ArchiveIndexTests(PortalTestCase):
         sidecar = self.archive.with_name(self.archive.name + ".index.zst")
         sidecar.write_bytes(b"zstd")
         text = json.dumps(header) + "\n" + "".join(f"{name}\n" for name in names)
+        # The fake zstd passes through what it reads on stdin, so the list must reach it there:
+        # the real zstd skips a /proc/self/fd path because it is a symlink.
+        sidecar.write_text(text, encoding="utf-8")
         tar = FakeTar(["etc/from-tar"])
 
         def tools(command, **kwargs):
             if command[0] == archive_index.ZSTD:
                 tools.zstd_calls.append(command)
-                return FakeTar.process(text)
+                with os.fdopen(os.dup(kwargs["stdin"]), "rb") as handle:
+                    return FakeTar.process(handle.read().decode("utf-8"))
             return tar(command, **kwargs)
 
         tools.zstd_calls = []
@@ -170,8 +184,18 @@ class ArchiveIndexTests(PortalTestCase):
         self.assertIn("hosts", response.text)
         self.assertIn("umlaut-ä", response.text)
         self.assertEqual(tar.calls, [])
-        self.assertEqual(len(tools.zstd_calls), 1)
-        self.assertTrue(tools.zstd_calls[0][-1].startswith("/proc/self/fd/"))
+        self.assertEqual(tools.zstd_calls, [[archive_index.ZSTD, "-dcq"]])
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd is not installed")
+    def test_the_real_zstd_reads_a_delivered_list(self):
+        header = {"raven_archive_index": 1, "archive_bytes": 1000, "archive_sha256": ""}
+        text = json.dumps(header) + "\netc/\netc/hosts\n"
+        sidecar = self.archive.with_name(self.archive.name + ".index.zst")
+        sidecar.write_bytes(subprocess_run_real(["zstd", "-q", "-c"], text.encode()))
+        self.subprocess_popen.side_effect = REAL_POPEN
+        with open(self.archive, "rb") as archive, open(sidecar, "rb") as delivered:
+            index = archive_index.lookup(self.archive, archive.fileno(), os.fstat(archive.fileno()), delivered.fileno())
+        self.assertEqual((index.state, index.members), ("ready", ["etc/", "etc/hosts"]))
 
     def test_a_delivered_list_of_another_archive_is_ignored(self):
         tar, _tools = self.deliver(

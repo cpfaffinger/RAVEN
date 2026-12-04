@@ -228,15 +228,16 @@ def read_members(path: Path, archive_fd: int) -> tuple[list[str], bool]:
 
 def read_delivered(path: Path, index_fd: int, info: os.stat_result) -> tuple[list[str], bool] | None:
     """Read the list the agent stored beside the archive; None when it does not fit."""
+    # Through stdin: zstd skips a /proc/self/fd path because it is a symlink.
     process = subprocess.Popen(
-        [ZSTD, "-dcq", f"/proc/self/fd/{index_fd}"],
+        [ZSTD, "-dcq"],
+        stdin=index_fd,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
         encoding="utf-8",
         errors="surrogateescape",
         bufsize=1,
-        pass_fds=(index_fd,),
     )
     timer = threading.Timer(DELIVERED_TIMEOUT_SECONDS, process.kill)
     timer.daemon = True
@@ -252,7 +253,7 @@ def read_delivered(path: Path, index_fd: int, info: os.stat_result) -> tuple[lis
             or header.get("raven_archive_index") != 1
             or header.get("archive_bytes") != info.st_size
         ):
-            LOG.warning("Mitgeliefertes Inhaltsverzeichnis passt nicht zu %s und wird ignoriert", path)
+            LOG.warning("Mitgeliefertes Inhaltsverzeichnis ist unlesbar oder passt nicht zu %s und wird ignoriert", path)
             return None
         members: list[str] = []
         truncated = False
