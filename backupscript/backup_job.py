@@ -8,6 +8,7 @@ import base64
 import fcntl
 import hashlib
 import html
+import io
 import json
 import logging
 import os
@@ -19,6 +20,7 @@ import smtplib
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import traceback
@@ -1231,39 +1233,62 @@ def postgres_changed_settings(instance: dict[str, Any]) -> list[dict[str, str]]:
     ]
 
 
-def write_remote_text(cfg: dict[str, Any], remote_file: str, text: str, mode: str = "600") -> None:
-    temp = remote_file + ".partial"
+def write_remote_files(cfg: dict[str, Any], base: str, files: dict[str, tuple[bytes, int]]) -> None:
+    """Write small files below ``base`` on the target in one SSH round trip."""
+    if not files:
+        return
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name, (content, mode) in sorted(files.items()):
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            info.mode = mode
+            info.mtime = int(time.time())
+            archive.addfile(info, io.BytesIO(content))
     command = (
-        f"umask 077; mkdir -p {shlex.quote(str(Path(remote_file).parent))} && cat > {shlex.quote(temp)} && "
-        f"chmod {mode} {shlex.quote(temp)} && mv -f {shlex.quote(temp)} {shlex.quote(remote_file)}"
+        f"umask 077; mkdir -p {shlex.quote(base)} && "
+        f"base64 -d | tar -x --no-same-owner -f - -C {shlex.quote(base)}"
     )
-    ssh(cfg, command, input_text=text, timeout=120)
+    ssh(cfg, command, input_text=base64.b64encode(buffer.getvalue()).decode("ascii"), timeout=120)
 
 
-def backup_postgres_config(cfg: dict[str, Any], instance: dict[str, Any], base: str) -> dict[str, int]:
-    """Save the configuration files through the server itself.
+def read_postgres_file(instance: dict[str, Any], locate: str) -> bytes | None:
+    located = postgres_query(instance, locate)
+    path = located[0][0] if located and located[0] else ""
+    if not path:
+        return None
+    encoded = postgres_query(instance, f"SELECT encode(pg_read_binary_file({sql_literal(path)}), 'base64')")
+    return base64.b64decode("".join(row[0] for row in encoded if row))
+
+
+def read_postgres_config(instance: dict[str, Any]) -> dict[str, bytes]:
+    """Read the configuration files through the server itself.
 
     The data directory is left out of the file backup because the dump covers
     it, and with it go postgresql.conf, postgresql.auto.conf and pg_hba.conf.
     Reading them through PostgreSQL works the same for a local cluster and a
-    container, wherever the files live. A file that cannot be read is skipped.
+    container, wherever the files live. All files come in one query; when one
+    of them cannot be read, each is tried alone and only that one is skipped.
     """
-    saved: dict[str, int] = {}
+    union = " UNION ALL ".join(
+        f"SELECT {sql_literal(name)}, translate(encode(pg_read_binary_file(({locate})), 'base64'), E'\\n', '')"
+        for name, locate in POSTGRES_CONFIG_FILES
+    )
+    try:
+        rows = postgres_query(instance, union)
+        return {row[0]: base64.b64decode(row[1]) for row in rows if len(row) >= 2}
+    except (RuntimeError, ValueError):
+        pass
+    found: dict[str, bytes] = {}
     for name, locate in POSTGRES_CONFIG_FILES:
         try:
-            located = postgres_query(instance, locate)
-            path = located[0][0] if located and located[0] else ""
-            if not path:
-                continue
-            literal = "'" + path.replace("'", "''") + "'"
-            encoded = postgres_query(instance, f"SELECT encode(pg_read_binary_file({literal}), 'base64')")
-            content = base64.b64decode("".join(row[0] for row in encoded if row))
+            content = read_postgres_file(instance, locate)
         except (RuntimeError, ValueError) as exc:
             LOG.warning("PostgreSQL %s: %s nicht gesichert: %s", instance["label"], name, str(exc)[-300:])
             continue
-        write_remote_text(cfg, f"{base}/config/{name}", content.decode("utf-8", "replace"))
-        saved[name] = len(content)
-    return saved
+        if content is not None:
+            found[name] = content
+    return found
 
 
 def shell_word(value: str) -> str:
@@ -1471,11 +1496,15 @@ def backup_postgresql(
                 report["database_count"] += 1
                 report["estimated_bytes"] += estimated
                 report["data_compressed_bytes"] += stored
+        extra: dict[str, tuple[bytes, int]] = {}
         if databases_enabled:
-            entry["config_files"] = backup_postgres_config(cfg, instance, base)
+            config = read_postgres_config(instance)
+            entry["config_files"] = {name: len(content) for name, content in config.items()}
+            extra.update({f"config/{name}": (content, 0o600) for name, content in config.items()})
         if entry["databases"]:
             script = postgres_restore_script(instance, entry, run_id_of(run_dir), base, RUN_CONTENT_HASHES)
-            write_remote_text(cfg, f"{base}/restore.sh", script, mode="700")
+            extra["restore.sh"] = (script.encode("utf-8"), 0o700)
+        write_remote_files(cfg, base, extra)
         report["compressed_bytes"] = report["roles_bytes"] + report["data_compressed_bytes"]
         report["instances"][instance["name"]] = entry
     return report

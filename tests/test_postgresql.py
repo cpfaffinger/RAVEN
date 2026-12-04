@@ -1,5 +1,8 @@
 import base64
 import hashlib
+import io
+import shlex
+import tarfile
 import shutil
 import subprocess
 import sys
@@ -129,6 +132,8 @@ class DataDirectoryTests(unittest.TestCase):
 
 def fake_server_query(instance, sql, database="postgres"):
     """Answers the queries of a backup like a TimescaleDB container would."""
+    if "UNION ALL" in sql:
+        raise RuntimeError("permission denied")  # pg_ident.conf is unreadable, so the whole query fails
     if "FROM pg_extension" in sql:
         if database == "app":
             return [["plpgsql", "1.0", "pg_catalog"], ["timescaledb", "2.30.2", "public"],
@@ -153,22 +158,28 @@ def fake_server_query(instance, sql, database="postgres"):
 
 
 class BackupTests(unittest.TestCase):
-    def backup(self, cfg, instances, hashes=None):
+    def backup(self, cfg, instances, hashes=None, query=fake_server_query):
         recorded: list[tuple[list[str], str]] = []
-        written: dict[str, tuple[str, str]] = {}
+        written: dict[str, tuple[str, int]] = {}
 
         def record(cfg, producer, destination, attempts, **kwargs):
             recorded.append((producer, destination))
             if hashes is not None:
                 backup_job.RUN_CONTENT_HASHES[destination] = hashes.get(destination, "0" * 64)
 
-        def write(cfg, path, text, mode="600"):
-            written[path] = (text, mode)
+        def remote(cfg, command, input_text=None, **kwargs):
+            # Unpack what the target's tar would get.
+            base = shlex.split(command)[-1]
+            data = base64.b64decode(input_text)
+            with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+                for member in archive.getmembers():
+                    content = archive.extractfile(member).read().decode()
+                    written[f"{base}/{member.name}"] = (content, member.mode)
 
         with mock.patch.object(backup_job, "stream_compressed", record), \
                 mock.patch.object(backup_job, "remote_file_size", return_value=10), \
-                mock.patch.object(backup_job, "postgres_query", fake_server_query), \
-                mock.patch.object(backup_job, "write_remote_text", write), \
+                mock.patch.object(backup_job, "postgres_query", query), \
+                mock.patch.object(backup_job, "ssh", remote), \
                 mock.patch.dict(backup_job.RUN_CONTENT_HASHES, clear=True), \
                 mock.patch.object(backup_job, "postgres_database_inventory",
                                   return_value=(["app", "postgres"], {"app": 100, "postgres": 5})):
@@ -214,6 +225,23 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(set(report["instances"]["docker_db-1"]["config_files"]),
                          {"postgresql.conf", "pg_hba.conf", "postgresql.auto.conf", "PG_VERSION"})
 
+    def test_all_configuration_files_come_in_one_query_when_they_can(self):
+        asked = []
+
+        def readable(instance, sql, database="postgres"):
+            asked.append(sql)
+            if "UNION ALL" in sql:
+                names = [part.split("'")[1] for part in sql.split("UNION ALL")]
+                return [[name, base64.b64encode(f"# {name}\n".encode()).decode()] for name in names]
+            return fake_server_query(instance, sql, database)
+
+        cfg = {"backup": {"postgresql_databases_enabled": True, "postgresql_roles_enabled": False}}
+        report, _recorded, written = self.backup(cfg, [dict(DOCKER, version="17")], query=readable)
+        self.assertEqual(sum("pg_read_binary_file" in sql for sql in asked), 1)
+        base = "/run/20261204035501846/postgresql/docker_db-1/config/"
+        self.assertEqual(written[base + "pg_ident.conf"], ("# pg_ident.conf\n", 0o600))
+        self.assertEqual(len(report["instances"]["docker_db-1"]["config_files"]), 5)
+
     def restore_script(self):
         cfg = {"backup": {"postgresql_databases_enabled": True, "postgresql_roles_enabled": True}}
         base = "/run/20261204035501846/postgresql/docker_db-1"
@@ -224,7 +252,7 @@ class BackupTests(unittest.TestCase):
         }
         _report, _recorded, written = self.backup(cfg, [dict(DOCKER, version="17")], hashes)
         text, mode = written[f"{base}/restore.sh"]
-        self.assertEqual(mode, "700")
+        self.assertEqual(mode, 0o700)
         return text
 
     def run_restore(self, text, *args, app=b"app"):
