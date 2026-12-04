@@ -1196,6 +1196,8 @@ POSTGRES_CONFIG_FILES = (
     ("postgresql.auto.conf", "SELECT current_setting('data_directory') || '/postgresql.auto.conf'"),
     ("PG_VERSION", "SELECT current_setting('data_directory') || '/PG_VERSION'"),
 )
+# initdb creates it, so a restore cannot create it again.
+POSTGRES_PRESENT_DATABASES = {"postgres"}
 # Settings a restore has to carry over before the services connect again.
 POSTGRES_KEY_SETTINGS = (
     "max_connections", "max_locks_per_transaction", "max_worker_processes", "max_parallel_workers",
@@ -1352,7 +1354,10 @@ def postgres_restore_script(
         lines += [f"restore_{number}() {{", f"    echo {shell_word('== ' + db)}"]
         if dump in local:
             lines.append(f"    check {shell_word(dump)} {local[dump]}")
-        lines.append(f"    sql postgres {shell_word(f'CREATE DATABASE {sql_identifier(db)} TEMPLATE template0')}")
+        if db in POSTGRES_PRESENT_DATABASES:
+            lines.append("    # Gibt es in jedem Cluster schon: der Dump geht in die vorhandene Datenbank.")
+        else:
+            lines.append(f"    sql postgres {shell_word(f'CREATE DATABASE {sql_identifier(db)} TEMPLATE template0')}")
         for item in extensions:
             if item["name"] == "plpgsql":
                 continue
@@ -1375,7 +1380,8 @@ def postgres_restore_script(
     lines += [
         "restore_globals",
         'if [ "$#" -eq 0 ]; then',
-        "    set -- " + " ".join(shell_word(db) for db in sorted(databases)),
+        "    # postgres nur auf ausdruecklichen Wunsch: sie ist meist leer und existiert im Ziel schon.",
+        "    set -- " + " ".join(shell_word(db) for db in sorted(databases) if db not in POSTGRES_PRESENT_DATABASES),
         "fi",
         'for database in "$@"; do',
         '    case "$database" in',

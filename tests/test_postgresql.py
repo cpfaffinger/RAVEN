@@ -275,6 +275,18 @@ class BackupTests(unittest.TestCase):
         self.assertFalse(any("dbname='postgres'|" in line and "ANALYZE" in line for line in calls))
 
     @unittest.skipUnless(shutil.which("sha256sum"), "sha256sum is required")
+    def test_without_names_every_database_but_postgres_is_restored(self):
+        result, log = self.run_restore(self.restore_script())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('CREATE DATABASE "app"', log)
+        self.assertNotIn("dbname='postgres'", log)
+        # Named explicitly, postgres goes into the database every cluster has.
+        result, log = self.run_restore(self.restore_script(), "postgres")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('CREATE DATABASE "postgres"', log)
+        self.assertIn("dbname='postgres'|postgres", log)
+
+    @unittest.skipUnless(shutil.which("sha256sum"), "sha256sum is required")
     def test_the_restore_script_refuses_a_damaged_dump(self):
         result, log = self.run_restore(self.restore_script(), "app", app=b"damaged")
         self.assertNotEqual(result.returncode, 0)
