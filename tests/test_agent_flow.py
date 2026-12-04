@@ -474,6 +474,52 @@ class StreamCompressedTests(AgentTestCase):
         self.assertIsNone(marker["run_content_sha256"])
 
 
+class ArchiveIndexUploadTests(AgentTestCase):
+    """tar names every member while it packs; the list lands beside the archive."""
+
+    ARCHIVE = f"{REMOTE_HOME}/20260101000000000/filesystem/data.tar.zst"
+
+    def index_file(self, text):
+        path = self.root / "index.txt"
+        path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    def test_tar_writes_the_list_while_it_packs(self):
+        self.portal.poll_answer = backup_command()
+        self.assertEqual(self.run_main("--poll"), 0)
+        tar = next(pipeline for pipeline in self.host.pipelines if "/usr/bin/tar" in pipeline)
+        self.assertIn("/usr/bin/env LC_ALL=C.UTF-8 /usr/bin/tar", tar)
+        self.assertRegex(tar, r" -v --index-file=\S*raven-archive-index-\S+\.txt ")
+        # The fake pipeline packs nothing, so there is no list to upload.
+        self.assertFalse(any(".index.zst" in pipeline for pipeline in self.host.pipelines))
+        self.assertEqual(list(Path(tempfile.gettempdir()).glob("raven-archive-index-*")), [])
+
+    def test_the_list_starts_with_the_size_and_checksum_of_its_archive(self):
+        backup_job.RUN_CONTENT_HASHES[self.ARCHIVE] = DIGEST
+        backup_job.upload_archive_index(self.cfg, self.index_file("data/\ndata/a b\n"), self.ARCHIVE, 2048)
+        pipeline = self.host.pipelines[-1]
+        producer, _zstd, upload = pipeline.split(" | ", 2)
+        written = subprocess.Popen(["bash", "-c", producer], stdout=subprocess.PIPE, text=True).communicate()[0]
+        header, *names = written.splitlines()
+        self.assertEqual(json.loads(header), {
+            "raven_archive_index": 1, "archive_bytes": 2048, "archive_sha256": DIGEST,
+        })
+        self.assertEqual(names, ["data/", "data/a b"])
+        self.assertIn(shlex.quote(self.ARCHIVE + ".index.zst.partial"), upload)
+        self.assertTrue(upload.rstrip("'").endswith(self.ARCHIVE + ".index.zst"))
+
+    def test_a_failed_upload_does_not_fail_the_backup(self):
+        self.host.pipeline_results.append(finished(returncode=255, stderr="ssh: connection lost\n"))
+        with self.assertLogs("raven-backup", level="WARNING") as logs:
+            backup_job.upload_archive_index(self.cfg, self.index_file("data/\n"), self.ARCHIVE, 2048)
+        self.assertIn("Inhaltsverzeichnis", logs.output[0])
+        self.assertIn("connection lost", logs.output[0])
+
+    def test_an_empty_list_is_not_uploaded(self):
+        backup_job.upload_archive_index(self.cfg, self.index_file(""), self.ARCHIVE, 2048)
+        self.assertEqual(self.host.pipelines, [])
+
+
 class ScriptUpdateTests(AgentTestCase):
     ORIGINAL = b"#!/usr/bin/env python3\nprint('old')\n"
 

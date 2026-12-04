@@ -147,9 +147,31 @@ def archive_extract_command(path: Path, member: str, source: str | None = None) 
 normalized_archive_member = archive_index.normalized_member
 
 
-def archive_members(path: Path, archive_fd: int, archive_info: os.stat_result) -> tuple[list[str], bool]:
-    """Return the stored table of contents, or refuse while it is being built."""
-    index = archive_index.lookup(path, archive_fd, archive_info)
+def open_delivered_index(client: sqlite3.Row, relative: str) -> int | None:
+    """Open the list the agent stored beside an archive, if there is one."""
+    try:
+        index_fd, _info = secure_open_regular(client, relative + archive_index.DELIVERED_SUFFIX)
+    except HTTPException:
+        return None
+    return index_fd
+
+
+def archive_lookup(
+    client: sqlite3.Row, relative: str, path: Path, archive_fd: int, archive_info: os.stat_result
+) -> archive_index.IndexState:
+    delivered_fd = open_delivered_index(client, relative)
+    try:
+        return archive_index.lookup(path, archive_fd, archive_info, delivered_fd)
+    finally:
+        if delivered_fd is not None:
+            os.close(delivered_fd)
+
+
+def archive_members(
+    client: sqlite3.Row, relative: str, path: Path, archive_fd: int, archive_info: os.stat_result
+) -> tuple[list[str], bool]:
+    """Return the table of contents, or refuse while it is being built."""
+    index = archive_lookup(client, relative, path, archive_fd, archive_info)
     if index.state == "ready":
         return index.members, index.truncated
     if index.state == "failed":
@@ -331,7 +353,7 @@ def explorer_archive(request: Request, client_id: int, path: str, prefix: str = 
     archive_parent = "" if archive_parent_path == PurePosixPath(".") else archive_parent_path.as_posix()
     archive_fd, archive_info = secure_open_regular(client, relative)
     try:
-        index = archive_index.lookup(archive_path, archive_fd, archive_info)
+        index = archive_lookup(client, relative, archive_path, archive_fd, archive_info)
     finally:
         os.close(archive_fd)
     archive_crumbs = [{"name": archive_path.name, "prefix": ""}]
@@ -400,12 +422,12 @@ def explorer_archive(request: Request, client_id: int, path: str, prefix: str = 
 
 
 def archive_member_is_downloadable(
-    path: Path, requested: str, archive_fd: int, archive_info: os.stat_result
+    client: sqlite3.Row, relative: str, path: Path, requested: str, archive_fd: int, archive_info: os.stat_result
 ) -> bool:
     member = normalized_archive_member(requested)
     if member is None or member.endswith("/"):
         return False
-    members, truncated = archive_members(path, archive_fd, archive_info)
+    members, truncated = archive_members(client, relative, path, archive_fd, archive_info)
     if truncated and member not in members:
         raise HTTPException(413, "Archiv ist zu groß für eine sichere Einzeldownload-Prüfung")
     return member in members
@@ -455,7 +477,7 @@ def explorer_archive_download(request: Request, client_id: int, path: str, membe
     normalized_member = normalized_archive_member(member)
     try:
         if normalized_member is None or not archive_member_is_downloadable(
-            archive_path, normalized_member, archive_fd, archive_info
+            client, relative, archive_path, normalized_member, archive_fd, archive_info
         ):
             raise HTTPException(404, "Datei ist nicht im Archiv vorhanden")
     except Exception:

@@ -10,6 +10,10 @@ while the list is being built.
 A stored list is keyed by the archive's path, inode, size and modification
 time, so a rewritten archive never shows the list of its predecessor. Lists not
 read for a while and lists beyond the size cap are removed again.
+
+Newer agents write the list while they pack and store it beside the archive as
+``<archive>.index.zst``. Its first line names the archive's size; when that
+matches, the explorer reads the small list instead of the archive.
 """
 
 from __future__ import annotations
@@ -40,6 +44,11 @@ KEEP_DAYS = 45
 MAX_INDEX_FILES = 2000
 NICE = "/usr/bin/nice"
 IONICE = "/usr/bin/ionice"
+ZSTD = "/usr/bin/zstd"
+DELIVERED_SUFFIX = ".index.zst"
+DELIVERED_TIMEOUT_SECONDS = 60
+# Names exactly as the agent's tar wrote them while packing.
+TAR_ENVIRONMENT = {**os.environ, "LC_ALL": "C.UTF-8"}
 
 # One disk, one CPU: only one archive is read at a time, the others wait.
 BUILD_SLOT = threading.BoundedSemaphore(1)
@@ -183,6 +192,7 @@ def read_members(path: Path, archive_fd: int) -> tuple[list[str], bool]:
         errors="surrogateescape",
         bufsize=1,
         pass_fds=(archive_fd,),
+        env=TAR_ENVIRONMENT,
     )
     timed_out = threading.Event()
     timer = threading.Timer(BUILD_TIMEOUT_SECONDS, lambda: (timed_out.set(), process.kill()))
@@ -216,6 +226,54 @@ def read_members(path: Path, archive_fd: int) -> tuple[list[str], bool]:
             process.wait()
 
 
+def read_delivered(path: Path, index_fd: int, info: os.stat_result) -> tuple[list[str], bool] | None:
+    """Read the list the agent stored beside the archive; None when it does not fit."""
+    process = subprocess.Popen(
+        [ZSTD, "-dcq", f"/proc/self/fd/{index_fd}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="surrogateescape",
+        bufsize=1,
+        pass_fds=(index_fd,),
+    )
+    timer = threading.Timer(DELIVERED_TIMEOUT_SECONDS, process.kill)
+    timer.daemon = True
+    timer.start()
+    try:
+        assert process.stdout is not None
+        try:
+            header = json.loads(process.stdout.readline())
+        except ValueError:
+            header = None
+        if (
+            not isinstance(header, dict)
+            or header.get("raven_archive_index") != 1
+            or header.get("archive_bytes") != info.st_size
+        ):
+            LOG.warning("Mitgeliefertes Inhaltsverzeichnis passt nicht zu %s und wird ignoriert", path)
+            return None
+        members: list[str] = []
+        truncated = False
+        for line in process.stdout:
+            member = normalized_member(line)
+            if member is not None:
+                members.append(member)
+            if len(members) >= MAX_MEMBERS:
+                truncated = True
+                break
+        if not truncated and process.wait() != 0:
+            LOG.warning("Mitgeliefertes Inhaltsverzeichnis von %s ist unvollständig und wird ignoriert", path)
+            return None
+        return members, truncated
+    finally:
+        timer.cancel()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
 def build(key: str, path: Path, archive_fd: int, info: os.stat_result) -> None:
     job = BUILDS[key]
     try:
@@ -238,10 +296,11 @@ def build(key: str, path: Path, archive_fd: int, info: os.stat_result) -> None:
         os.close(archive_fd)
 
 
-def lookup(path: Path, archive_fd: int, info: os.stat_result) -> IndexState:
+def lookup(path: Path, archive_fd: int, info: os.stat_result, delivered_fd: int | None = None) -> IndexState:
     """Return the stored list, or start building it and say how far it is.
 
-    ``archive_fd`` stays owned by the caller; a build works on its own copy.
+    ``delivered_fd`` is the list the agent stored beside the archive, if any.
+    Both descriptors stay owned by the caller; a build works on its own copy.
     """
     key = index_key(path, info)
     with STATE_LOCK:
@@ -253,6 +312,15 @@ def lookup(path: Path, archive_fd: int, info: os.stat_result) -> IndexState:
     if stored:
         remember(key, *stored)
         return IndexState("ready", stored[0], stored[1])
+    if delivered_fd is not None:
+        try:
+            delivered = read_delivered(path, delivered_fd, info)
+        except OSError as exc:
+            LOG.warning("Mitgeliefertes Inhaltsverzeichnis von %s ist unlesbar: %s", path, exc)
+            delivered = None
+        if delivered:
+            remember(key, *delivered)
+            return IndexState("ready", delivered[0], delivered[1])
     with STATE_LOCK:
         job = BUILDS.get(key)
         if job and job.failed_at is not None:

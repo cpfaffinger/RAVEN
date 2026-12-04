@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import threading
 import time
@@ -20,6 +21,14 @@ class FakeTar:
         self.gate = gate
         self.calls = []
 
+    @staticmethod
+    def process(text):
+        """A finished process that printed ``text``."""
+        tar = FakeTar([])
+        tar.members = None
+        tar.text = text
+        return tar([])
+
     def __call__(self, command, **kwargs):
         self.calls.append(command)
         tar = self
@@ -29,7 +38,8 @@ class FakeTar:
                 self.returncode = None
                 if tar.gate:
                     tar.gate.wait(10)
-                self.stdout = io.StringIO("".join(f"{member}\n" for member in tar.members))
+                text = tar.text if tar.members is None else "".join(f"{member}\n" for member in tar.members)
+                self.stdout = io.StringIO(text)
                 self.stderr = io.StringIO("tar: kaputt\n" if tar.return_code else "")
 
             def wait(self, timeout=None):
@@ -133,6 +143,45 @@ class ArchiveIndexTests(PortalTestCase):
         self.admin.get(self.url)
         self.assertEqual(len(tar.calls), 1)
         self.assertEqual(list(archive_index.INDEX_DIR.glob("*.json.gz")), [])
+
+    def deliver(self, header, names):
+        sidecar = self.archive.with_name(self.archive.name + ".index.zst")
+        sidecar.write_bytes(b"zstd")
+        text = json.dumps(header) + "\n" + "".join(f"{name}\n" for name in names)
+        tar = FakeTar(["etc/from-tar"])
+
+        def tools(command, **kwargs):
+            if command[0] == archive_index.ZSTD:
+                tools.zstd_calls.append(command)
+                return FakeTar.process(text)
+            return tar(command, **kwargs)
+
+        tools.zstd_calls = []
+        self.subprocess_popen.side_effect = tools
+        return tar, tools
+
+    def test_a_list_delivered_with_the_backup_opens_at_once(self):
+        tar, tools = self.deliver(
+            {"raven_archive_index": 1, "archive_bytes": 1000, "archive_sha256": ""},
+            ["etc/", "etc/hosts", "etc/umlaut-ä"],
+        )
+        response = self.admin.get(self.url + "&prefix=etc")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("hosts", response.text)
+        self.assertIn("umlaut-ä", response.text)
+        self.assertEqual(tar.calls, [])
+        self.assertEqual(len(tools.zstd_calls), 1)
+        self.assertTrue(tools.zstd_calls[0][-1].startswith("/proc/self/fd/"))
+
+    def test_a_delivered_list_of_another_archive_is_ignored(self):
+        tar, _tools = self.deliver(
+            {"raven_archive_index": 1, "archive_bytes": 999, "archive_sha256": ""}, ["etc/stale"],
+        )
+        with self.assertLogs("backup-portal", level="WARNING"):
+            first, second = self.open_built()
+        self.assertEqual(first.status_code, 202)
+        self.assertEqual(len(tar.calls), 1)
+        self.assertIn("from-tar", self.admin.get(self.url + "&prefix=etc").text)
 
     def test_old_lists_are_removed(self):
         archive_index.INDEX_DIR.mkdir(parents=True, exist_ok=True)

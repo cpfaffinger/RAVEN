@@ -19,6 +19,7 @@ import smtplib
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import urllib.request
@@ -807,6 +808,41 @@ def stream_compressed(
     retry(f"Stream {remote_file}", attempts, attempt)
 
 
+ARCHIVE_INDEX_SUFFIX = ".index.zst"
+
+
+def upload_archive_index(cfg: dict[str, Any], index_file: str, archive: str, archive_bytes: int) -> None:
+    """Store the member list of a tar archive next to it, as ``<archive>.index.zst``.
+
+    The first line names the archive's size and checksum, so the portal uses
+    the list only for exactly this archive. A missing list costs the portal a
+    slow read later, never the backup: failures are only logged.
+    """
+    try:
+        if os.path.getsize(index_file) == 0:
+            return
+        header = json.dumps({
+            "raven_archive_index": 1,
+            "archive_bytes": archive_bytes,
+            "archive_sha256": RUN_CONTENT_HASHES.get(archive, ""),
+        }, sort_keys=True)
+        remote_file = archive + ARCHIVE_INDEX_SUFFIX
+        remote_tmp = remote_file + ".partial"
+        remote_write = (
+            f"umask 077; cat > {shlex.quote(remote_tmp)} && mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_file)}"
+        )
+        pipeline = (
+            f"{{ printf '%s\\n' {shlex.quote(header)}; cat -- {shlex.quote(index_file)}; }} | "
+            f"/usr/bin/zstd -q -T0 -3 | {shlex.join(ssh_command(cfg, remote_write))}"
+        )
+        proc = run_pipeline(pipeline, timeout=3600)
+        if proc.returncode != 0:
+            detail = "; ".join(line for line in (proc.stderr or "").splitlines() if line.strip())[-500:]
+            raise RuntimeError(f"Status {proc.returncode}" + (f": {detail}" if detail else ""))
+    except Exception as exc:
+        LOG.warning("Inhaltsverzeichnis fuer %s nicht abgelegt, das Portal liest das Archiv selbst: %s", archive, exc)
+
+
 def remote_file_size(cfg: dict[str, Any], remote_file: str) -> int:
     proc = ssh(cfg, f"stat -c %s -- {shlex.quote(remote_file)}", capture=True, timeout=60)
     return int(proc.stdout.strip())
@@ -1305,15 +1341,25 @@ def backup_filesystems(
             exclude_args = [f"--exclude={leaf}/{path}" for path in excluded]
             if exclude_args:
                 exclude_args[:0] = ["--anchored", "--no-wildcards"]
-            stream_compressed(
-                cfg,
-                ["/usr/bin/tar", "--acls", "--xattrs", "--numeric-owner", *exclude_args,
-                 "-C", parent, "-cf", "-", leaf],
-                destination,
-                attempts=attempts,
-                tolerated_exit_codes=frozenset({1}),
-            )
-            stored_bytes = remote_file_size(cfg, destination)
+            # tar writes every member name to the index file while it packs, so
+            # the portal can show the archive's contents without decompressing
+            # it. C.UTF-8 makes names come out the way the portal lists them.
+            handle, index_file = tempfile.mkstemp(prefix="raven-archive-index-", suffix=".txt")
+            os.close(handle)
+            try:
+                stream_compressed(
+                    cfg,
+                    ["/usr/bin/env", "LC_ALL=C.UTF-8",
+                     "/usr/bin/tar", "--acls", "--xattrs", "--numeric-owner", *exclude_args,
+                     "-v", f"--index-file={index_file}", "-C", parent, "-cf", "-", leaf],
+                    destination,
+                    attempts=attempts,
+                    tolerated_exit_codes=frozenset({1}),
+                )
+                stored_bytes = remote_file_size(cfg, destination)
+                upload_archive_index(cfg, index_file, destination, stored_bytes)
+            finally:
+                Path(index_file).unlink(missing_ok=True)
         report["sources"][source] = {
             "target_name": name,
             "mode": mode,
