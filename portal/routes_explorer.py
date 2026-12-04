@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 import mimetypes
 import os
 import sqlite3
 import stat as statlib
 import subprocess
-import threading
 import time
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -19,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
+import archive_index
 from core import HOME_ROOT, LOG, db, format_size
 from auth import audit, require_user
 from rendering import render
@@ -27,17 +26,10 @@ from rendering import render
 router = APIRouter()
 
 
-ARCHIVE_SCAN_LOCK = threading.BoundedSemaphore(2)
-ARCHIVE_CACHE_LOCK = threading.Lock()
-ARCHIVE_CACHE: OrderedDict[tuple[str, int, int], tuple[float, list[str], bool]] = OrderedDict()
-
 ARCHIVE_SUFFIXES = (".tar.zst", ".tzst", ".tar.gz", ".tgz", ".tar")
 EXPLORER_PAGE_SIZE = 200
 EXPLORER_STAT_CHUNK = 256
 EXPLORER_SORT_KEYS = ("name", "type", "size", "modified", "created")
-EXPLORER_MAX_ARCHIVE_MEMBERS = 50_000
-EXPLORER_ARCHIVE_CACHE_SECONDS = 300
-EXPLORER_ARCHIVE_CACHE_ITEMS = 4
 
 
 def explorer_client(client_id: int) -> sqlite3.Row:
@@ -142,16 +134,6 @@ def secure_open_directory(client: sqlite3.Row, relative: str) -> int:
             os.close(directory_fd)
 
 
-def archive_list_command(path: Path, source: str | None = None) -> list[str]:
-    lowered = path.name.lower()
-    source = source or str(path)
-    if lowered.endswith((".tar.zst", ".tzst")):
-        return ["/usr/bin/tar", "--zstd", "-tf", source]
-    if lowered.endswith((".tar.gz", ".tgz")):
-        return ["/usr/bin/tar", "-tzf", source]
-    return ["/usr/bin/tar", "-tf", source]
-
-
 def archive_extract_command(path: Path, member: str, source: str | None = None) -> list[str]:
     lowered = path.name.lower()
     source = source or str(path)
@@ -162,83 +144,19 @@ def archive_extract_command(path: Path, member: str, source: str | None = None) 
     return ["/usr/bin/tar", "-xOf", source, "--", member]
 
 
-def normalized_archive_member(value: str) -> str | None:
-    value = value.rstrip("\r\n")
-    is_directory = value.endswith("/")
-    while value.startswith("./"):
-        value = value[2:]
-    if not value or "\x00" in value or any(ord(char) < 32 for char in value):
-        return None
-    member = PurePosixPath(value)
-    if member.is_absolute() or ".." in member.parts:
-        return None
-    normalized = member.as_posix()
-    return normalized + "/" if is_directory and normalized != "." else normalized
+normalized_archive_member = archive_index.normalized_member
 
 
-def archive_members(
-    path: Path, archive_fd: int | None = None, archive_info: os.stat_result | None = None
-) -> tuple[list[str], bool]:
-    info = archive_info or path.stat()
-    cache_key = (str(path), info.st_size, info.st_mtime_ns)
-    now = time.monotonic()
-    with ARCHIVE_CACHE_LOCK:
-        cached = ARCHIVE_CACHE.get(cache_key)
-        if cached and now - cached[0] <= EXPLORER_ARCHIVE_CACHE_SECONDS:
-            ARCHIVE_CACHE.move_to_end(cache_key)
-            return cached[1], cached[2]
-        for key, value in list(ARCHIVE_CACHE.items()):
-            if now - value[0] > EXPLORER_ARCHIVE_CACHE_SECONDS or key[0] == str(path):
-                ARCHIVE_CACHE.pop(key, None)
-    if not ARCHIVE_SCAN_LOCK.acquire(blocking=False):
-        raise HTTPException(429, "Zu viele gleichzeitige Archivabfragen")
-    process: subprocess.Popen[str] | None = None
-    timed_out = threading.Event()
-    timer: threading.Timer | None = None
-    try:
-        archive_source = f"/proc/self/fd/{archive_fd}" if archive_fd is not None else str(path)
-        process = subprocess.Popen(
-            archive_list_command(path, archive_source),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            bufsize=1,
-            pass_fds=(archive_fd,) if archive_fd is not None else (),
-        )
-        timer = threading.Timer(90, lambda: (timed_out.set(), process.kill()))
-        timer.start()
-        members: list[str] = []
-        truncated = False
-        assert process.stdout is not None
-        for line in process.stdout:
-            member = normalized_archive_member(line)
-            if member is not None:
-                members.append(member)
-            if len(members) >= EXPLORER_MAX_ARCHIVE_MEMBERS:
-                truncated = True
-                process.terminate()
-                break
-        stderr = process.stderr.read() if process.stderr else ""
-        return_code = process.wait()
-        if timed_out.is_set():
-            raise HTTPException(504, "Archiv-Inhaltsverzeichnis hat das Zeitlimit überschritten")
-        if return_code != 0 and not truncated:
-            LOG.warning("Archivliste fehlgeschlagen: %s: %s", path, stderr[-1000:])
-            raise HTTPException(422, "Archiv konnte nicht gelesen werden")
-        with ARCHIVE_CACHE_LOCK:
-            ARCHIVE_CACHE[cache_key] = (time.monotonic(), members, truncated)
-            ARCHIVE_CACHE.move_to_end(cache_key)
-            while len(ARCHIVE_CACHE) > EXPLORER_ARCHIVE_CACHE_ITEMS:
-                ARCHIVE_CACHE.popitem(last=False)
-        return members, truncated
-    finally:
-        if timer:
-            timer.cancel()
-        if process and process.poll() is None:
-            process.kill()
-            process.wait()
-        ARCHIVE_SCAN_LOCK.release()
+def archive_members(path: Path, archive_fd: int, archive_info: os.stat_result) -> tuple[list[str], bool]:
+    """Return the stored table of contents, or refuse while it is being built."""
+    index = archive_index.lookup(path, archive_fd, archive_info)
+    if index.state == "ready":
+        return index.members, index.truncated
+    if index.state == "failed":
+        raise HTTPException(422, index.error or "Archiv konnte nicht gelesen werden")
+    if index.state == "busy":
+        raise HTTPException(429, "Zu viele Archive werden gerade gelesen")
+    raise HTTPException(409, "Das Inhaltsverzeichnis des Archivs wird noch erstellt")
 
 
 def validated_archive_prefix(raw_prefix: str) -> str:
@@ -413,9 +331,37 @@ def explorer_archive(request: Request, client_id: int, path: str, prefix: str = 
     archive_parent = "" if archive_parent_path == PurePosixPath(".") else archive_parent_path.as_posix()
     archive_fd, archive_info = secure_open_regular(client, relative)
     try:
-        members, truncated = archive_members(archive_path, archive_fd, archive_info)
+        index = archive_index.lookup(archive_path, archive_fd, archive_info)
     finally:
         os.close(archive_fd)
+    archive_crumbs = [{"name": archive_path.name, "prefix": ""}]
+    current: list[str] = []
+    for part in PurePosixPath(prefix or ".").parts:
+        if part in {"", "."}:
+            continue
+        current.append(part)
+        archive_crumbs.append({"name": part, "prefix": "/".join(current)})
+    context: dict[str, Any] = {
+        "client": dict(client),
+        "archive_path": relative,
+        "archive_name": archive_path.name,
+        "archive_size": format_size(archive_info.st_size),
+        "prefix": prefix,
+        "archive_parent": archive_parent,
+        "breadcrumbs": explorer_breadcrumbs(client, archive_parent),
+        "archive_breadcrumbs": archive_crumbs,
+        "index": index,
+    }
+    if index.state != "ready":
+        # About 50 MB/s is what the backup disk delivers while decompressing.
+        minutes = max(1, round(archive_info.st_size / 50_000_000 / 60))
+        context.update({
+            "estimate": f"etwa {minutes} Minute{'' if minutes == 1 else 'n'}",
+            "elapsed": max(0, int(time.time() - index.since)) if index.since else 0,
+        })
+        status_code = {"failed": 422, "busy": 429}.get(index.state, 202)
+        return render(request, "explorer_archive.html", context, status_code=status_code)
+    members, truncated = index.members, index.truncated
     base = prefix + "/" if prefix else ""
     children: dict[str, dict[str, Any]] = {}
     for member in members:
@@ -437,32 +383,20 @@ def explorer_archive(request: Request, client_id: int, path: str, prefix: str = 
             "prefix": "/".join(filter(None, (prefix, name))),
             "member": member.rstrip("/"),
         }
-    archive_crumbs = [{"name": archive_path.name, "prefix": ""}]
-    current: list[str] = []
-    for part in PurePosixPath(prefix or ".").parts:
-        if part in {"", "."}:
-            continue
-        current.append(part)
-        archive_crumbs.append({"name": part, "prefix": "/".join(current)})
     page = max(1, page)
     sorted_children = sorted(children.values(), key=lambda item: (not item["is_dir"], item["name"].casefold()))
     total = len(sorted_children)
     start = (page - 1) * EXPLORER_PAGE_SIZE
-    return render(request, "explorer_archive.html", {
-        "client": dict(client),
-        "archive_path": relative,
-        "archive_name": archive_path.name,
-        "prefix": prefix,
-        "archive_parent": archive_parent,
-        "breadcrumbs": explorer_breadcrumbs(client, archive_parent),
-        "archive_breadcrumbs": archive_crumbs,
+    context.update({
         "entries": sorted_children[start:start + EXPLORER_PAGE_SIZE],
         "page": page,
         "pages": max(1, (total + EXPLORER_PAGE_SIZE - 1) // EXPLORER_PAGE_SIZE),
         "total": total,
         "truncated": truncated,
         "member_count": len(members),
+        "max_members": archive_index.MAX_MEMBERS,
     })
+    return render(request, "explorer_archive.html", context)
 
 
 def archive_member_is_downloadable(

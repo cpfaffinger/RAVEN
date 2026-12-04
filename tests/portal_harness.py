@@ -158,6 +158,7 @@ import routes_dashboard as portal_routes_dashboard  # noqa: E402
 import routes_mirrors as portal_routes_mirrors  # noqa: E402
 import routes_snapshots as portal_routes_snapshots  # noqa: E402
 import routes_explorer as portal_routes_explorer  # noqa: E402
+import archive_index as portal_archive_index  # noqa: E402
 import routes_policies as portal_routes_policies  # noqa: E402
 import routes_clients as portal_routes_clients  # noqa: E402
 import routes_agent_api as portal_routes_agent_api  # noqa: E402
@@ -199,6 +200,7 @@ def reset_portal() -> None:
     portal_auth.LOGIN_FAILURES.clear()
     portal_auth.PASSKEY_FLOWS.clear()
     portal_core.AGENT_SCRIPT_CACHE = None
+    portal_archive_index.reset()
     for name in ("SCHEDULER_THREAD", "CHECKER_THREAD", "MIRROR_THREAD", "SNAPSHOT_THREAD", "STORAGE_THREAD"):
         setattr(portal_app, name, None)
 

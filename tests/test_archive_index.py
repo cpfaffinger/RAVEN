@@ -1,0 +1,155 @@
+"""The explorer builds a tar archive's table of contents once, in the background, and keeps it."""
+
+from __future__ import annotations
+
+import io
+import os
+import threading
+import time
+import unittest
+
+from portal_harness import PortalTestCase, portal_archive_index as archive_index, portal_core as core
+
+
+class FakeTar:
+    """Stands in for ``tar -tf``; ``gate`` holds the listing back until a test opens it."""
+
+    def __init__(self, members, return_code=0, gate=None):
+        self.members = members
+        self.return_code = return_code
+        self.gate = gate
+        self.calls = []
+
+    def __call__(self, command, **kwargs):
+        self.calls.append(command)
+        tar = self
+
+        class Process:
+            def __init__(self):
+                self.returncode = None
+                if tar.gate:
+                    tar.gate.wait(10)
+                self.stdout = io.StringIO("".join(f"{member}\n" for member in tar.members))
+                self.stderr = io.StringIO("tar: kaputt\n" if tar.return_code else "")
+
+            def wait(self, timeout=None):
+                self.returncode = tar.return_code
+                return self.returncode
+
+            def poll(self):
+                return self.returncode
+
+            def kill(self):
+                self.returncode = -9
+
+            terminate = kill
+
+        return Process()
+
+
+class ArchiveIndexTests(PortalTestCase):
+    def setUp(self):
+        super().setUp()
+        self.agent = self.add_client("alpha")
+        self.admin = self.session("admin")
+        folder = core.HOME_ROOT / "backup_alpha" / "20261204035501846" / "filesystem"
+        folder.mkdir(parents=True)
+        self.archive = folder / "etc.tar.zst"
+        self.archive.write_bytes(b"x" * 1000)
+        self.url = f"/clients/{self.agent.id}/explorer/archive?path=20261204035501846/filesystem/etc.tar.zst"
+
+    def use_tar(self, tar):
+        self.subprocess_popen.side_effect = tar
+        return tar
+
+    def open_built(self):
+        first = self.admin.get(self.url)
+        archive_index.wait_for_builds()
+        return first, self.admin.get(self.url)
+
+    def test_the_first_visit_builds_the_list_in_the_background(self):
+        tar = self.use_tar(FakeTar(["./etc/", "./etc/hosts", "./etc/ssh/sshd_config"]))
+        first, second = self.open_built()
+        self.assertEqual(first.status_code, 202)
+        self.assertIn("Inhaltsverzeichnis wird erstellt", first.text)
+        self.assertIn('<meta http-equiv="refresh" content="10">', first.text)
+        self.assertEqual(second.status_code, 200)
+        self.assertIn(">etc</a>", second.text)
+        self.assertNotIn("http-equiv", second.text)
+        self.assertEqual(len(tar.calls), 1)
+        command = tar.calls[0]
+        self.assertEqual(command[-3:-1], ["--zstd", "-tf"])
+        self.assertTrue(command[-1].startswith("/proc/self/fd/"))
+        inside = self.admin.get(self.url + "&prefix=etc")
+        self.assertIn("hosts", inside.text)
+        self.assertIn(">ssh</a>", inside.text)
+
+    def test_a_stored_list_survives_a_restart_without_reading_the_archive_again(self):
+        self.use_tar(FakeTar(["etc/hosts"]))
+        self.open_built()
+        stored = list(archive_index.INDEX_DIR.glob("*.json.gz"))
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stat_mode(stored[0]), 0o600)
+        archive_index.MEMORY.clear()  # what a restart forgets
+        self.subprocess_popen.side_effect = AssertionError("tar must not run again")
+        response = self.admin.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(">etc</a>", response.text)
+
+    def test_a_rewritten_archive_gets_a_new_list(self):
+        tar = self.use_tar(FakeTar(["etc/hosts"]))
+        self.open_built()
+        self.archive.write_bytes(b"y" * 2000)
+        tar.members = ["etc/passwd"]
+        _first, second = self.open_built()
+        self.assertEqual(len(tar.calls), 2)
+        self.assertIn("passwd", self.admin.get(self.url + "&prefix=etc").text)
+        self.assertEqual(second.status_code, 200)
+
+    def test_visitors_during_a_build_share_it(self):
+        gate = threading.Event()
+        tar = self.use_tar(FakeTar(["etc/hosts"], gate=gate))
+        for _ in range(3):
+            self.assertEqual(self.admin.get(self.url).status_code, 202)
+        gate.set()
+        archive_index.wait_for_builds()
+        self.assertEqual(len(tar.calls), 1)
+        self.assertEqual(self.admin.get(self.url).status_code, 200)
+
+    def test_a_download_waits_for_the_list(self):
+        gate = threading.Event()
+        self.use_tar(FakeTar(["etc/hosts"], gate=gate))
+        download = self.admin.get(
+            f"/clients/{self.agent.id}/explorer/archive/download?path=20261204035501846/filesystem/etc.tar.zst&member=etc/hosts"
+        )
+        self.assertEqual(download.status_code, 409)
+        gate.set()
+
+    def test_an_unreadable_archive_says_so_and_is_not_read_on_every_reload(self):
+        tar = self.use_tar(FakeTar([], return_code=2))
+        _first, second = self.open_built()
+        self.assertEqual(second.status_code, 422)
+        self.assertIn("Das Archiv konnte nicht gelesen werden", second.text)
+        self.admin.get(self.url)
+        self.assertEqual(len(tar.calls), 1)
+        self.assertEqual(list(archive_index.INDEX_DIR.glob("*.json.gz")), [])
+
+    def test_old_lists_are_removed(self):
+        archive_index.INDEX_DIR.mkdir(parents=True, exist_ok=True)
+        old = archive_index.INDEX_DIR / ("a" * 64 + ".json.gz")
+        fresh = archive_index.INDEX_DIR / ("b" * 64 + ".json.gz")
+        for path in (old, fresh):
+            path.write_bytes(b"")
+        past = time.time() - (archive_index.KEEP_DAYS + 1) * 86400
+        os.utime(old, (past, past))
+        archive_index.prune()
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists())
+
+
+def stat_mode(path):
+    return path.stat().st_mode & 0o777
+
+
+if __name__ == "__main__":
+    unittest.main()

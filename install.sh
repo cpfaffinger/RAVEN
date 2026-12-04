@@ -128,6 +128,7 @@ require_project_files() {
         "portal/routes_mirrors.py"
         "portal/routes_snapshots.py"
         "portal/routes_explorer.py"
+        "portal/archive_index.py"
         "portal/routes_policies.py"
         "portal/routes_clients.py"
         "portal/routes_agent_api.py"

@@ -1,11 +1,22 @@
 {% extends "base.html" %}
 {% from "macros.html" import icon %}
 {% block title %}{{ archive_name }} · Backup Explorer{% endblock %}
+{% block head %}{% if index.state in ['waiting', 'building'] %}<meta http-equiv="refresh" content="10">{% endif %}{% endblock %}
 {% block content %}
-<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/explorer">Backup Explorer</a><span class="sep">/</span><a href="/clients/{{ client.id }}/explorer">{{ client.slug }}</a></p><h1>{{ archive_name }}</h1><p class="muted">{{ total }} Einträge in diesem Ordner · {{ member_count }} gelesene Archivpfade{% if truncated %} · Anzeige sicher begrenzt{% endif %}</p></div><a class="secondary button" href="/clients/{{ client.id }}/explorer?path={{ archive_parent|urlencode }}">Zum Verzeichnis</a></div>
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/explorer">Backup Explorer</a><span class="sep">/</span><a href="/clients/{{ client.id }}/explorer">{{ client.slug }}</a></p><h1>{{ archive_name }}</h1><p class="muted">{% if index.state == 'ready' %}{{ total }} Einträge in diesem Ordner · {{ member_count }} Archivpfade{% if truncated %} · Anzeige sicher begrenzt{% endif %}{% else %}{{ archive_size }}{% endif %}</p></div><a class="secondary button" href="/clients/{{ client.id }}/explorer?path={{ archive_parent|urlencode }}">Zum Verzeichnis</a></div>
 <nav class="explorer-crumbs" aria-label="Backup-Pfad">{% for crumb in breadcrumbs %}<a href="/clients/{{ client.id }}/explorer?path={{ crumb.path|urlencode }}">{{ crumb.name }}</a><span>/</span>{% endfor %}<a href="/clients/{{ client.id }}/explorer/archive?path={{ archive_path|urlencode }}">{{ archive_name }}</a></nav>
 <nav class="explorer-crumbs archive-crumbs" aria-label="Archiv-Pfad">{% for crumb in archive_breadcrumbs %}<a href="/clients/{{ client.id }}/explorer/archive?path={{ archive_path|urlencode }}&prefix={{ crumb.prefix|urlencode }}">{{ crumb.name }}</a>{% if not loop.last %}<span>/</span>{% endif %}{% endfor %}</nav>
-{% if truncated %}<div class="alert warning">Das Archiv enthält mehr als 50.000 Pfade. Die Ansicht wurde zum Schutz des Portals begrenzt.</div>{% endif %}
+{% if index.state != 'ready' %}
+<section class="panel index-state">
+  {% if index.state == 'failed' %}<h2>Archiv konnte nicht gelesen werden</h2><p>{{ index.error }}</p><p class="muted">Neu laden versucht es in zwei Minuten noch einmal.</p>
+  {% elif index.state == 'busy' %}<h2>Gerade werden zu viele Archive gelesen</h2><p class="muted">Bitte in ein paar Minuten neu laden.</p>
+  {% else %}<h2>Inhaltsverzeichnis wird erstellt</h2>
+  <p>Für die Liste muss RAVEN das ganze Archiv ({{ archive_size }}) einmal entpacken, das dauert hier {{ estimate }}. Danach ist sie gespeichert und öffnet sofort, auch nach einem Neustart.</p>
+  <p class="muted">{% if index.state == 'waiting' %}Wartet, bis ein anderes Archiv fertig gelesen ist.{% else %}Läuft seit {{ elapsed|duration }}.{% endif %} Die Seite lädt alle 10 Sekunden neu; sie darf auch geschlossen werden, die Liste entsteht trotzdem.</p>
+  {% endif %}
+</section>
+{% else %}
+{% if truncated %}<div class="alert warning">Das Archiv enthält mehr als {{ '{:,}'.format(max_members)|replace(',', '.') }} Pfade. Die Ansicht wurde zum Schutz des Portals begrenzt.</div>{% endif %}
 <section class="panel explorer-panel">
   <div class="explorer-list archive-list explorer-head"><span>Name</span><span>Typ</span><span></span></div>
   {% for entry in entries %}<div class="explorer-list archive-list">
@@ -15,4 +26,5 @@
   </div>{% else %}<p class="empty">Keine Einträge unter diesem Archivpfad.</p>{% endfor %}
 </section>
 {% if pages > 1 %}<nav class="explorer-pagination">{% if page > 1 %}<a class="secondary button" href="?path={{ archive_path|urlencode }}&prefix={{ prefix|urlencode }}&page={{ page - 1 }}">Zurück</a>{% endif %}<span>Seite {{ page }} / {{ pages }}</span>{% if page < pages %}<a class="secondary button" href="?path={{ archive_path|urlencode }}&prefix={{ prefix|urlencode }}&page={{ page + 1 }}">Weiter</a>{% endif %}</nav>{% endif %}
+{% endif %}
 {% endblock %}
