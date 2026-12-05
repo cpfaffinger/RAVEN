@@ -518,6 +518,7 @@ class AgentPollTests(AgentTestCase):
         self.assertEqual(
             [item["target_name"] for item in config["backup_paths"]], ["etc", "home"]
         )
+        self.assertEqual(config["backup"]["exclude_patterns"], [])
 
     def test_no_config_update_is_sent_on_a_matching_version(self):
         self.execute("UPDATE clients SET agent_config_version=5 WHERE id=?", self.agent.id)
@@ -1056,6 +1057,45 @@ class PolicyUpdateTests(AgentTestCase):
             with self.subTest(path, form=form):
                 self.assertEqual(self.admin.submit(path, **form).status_code, 400)
         self.assertEqual(self.versions(), before)
+
+    def test_an_exclusion_reaches_the_agent_and_bumps_its_clients(self):
+        response = self.admin.submit(
+            f"/policies/{self.policy_id}/exclusions", pattern=" /etc/compose/app/data/backups/ "
+        )
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(self.versions(), {"alpha": 2, "charlie": 8, "bravo": 1})
+        self.admin.submit(f"/policies/{self.policy_id}/exclusions", pattern="*.tmp")
+        with closing(core.db()) as connection:
+            payload = workers.policy_payload(connection, self.policy_id)
+        self.assertEqual(payload["exclude_patterns"], ["/etc/compose/app/data/backups", "*.tmp"])
+        self.assertEqual(self.admin.submit(f"/policies/{self.policy_id}/exclusions", pattern="*.tmp").status_code, 409)
+        exclusion = self.row("SELECT id FROM policy_exclusions WHERE pattern='*.tmp'")
+        self.admin.submit(f"/policies/{self.policy_id}/exclusions/{exclusion['id']}/delete")
+        self.assertEqual(self.versions(), {"alpha": 4, "charlie": 10, "bravo": 1})
+        self.assertEqual(self.admin.submit(f"/policies/{self.policy_id}/exclusions/{exclusion['id']}/delete").status_code, 404)
+
+    def test_unsafe_exclusions_are_refused(self):
+        before = self.versions()
+        for pattern in ("/", "/etc/../root", "/etc/**/cache", "a\\b", "a//b"):
+            with self.subTest(pattern):
+                response = self.admin.submit(f"/policies/{self.policy_id}/exclusions", pattern=pattern)
+                self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.versions(), before)
+
+    def test_the_paths_tab_says_which_folder_an_exclusion_hits(self):
+        self.insert("policy_paths", policy_id=self.policy_id, source_path="/etc", target_name="etc", mode="tar")
+        for pattern in ("/etc/compose/*/cache", "/srv/data", "node_modules"):
+            self.admin.submit(f"/policies/{self.policy_id}/exclusions", pattern=pattern)
+        page = self.admin.get(f"/policies/{self.policy_id}?tab=paths").text
+        self.assertIn("<code>/etc/compose/*/cache</code></td><td>etc</td>", page)
+        self.assertIn("keinen Ordner dieser Policy", page)
+        self.assertIn("alle Ordner, in jeder Tiefe", page)
+
+    def test_a_duplicated_policy_keeps_its_exclusions(self):
+        self.admin.submit(f"/policies/{self.policy_id}/exclusions", pattern="terrain-cache")
+        response = self.admin.submit(f"/policies/{self.policy_id}/duplicate", name="Assigned Kopie")
+        new_id = int(response.headers["location"].split("/")[2].split("?")[0])
+        self.assertEqual(self.row("SELECT pattern FROM policy_exclusions WHERE policy_id=?", new_id)["pattern"], "terrain-cache")
 
     def test_removing_a_path_that_does_not_exist_bumps_nothing(self):
         # policy_path_delete commits the version bump before it answers 404, so

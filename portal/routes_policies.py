@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -47,6 +48,49 @@ def validated_policy_path(source_path: str, target_name: str, mode: str) -> tupl
     if mode not in {"sync", "tar"}:
         raise HTTPException(400, "Ungueltiger Policy-Modus")
     return source_path, target_name, mode
+
+
+EXCLUSION_MAX_LENGTH = 300
+EXCLUSIONS_PER_POLICY = 100
+
+
+def validated_exclusion(value: str) -> str:
+    """Check a policy exclusion the same way the agent does (normalized_exclude_pattern)."""
+    pattern = value.strip()
+    if len(pattern) > 1:
+        pattern = pattern.rstrip("/")
+    parts = pattern.lstrip("/").split("/")
+    if not pattern or pattern == "/" or len(pattern) > EXCLUSION_MAX_LENGTH:
+        raise HTTPException(400, f"Ausschluss muss 1 bis {EXCLUSION_MAX_LENGTH} Zeichen lang sein und darf nicht / sein")
+    if any(ord(char) < 32 or char in "\\\x7f" for char in pattern):
+        raise HTTPException(400, "Ausschluss darf keine Steuerzeichen und keinen Backslash enthalten")
+    if "**" in pattern:
+        raise HTTPException(400, "** wird nicht unterstützt; * gilt innerhalb eines Ordnernamens, Muster ohne / am Anfang in jeder Tiefe")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise HTTPException(400, "Ausschluss darf keine leeren Abschnitte, . oder .. enthalten")
+    return pattern
+
+
+def exclusion_targets(pattern: str, paths: list[sqlite3.Row]) -> list[str] | None:
+    """Return the target names a pattern applies to, or None for every folder."""
+    if not pattern.startswith("/"):
+        return None
+    parts = pattern[1:].split("/")
+    targets = []
+    for item in paths:
+        base = [part for part in str(item["source_path"]).split("/") if part]
+        if len(parts) > len(base) and all(fnmatch.fnmatchcase(name, part) for name, part in zip(base, parts)):
+            targets.append(str(item["target_name"]))
+    return targets
+
+
+def touch_policy(connection: sqlite3.Connection, policy_id: int) -> None:
+    """Mark a policy changed so its servers fetch a fresh agent configuration."""
+    connection.execute("UPDATE backup_policies SET updated_at=? WHERE id=?", (now_iso(), policy_id))
+    connection.execute(
+        "UPDATE clients SET agent_config_version=agent_config_version+1,agent_config_updated_at=? WHERE policy_id=?",
+        (now_iso(), policy_id),
+    )
 
 
 @router.get("/policies", response_class=HTMLResponse)
@@ -146,6 +190,12 @@ def policy_detail(request: Request, policy_id: int):
         paths = connection.execute(
             "SELECT * FROM policy_paths WHERE policy_id=? ORDER BY sort_order,id", (policy_id,)
         ).fetchall()
+        exclusions = [
+            {**dict(row), "targets": exclusion_targets(row["pattern"], paths)}
+            for row in connection.execute(
+                "SELECT * FROM policy_exclusions WHERE policy_id=? ORDER BY sort_order,id", (policy_id,)
+            )
+        ]
         clients = connection.execute(
             "SELECT id,slug,source_hostname FROM clients WHERE policy_id=? ORDER BY slug", (policy_id,)
         ).fetchall()
@@ -162,6 +212,7 @@ def policy_detail(request: Request, policy_id: int):
         {
             "policy": policy,
             "paths": paths,
+            "exclusions": exclusions,
             "clients": clients,
             "interval_choices": backup_schedule.INTERVAL_CHOICES,
             "schedule_description": backup_schedule.describe(
@@ -299,6 +350,11 @@ def policy_duplicate(
                 "SELECT ?,source_path,target_name,mode,sort_order FROM policy_paths WHERE policy_id=?",
                 (new_id, policy_id),
             )
+            connection.execute(
+                "INSERT INTO policy_exclusions(policy_id,pattern,sort_order) "
+                "SELECT ?,pattern,sort_order FROM policy_exclusions WHERE policy_id=?",
+                (new_id, policy_id),
+            )
     except sqlite3.IntegrityError as exc:
         raise HTTPException(409, "Policy-Name existiert bereits") from exc
     audit(request, "policy.duplicate", new_name, f"source_policy_id={policy_id}", user_id=user["id"])
@@ -425,4 +481,49 @@ def policy_path_delete(request: Request, policy_id: int, path_id: int, csrf_toke
     audit(request, "policy.path_delete", str(policy_id), f"path_id={path_id}", user_id=user["id"])
     return RedirectResponse(
         f"/policies/{policy_id}?tab=paths&message={quote('Ordner entfernt')}", status_code=303
+    )
+
+
+@router.post("/policies/{policy_id}/exclusions")
+def policy_exclusion_add(request: Request, policy_id: int, pattern: str = Form(...), csrf_token: str = Form(...)):
+    user = require_user(request, admin=True)
+    verify_csrf(user, csrf_token)
+    pattern = validated_exclusion(pattern)
+    try:
+        with db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if not connection.execute("SELECT 1 FROM backup_policies WHERE id=?", (policy_id,)).fetchone():
+                raise HTTPException(404)
+            count, order = connection.execute(
+                "SELECT COUNT(*),COALESCE(MAX(sort_order),0)+10 FROM policy_exclusions WHERE policy_id=?", (policy_id,)
+            ).fetchone()
+            if count >= EXCLUSIONS_PER_POLICY:
+                raise HTTPException(400, f"Höchstens {EXCLUSIONS_PER_POLICY} Ausschlüsse je Policy")
+            connection.execute(
+                "INSERT INTO policy_exclusions(policy_id,pattern,sort_order) VALUES(?,?,?)", (policy_id, pattern, order)
+            )
+            touch_policy(connection, policy_id)
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "Dieser Ausschluss existiert in der Policy bereits")
+    audit(request, "policy.exclusion_add", str(policy_id), pattern, user_id=user["id"])
+    return RedirectResponse(
+        f"/policies/{policy_id}?tab=paths&message={quote('Ausschluss hinzugefügt')}", status_code=303
+    )
+
+
+@router.post("/policies/{policy_id}/exclusions/{exclusion_id}/delete")
+def policy_exclusion_delete(request: Request, policy_id: int, exclusion_id: int, csrf_token: str = Form(...)):
+    user = require_user(request, admin=True)
+    verify_csrf(user, csrf_token)
+    with db() as connection:
+        row = connection.execute(
+            "SELECT pattern FROM policy_exclusions WHERE id=? AND policy_id=?", (exclusion_id, policy_id)
+        ).fetchone()
+        if not row:
+            raise HTTPException(404)
+        connection.execute("DELETE FROM policy_exclusions WHERE id=?", (exclusion_id,))
+        touch_policy(connection, policy_id)
+    audit(request, "policy.exclusion_delete", str(policy_id), str(row["pattern"]), user_id=user["id"])
+    return RedirectResponse(
+        f"/policies/{policy_id}?tab=paths&message={quote('Ausschluss entfernt')}", status_code=303
     )

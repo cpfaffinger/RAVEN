@@ -337,6 +337,14 @@ Je Instanz entstehen `postgresql/<instanz>/globals.sql.zst` (`pg_dumpall --globa
 
 Liegt das Datenverzeichnis einer gedumpten Instanz unterhalb eines Policy-Pfads – etwa ein Bind-Mount unter `/etc/docker/compose/…` –, lässt der Agent es im Archiv bzw. im Current-Sync aus und vermerkt das im Laufprotokoll. Eine Kopie der laufenden Datenbankdateien wäre ohnehin nicht konsistent und würde den Platz verdoppeln.
 
+Weitere Ausschlüsse legt jede Policy unter **Ordner → Ausschlüsse** fest. Sie gelten für alle Ordner der Policy, für Archiv und Current-Sync gleich:
+
+- `/etc/compose/chargeglobe/data/backups`: absoluter Pfad, wirkt nur unter dem Ordner, in dem er liegt
+- `terrain-cache`, `*.tmp`, `data/backups`: Name oder Pfadende in jeder Tiefe
+- `*`, `?` und `[…]` gelten innerhalb eines Namens; `**` und `\` sind gesperrt
+
+Der Agent übersetzt sie in `tar --exclude` (mit `--wildcards --no-wildcards-match-slash`, absolute Muster verankert) und `rsync --exclude`, Letzteres mit `--delete-excluded`, damit `current/` genau dem entspricht, was die Policy sichert. Das Manifest führt sie unter `policy.exclude_patterns` und je Quelle unter `exclude_patterns`.
+
 Wiederherstellen:
 
 ```sh

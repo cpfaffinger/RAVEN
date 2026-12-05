@@ -73,6 +73,9 @@ def policy_payload(connection: sqlite3.Connection, policy_id: int | None) -> dic
         "SELECT source_path,target_name,mode FROM policy_paths WHERE policy_id=? ORDER BY sort_order,id",
         (policy["id"],),
     ).fetchall()
+    exclusions = connection.execute(
+        "SELECT pattern FROM policy_exclusions WHERE policy_id=? ORDER BY sort_order,id", (policy["id"],)
+    ).fetchall()
     return {
         "id": policy["id"],
         "name": policy["name"],
@@ -93,6 +96,7 @@ def policy_payload(connection: sqlite3.Connection, policy_id: int | None) -> dic
         "retention_days": int(policy["retention_days"]),
         "minimum_snapshots_to_keep": int(policy["minimum_snapshots_to_keep"]),
         "paths": [dict(row) for row in paths],
+        "exclude_patterns": [row["pattern"] for row in exclusions],
     }
 
 

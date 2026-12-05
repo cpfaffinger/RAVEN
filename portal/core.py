@@ -362,6 +362,11 @@ def init_db() -> None:
               mode TEXT NOT NULL CHECK(mode IN ('sync','snapshot','tar')), sort_order INTEGER NOT NULL DEFAULT 0,
               UNIQUE(policy_id,source_path), UNIQUE(policy_id,target_name)
             );
+            CREATE TABLE IF NOT EXISTS policy_exclusions (
+              id INTEGER PRIMARY KEY, policy_id INTEGER NOT NULL REFERENCES backup_policies(id) ON DELETE CASCADE,
+              pattern TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0,
+              UNIQUE(policy_id,pattern)
+            );
             CREATE TABLE IF NOT EXISTS backup_commands (
               id INTEGER PRIMARY KEY, client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
               kind TEXT NOT NULL DEFAULT 'backup', reason TEXT NOT NULL, status TEXT NOT NULL,

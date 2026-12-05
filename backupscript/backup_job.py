@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import fcntl
+import fnmatch
 import hashlib
 import html
 import io
@@ -139,6 +140,90 @@ def apply_command_policy(cfg: dict[str, Any], command: dict[str, Any]) -> None:
     cfg["backup"]["postgresql_databases_enabled"] = bool(policy.get("postgresql_databases_enabled", False))
     cfg["backup"]["postgresql_roles_enabled"] = bool(policy.get("postgresql_roles_enabled", False))
     cfg["backup"]["crontab_enabled"] = bool(policy.get("crontab_enabled", True))
+    cfg["backup"]["exclude_patterns"] = list(policy.get("exclude_patterns", []))
+
+
+EXCLUDE_PATTERN_MAX_LENGTH = 300
+
+
+def normalized_exclude_pattern(value: str) -> str:
+    """Return a policy exclusion in its canonical form or raise ValueError.
+
+    A pattern starting with / is an absolute path below a backup source; any
+    other pattern matches a name or the end of a path at any depth. *, ? and
+    [...] are wildcards that never cross a /. ** and backslashes are refused
+    because tar and rsync would read them differently.
+    """
+    pattern = value.strip()
+    if len(pattern) > 1:
+        pattern = pattern.rstrip("/")
+    parts = pattern.lstrip("/").split("/")
+    if (
+        not pattern or pattern == "/" or len(pattern) > EXCLUDE_PATTERN_MAX_LENGTH
+        or any(ord(char) < 32 or char in "\\\x7f" for char in pattern)
+        or "**" in pattern or any(part in {"", ".", ".."} for part in parts)
+    ):
+        raise ValueError(f"ungueltiges Ausschlussmuster: {value!r}")
+    return pattern
+
+
+def configured_exclude_patterns(cfg: dict[str, Any]) -> list[str]:
+    raw = cfg["backup"].get("exclude_patterns", [])
+    if not isinstance(raw, list):
+        raise ValueError("exclude_patterns muss eine Liste sein")
+    patterns: list[str] = []
+    for item in raw:
+        pattern = normalized_exclude_pattern(str(item))
+        if pattern not in patterns:
+            patterns.append(pattern)
+    return patterns
+
+
+def exclusions_for_source(source: str, patterns: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Split the policy exclusions that apply to one source.
+
+    Returns the absolute patterns rewritten relative to the source, the
+    patterns that match at any depth, and the original patterns that apply.
+    A pattern that would cover the source itself is skipped with a warning:
+    leaving out a whole configured folder is what removing it is for.
+    """
+    base = [part for part in source.split("/") if part]
+    leaf = base[-1]
+    below: list[str] = []
+    anywhere: list[str] = []
+    applied: list[str] = []
+    for pattern in patterns:
+        if pattern.startswith("/"):
+            parts = pattern[1:].split("/")
+            if not all(fnmatch.fnmatchcase(name, part) for name, part in zip(base, parts)):
+                continue
+            if len(parts) <= len(base):
+                LOG.warning("Ausschluss %s umfasst die ganze Quelle %s und wird dort nicht angewendet", pattern, source)
+                continue
+            below.append("/".join(parts[len(base):]))
+        else:
+            # tar sees the source's own name as the first path component, so a
+            # pattern that matches it would empty the whole archive.
+            if fnmatch.fnmatchcase(leaf, pattern.split("/")[0]):
+                LOG.warning("Ausschluss %s trifft den Quellordner %s selbst und wird dort nicht angewendet", pattern, source)
+                continue
+            anywhere.append(pattern)
+        applied.append(pattern)
+    return below, anywhere, applied
+
+
+def tar_exclude_args(leaf: str, data_directories: list[str], below: list[str], anywhere: list[str]) -> list[str]:
+    """Build tar's exclude options; the matching options apply to the excludes after them."""
+    args: list[str] = []
+    if data_directories:
+        args += ["--anchored", "--no-wildcards", *(f"--exclude={leaf}/{path}" for path in data_directories)]
+    if below or anywhere:
+        args += ["--wildcards", "--no-wildcards-match-slash"]
+    if below:
+        args += ["--anchored", *(f"--exclude={leaf}/{pattern}" for pattern in below)]
+    if anywhere:
+        args += ["--no-anchored", *(f"--exclude={pattern}" for pattern in anywhere)]
+    return args
 
 
 class BoundedLogHandler(logging.Handler):
@@ -288,6 +373,7 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
         backup.get("postgresql_roles_enabled", False)
     )
     required = ["rsync", "ssh", "zstd", "du"]
+    configured_exclude_patterns(cfg)
     if any(item["mode"] == "tar" for item in configured_backup_paths(cfg)):
         required.append("tar")
     if mariadb_enabled:
@@ -1581,11 +1667,13 @@ def excluded_below(source: str, excluded_paths: list[str]) -> list[str]:
 
 def rsync_source(
     cfg: dict[str, Any], source: str, destination: str, previous: str | None, attempts: int,
-    excluded: list[str] | None = None,
+    excluded: list[str] | None = None, below: list[str] | None = None, anywhere: list[str] | None = None,
 ) -> None:
     ssh_transport = shlex.join(["/usr/bin/ssh", *ssh_options(cfg)])
+    # --delete-excluded keeps current/ equal to what the policy backs up, so a
+    # newly excluded folder also leaves the mirror.
     args = [
-        "/usr/bin/rsync", "-aHAXz", "--numeric-ids", "--delete", "--delete-delay",
+        "/usr/bin/rsync", "-aHAXz", "--numeric-ids", "--delete", "--delete-delay", "--delete-excluded",
         "--partial", "--partial-dir=.rsync-partial", "--human-readable", "--stats",
         "--rsync-path=/usr/bin/rsync --fake-super",
         "-e", ssh_transport,
@@ -1593,6 +1681,8 @@ def rsync_source(
     if previous:
         args.append(f"--link-dest={previous}")
     args.extend(f"--exclude=/{path}/" for path in excluded or [])
+    args.extend(f"--exclude=/{pattern}" for pattern in below or [])
+    args.extend(f"--exclude={pattern}" for pattern in anywhere or [])
     args.extend([source.rstrip("/") + "/", f"{cfg['backup']['ssh_target']}:{destination.rstrip('/')}/"])
     retry(f"rsync {source}", attempts, lambda: run(args))
 
@@ -1604,6 +1694,7 @@ def backup_filesystems(
     backup = cfg["backup"]
     attempts = int(backup.get("rsync_attempts", 3))
     report: dict[str, Any] = {"sources": {}}
+    patterns = configured_exclude_patterns(cfg)
     for item in configured_backup_paths(cfg):
         source = item["source_path"]
         name = item["target_name"]
@@ -1615,11 +1706,14 @@ def backup_filesystems(
         excluded = excluded_below(source, excluded_paths or [])
         for path in excluded:
             LOG.info("%s/%s ausgelassen: Datenverzeichnis ist durch den PostgreSQL-Dump gesichert", source, path)
+        below, anywhere, applied = exclusions_for_source(source, patterns)
+        if applied:
+            LOG.info("%s: Ausschluesse der Policy: %s", source, ", ".join(applied))
         if mode == "sync":
             destination = f"{remote_home}/current/{name}"
             LOG.info("Current-Sync %s -> %s", source, destination)
             ssh(cfg, f"umask 077; mkdir -p {shlex.quote(destination)}", timeout=60)
-            rsync_source(cfg, source, destination, None, attempts, excluded)
+            rsync_source(cfg, source, destination, None, attempts, excluded, below, anywhere)
             size_proc = ssh(cfg, f"du -sb -- {shlex.quote(destination)}", capture=True, timeout=600)
             stored_bytes = int(size_proc.stdout.split()[0])
         else:
@@ -1631,9 +1725,7 @@ def backup_filesystems(
             # read. The archive is complete and readable, and a live system such
             # as a database directory does that on every run, so retrying cannot
             # help; only exit 2 and above are real errors.
-            exclude_args = [f"--exclude={leaf}/{path}" for path in excluded]
-            if exclude_args:
-                exclude_args[:0] = ["--anchored", "--no-wildcards"]
+            exclude_args = tar_exclude_args(leaf, excluded, below, anywhere)
             # tar writes every member name to the index file while it packs, so
             # the portal can show the archive's contents without decompressing
             # it. C.UTF-8 makes names come out the way the portal lists them.
@@ -1661,6 +1753,7 @@ def backup_filesystems(
             "stored_bytes": stored_bytes,
             "persistent": mode != "sync",
             "excluded": excluded,
+            "exclude_patterns": applied,
         }
     return report
 
@@ -1944,6 +2037,7 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
             "id": backup.get("policy_id"),
             "name": backup.get("policy_name", "Legacy"),
             "paths": configured_backup_paths(cfg),
+            "exclude_patterns": configured_exclude_patterns(cfg),
         },
         "mariadb": db_report,
         "postgresql": pg_report,
