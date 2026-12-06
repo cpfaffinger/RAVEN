@@ -219,6 +219,29 @@ class RoleTests(PortalTestCase):
         self.assertIsNone(target["free_bytes"])
         self.assertEqual(self.admin.submit(f"/mirrors/{target_id}", **{**form, "quota_gb": "-1"}).status_code, 400)
 
+    def test_an_admin_measures_a_mirror_from_its_page(self):
+        start = self.patch(workers, "start_mirror_measurement", return_value=True)
+        target_id = self.add_mirror_target()
+        self.assertIn(f'action="/mirrors/{target_id}/measure"', self.admin.get(f"/mirrors/{target_id}").text)
+        response = self.admin.submit(f"/mirrors/{target_id}/measure")
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("Messung%20gestartet", response.headers["location"])
+        start.assert_called_once_with(target_id)
+
+    def test_no_measurement_while_the_target_replicates(self):
+        start = self.patch(workers, "start_mirror_measurement", return_value=True)
+        target_id = self.add_mirror_target()
+        self.add_mirror_run(target_id, "running", started_at=core.now_iso())
+        response = self.admin.submit(f"/mirrors/{target_id}/measure")
+        self.assertEqual(response.status_code, 303)
+        start.assert_not_called()
+
+    def test_a_running_measurement_shows_on_the_page(self):
+        target_id = self.add_mirror_target()
+        workers.MIRROR_MEASURING.add(target_id)
+        self.addCleanup(workers.MIRROR_MEASURING.discard, target_id)
+        self.assertIn("Messung läuft …", self.admin.get(f"/mirrors/{target_id}").text)
+
     def test_an_admin_reaches_the_detail_pages(self):
         target_id = self.add_mirror_target(next_run_at=hours_ahead(24))
         run_id = self.add_mirror_run(target_id, "success", output="fertig")

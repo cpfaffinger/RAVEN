@@ -273,6 +273,56 @@ class QuotaTests(MirrorRunTestCase):
         self.assertIsNone(target["used_bytes"])
 
 
+class MeasurementTests(MirrorRunTestCase):
+    def setUp(self):
+        super().setUp()
+        workers.MIRROR_MEASURING.clear()
+        workers.MIRROR_MEASURE_RESULTS.clear()
+        self.addCleanup(workers.MIRROR_MEASURING.clear)
+        self.addCleanup(workers.MIRROR_MEASURE_RESULTS.clear)
+
+    def test_stores_free_space_and_usage_without_a_transfer(self):
+        self.remote.free = 123 * GIB
+        self.remote.used = 456 * GIB
+        target_id = self.add_mirror_target(quota_bytes=900 * GIB)
+        workers.MIRROR_MEASURING.add(target_id)
+        workers.measure_mirror_space(target_id)
+        target = self.row("SELECT * FROM mirror_targets WHERE id=?", target_id)
+        self.assertEqual(target["free_bytes"], 123 * GIB)
+        self.assertEqual(target["used_bytes"], 456 * GIB)
+        self.streaming.assert_not_called()
+        self.assertEqual(self.remote.ran("seed()"), [])
+        self.assertNotIn(target_id, workers.MIRROR_MEASURING)
+        self.assertIn("Von RAVEN belegt: 456.00 GB von 900.00 GB Kontingent", workers.MIRROR_MEASURE_RESULTS[target_id])
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_a_failed_measurement_is_reported_and_releases_the_target(self):
+        target_id = self.add_mirror_target()
+        workers.MIRROR_MEASURING.add(target_id)
+        self.subprocess_run.side_effect = OSError("unreachable")
+        workers.measure_mirror_space(target_id)
+        self.assertNotIn(target_id, workers.MIRROR_MEASURING)
+        note = workers.MIRROR_MEASURE_RESULTS[target_id]
+        self.assertIn("Zielspeicher konnte nicht gelesen werden: unreachable", note)
+        self.assertIn("Belegter Platz konnte nicht gemessen werden: unreachable", note)
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_a_target_is_measured_only_once_at_a_time(self):
+        target_id = self.add_mirror_target()
+        thread = self.patch(workers.threading, "Thread")
+        self.assertTrue(workers.start_mirror_measurement(target_id))
+        self.assertFalse(workers.start_mirror_measurement(target_id))
+        thread.assert_called_once()
+        self.assertEqual(thread.call_args.kwargs["args"], (target_id,))
+
+    def test_measurement_credentials_stay_apart_from_a_replication(self):
+        target_id = self.add_mirror_target()
+        target = self.row("SELECT * FROM mirror_targets WHERE id=?", target_id)
+        run_key, _ = self.scratch_credentials(target)
+        measure_key, _ = self.scratch_credentials(target, "measure")
+        self.assertNotEqual(run_key, measure_key)
+
+
 class RefusedRunTests(MirrorRunTestCase):
     def test_a_full_target_is_not_replicated_to(self):
         self.remote.free = workers.MIRROR_MIN_FREE_BYTES - 1

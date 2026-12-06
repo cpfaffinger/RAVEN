@@ -605,15 +605,19 @@ def execute_checker_run(run: sqlite3.Row) -> None:
                 pass
 
 
-def mirror_credentials(target: sqlite3.Row) -> tuple[Path, Path]:
-    """Materialise key and known_hosts for one run, readable only by root."""
+def mirror_credentials(target: sqlite3.Row, purpose: str = "") -> tuple[Path, Path]:
+    """Materialise key and known_hosts for one run, readable only by root.
+
+    A purpose keeps the files of a measurement apart from those of a
+    replication of the same target, so neither removes the other's key.
+    """
     key = decrypt_deployment_token(str(target["private_key_ciphertext"]))
     if not key.strip():
         raise RuntimeError("Fuer dieses Ziel ist kein privater Schluessel hinterlegt")
     host_key = str(target["host_key"] or "").strip()
     if not host_key:
         raise RuntimeError("Fuer dieses Ziel ist kein Hostschluessel hinterlegt")
-    stamp = f"{os.getpid()}-{int(target['id'])}"
+    stamp = f"{os.getpid()}-{int(target['id'])}" + (f"-{purpose}" if purpose else "")
     paths: list[Path] = []
     for name, payload in (("key", key), ("known-hosts", host_key + "\n")):
         path = Path(f"/run/backup-portal-mirror-{name}-{stamp}")
@@ -687,6 +691,68 @@ def mirror_used_space(
         + (f" von {format_size(quota)} Kontingent" if quota else "")
     )
     return used
+
+
+# Measurements an operator started from the portal, by target id. The portal
+# runs as one process, so this is the whole picture.
+MIRROR_MEASURING: set[int] = set()
+MIRROR_MEASURE_RESULTS: dict[int, str] = {}
+MIRROR_MEASURE_LOCK = threading.Lock()
+
+
+def measure_mirror_space(target_id: int) -> None:
+    """Read the free space and our own usage of one mirror outside a replication."""
+    key_path: Path | None = None
+    known_hosts_path: Path | None = None
+    notes: list[str] = []
+    try:
+        with db() as connection:
+            target = connection.execute("SELECT * FROM mirror_targets WHERE id=?", (target_id,)).fetchone()
+        if not target:
+            return
+        key_path, known_hosts_path = mirror_credentials(target, "measure")
+        try:
+            total, free = mirror_disk_usage(target, key_path, known_hosts_path)
+            with db() as connection:
+                connection.execute(
+                    "UPDATE mirror_targets SET total_bytes=?,free_bytes=?,space_checked_at=? WHERE id=?",
+                    (total, free, now_iso(), target_id),
+                )
+            notes.append(f"Zielspeicher: {format_size(free)} frei von {format_size(total)}")
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            notes.append(f"Zielspeicher konnte nicht gelesen werden: {exc}")
+        mirror_used_space(target, key_path, known_hosts_path, notes)
+        LOG.info("Spiegelspeicher %s gemessen: %s", target["name"], "; ".join(notes))
+    except Exception as exc:
+        notes.append(f"Messung fehlgeschlagen: {type(exc).__name__}: {exc}")
+        LOG.exception("Spiegelspeicher %s konnte nicht gemessen werden", target_id)
+    finally:
+        for path in (key_path, known_hosts_path):
+            if path:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+        with MIRROR_MEASURE_LOCK:
+            MIRROR_MEASURE_RESULTS[target_id] = f"{now_iso()}|" + "; ".join(notes)
+            MIRROR_MEASURING.discard(target_id)
+
+
+def start_mirror_measurement(target_id: int) -> bool:
+    """Measure one mirror in the background; False if it is already being measured."""
+    with MIRROR_MEASURE_LOCK:
+        if target_id in MIRROR_MEASURING:
+            return False
+        MIRROR_MEASURING.add(target_id)
+    try:
+        threading.Thread(
+            target=measure_mirror_space, args=(target_id,), name=f"mirror-measure-{target_id}", daemon=True,
+        ).start()
+    except RuntimeError:
+        with MIRROR_MEASURE_LOCK:
+            MIRROR_MEASURING.discard(target_id)
+        raise
+    return True
 
 
 def enqueue_due_mirrors() -> None:

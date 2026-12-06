@@ -15,6 +15,7 @@ import mirror as mirror_module
 from core import HOME_ROOT, db, encrypt_deployment_token, format_size, now_iso, parsed_timestamp
 from auth import audit, require_user, verify_csrf
 from rendering import render, status_label
+import workers
 from workers import MIRROR_WAKEUP
 
 
@@ -176,8 +177,14 @@ def mirror_detail(request: Request, target_id: int):
             "SELECT 1 FROM mirror_runs WHERE target_id=? AND status IN ('queued','running')",
             (target_id,),
         ).fetchone()
+    with workers.MIRROR_MEASURE_LOCK:
+        measuring = target_id in workers.MIRROR_MEASURING
+        measured_at, _sep, measure_note = workers.MIRROR_MEASURE_RESULTS.get(target_id, "").partition("|")
     return render(request, "mirror_detail.html", {
         "target": mirror_target_view(target),
+        "measuring": measuring,
+        "measure_note": measure_note,
+        "measured_at": measured_at or None,
         "max_interval_days": mirror_module.MAX_INTERVAL_HOURS // 24,
         "strategies": mirror_module.STRATEGIES,
         "runs": runs,
@@ -309,6 +316,31 @@ def mirror_run_trigger(request: Request, target_id: int, csrf_token: str = Form(
         else "Für dieses Ziel läuft bereits eine Replikation"
     )
     audit(request, "mirror.trigger", str(target_id), f"run_id={run_id}", user_id=user["id"])
+    return RedirectResponse(f"/mirrors/{target_id}?message={quote(message)}", status_code=303)
+
+
+@router.post("/mirrors/{target_id}/measure")
+def mirror_measure(request: Request, target_id: int, csrf_token: str = Form(...)):
+    """Measure free space and our own usage on the target right now."""
+    user = require_user(request, admin=True)
+    verify_csrf(user, csrf_token)
+    with db() as connection:
+        target = connection.execute("SELECT * FROM mirror_targets WHERE id=?", (target_id,)).fetchone()
+        if not target:
+            raise HTTPException(404)
+        running = connection.execute(
+            "SELECT 1 FROM mirror_runs WHERE target_id=? AND status='running'", (target_id,)
+        ).fetchone()
+    if not str(target["private_key_ciphertext"] or "") or not str(target["host_key"] or "").strip():
+        raise HTTPException(409, "Privater Schluessel und Hostschluessel muessen hinterlegt sein")
+    if running:
+        # The replication measures at its end anyway; a second du only loads the box.
+        message = "Es läuft gerade eine Replikation; sie misst die Belegung an ihrem Ende selbst"
+    elif workers.start_mirror_measurement(target_id):
+        message = "Messung gestartet; bei großen Beständen dauert sie einige Minuten, danach die Seite neu laden"
+        audit(request, "mirror.measure", str(target["name"]), user_id=user["id"])
+    else:
+        message = "Die Belegung wird bereits gemessen"
     return RedirectResponse(f"/mirrors/{target_id}?message={quote(message)}", status_code=303)
 
 

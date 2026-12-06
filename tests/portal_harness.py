@@ -263,9 +263,10 @@ class PortalTestCase(unittest.TestCase):
         path.write_text(json.dumps(payload), encoding="utf-8")
         return path
 
-    def scratch_credentials(self, target: Any) -> tuple[Path, Path]:
-        key = self.scratch / f"key-{int(target['id'])}"
-        known_hosts = self.scratch / f"known-hosts-{int(target['id'])}"
+    def scratch_credentials(self, target: Any, purpose: str = "") -> tuple[Path, Path]:
+        suffix = f"-{purpose}" if purpose else ""
+        key = self.scratch / f"key-{int(target['id'])}{suffix}"
+        known_hosts = self.scratch / f"known-hosts-{int(target['id'])}{suffix}"
         key.write_text("private key\n", encoding="utf-8")
         known_hosts.write_text(str(target["host_key"]) + "\n", encoding="utf-8")
         return key, known_hosts
