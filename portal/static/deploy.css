@@ -101,3 +101,12 @@
 .dashboard-table .nowrap { white-space: nowrap; }
 .dashboard-table .col-server { min-width: 190px; }
 .dashboard-table .col-server small { overflow-wrap: anywhere; }
+
+.mirror-card { display: flex; flex-direction: column; transition: border-color .15s, box-shadow .15s; }
+.mirror-card:hover { border-color: var(--accent2); box-shadow: 0 4px 16px rgba(11, 111, 95, .08); }
+.mirror-card .panel-head small { display: block; margin-top: 2px; }
+.mirror-card dl { flex: 1 1 auto; }
+.mirror-card .card-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .6rem; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
+.mirror-card .card-actions .icon { width: 16px; height: 16px; }
+.mirror-new { display: none; scroll-margin-top: 20px; }
+.mirror-new.always, .mirror-new:target { display: block; }
