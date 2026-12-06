@@ -16,6 +16,15 @@ Matched data: 42 bytes
 Total transferred file size: 9,999,999 bytes
 sent 1,300,000 bytes  received 4,000 bytes  2,000.00 bytes/sec
 """
+ALREADY_CURRENT_STATS = """Number of files: 730 (reg: 547, dir: 183)
+Number of created files: 0
+Number of deleted files: 112,602 (reg: 96,054, dir: 11,882, link: 4,635, special: 31)
+Number of regular files transferred: 0
+Total transferred file size: 0 bytes
+Literal data: 0 bytes
+Matched data: 0 bytes
+sent 25,046 bytes  received 22 bytes  10,027.20 bytes/sec
+"""
 
 
 class FakeRemote:
@@ -109,13 +118,36 @@ class LatestStrategyTests(MirrorRunTestCase):
         self.assertNotIn("Aufbewahrung", run["output"])
 
     def test_seeds_the_new_run_on_the_mirror_before_the_transfer(self):
-        self.remote.seed_output = "backup_alpha: 20261029020000 -> 20261030020000\n"
+        self.remote.seed_output = "seeded backup_alpha: 20261029020000 -> 20261030020000\n"
         run, _target = self.replicate(strategy="latest")
         seeds = self.remote.ran("seed()")
         self.assertEqual(len(seeds), 1)
         self.assertIn("seed backup_alpha 20261030020000", seeds[0])
         self.assertNotIn("seed backup_beta", seeds[0])
-        self.assertIn("Als Basis vom vorherigen Stand übernommen (1)", run["output"])
+        self.assertIn(
+            "Als Basis vom vorherigen Stand übernommen (1):\nbackup_alpha: 20261029020000 -> 20261030020000",
+            run["output"],
+        )
+
+    def test_a_run_already_on_the_mirror_is_named_and_not_called_missing(self):
+        self.remote.seed_output = "present backup_alpha: 20261030020000\n"
+        self.streaming.return_value = (0, ALREADY_CURRENT_STATS)
+        run, target = self.replicate(strategy="latest")
+        self.assertEqual(run["status"], "success")
+        self.assertIn("Bereits auf dem Ziel vorhanden, wird nur abgeglichen (1):\nbackup_alpha: 20261030020000",
+                      run["output"])
+        self.assertNotIn("Kein vorheriger Stand", run["output"])
+        self.assertTrue(run["summary"].endswith(
+            "abgeschlossen, Ziel war bereits aktuell, 112.602 Einträge auf dem Ziel gelöscht"
+        ))
+        self.assertEqual(run["transferred_bytes"], 0)
+        self.assertEqual(target["last_message"], run["summary"])
+
+    def test_names_transferred_volume_and_deletions_of_a_real_transfer(self):
+        self.streaming.return_value = (0, RSYNC_STATS + "Number of deleted files: 3 (reg: 3)\n")
+        run, _target = self.replicate(strategy="latest")
+        self.assertIn("uebertragen, 3 Einträge auf dem Ziel gelöscht", run["summary"])
+        self.assertIn("Kein vorheriger Stand als Basis übernommen", run["output"])
 
     def test_names_an_account_without_a_complete_run_in_the_output(self):
         run, _target = self.replicate(strategy="latest")

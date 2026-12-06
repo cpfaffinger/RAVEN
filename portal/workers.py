@@ -907,11 +907,18 @@ def execute_mirror_run(run: sqlite3.Row) -> None:
                 ),
                 capture_output=True, text=True, errors="replace", timeout=1800, check=False,
             )
-            seeded = [line for line in seed.stdout.splitlines() if line.strip()]
-            sections.append(
-                f"Als Basis vom vorherigen Stand übernommen ({len(seeded)}):\n" + "\n".join(seeded)
-                if seeded else "Kein vorheriger Stand als Basis übernommen"
-            )
+            seeded, present = mirror_module.parse_seed_output(seed.stdout)
+            if present:
+                sections.append(
+                    f"Bereits auf dem Ziel vorhanden, wird nur abgeglichen ({len(present)}):\n"
+                    + "\n".join(present)
+                )
+            if seeded:
+                sections.append(
+                    f"Als Basis vom vorherigen Stand übernommen ({len(seeded)}):\n" + "\n".join(seeded)
+                )
+            elif not present:
+                sections.append("Kein vorheriger Stand als Basis übernommen")
             if seed.returncode != 0:
                 sections.append(f"Vorbereitung auf dem Ziel endete mit Status {seed.returncode}: {seed.stderr.strip()}")
         command = mirror_module.rsync_command(
@@ -979,7 +986,7 @@ def execute_mirror_run(run: sqlite3.Row) -> None:
         status = "success" if acceptable and not over_quota else "failure"
         summary = (
             f"{'Neuester Stand' if latest else 'Replikation'} nach {target['host']} abgeschlossen"
-            + (f", {format_size(transferred)} uebertragen" if transferred is not None else "")
+            + mirror_transfer_note(transferred, transfer_output)
             if acceptable
             else f"rsync endete mit Status {return_code}"
         )
@@ -1016,6 +1023,26 @@ def execute_mirror_run(run: sqlite3.Row) -> None:
                     path.unlink()
                 except FileNotFoundError:
                     pass
+
+
+def mirror_transfer_note(transferred: int | None, transfer_output: str) -> str:
+    """Describe what a finished transfer changed on the mirror.
+
+    "0 B uebertragen" alone reads like a failure, although it only means the
+    mirror already held every file. Deletions are named because the latest
+    strategy can remove a lot of data the operator should know about.
+    """
+    created, deleted = mirror_module.parse_file_counts(transfer_output)
+    if transferred == 0 and not created:
+        note = ", Ziel war bereits aktuell"
+    elif transferred is not None:
+        note = f", {format_size(transferred)} uebertragen"
+    else:
+        note = ""
+    if deleted:
+        count = f"{deleted:,}".replace(",", ".")
+        note += f", {count} Einträge auf dem Ziel gelöscht"
+    return note
 
 
 def run_streaming(command: list[str], timeout: int, publish: Any) -> tuple[int, str]:

@@ -263,6 +263,23 @@ class LatestStrategyTests(unittest.TestCase):
         self.assertTrue(command.endswith("seed backup_web 20261028020101906"))
         self.assertNotIn("backup_new", command)
 
+    def test_seed_reports_runs_the_mirror_already_holds(self):
+        command = mirror.seed_command("/srv/raven", {"backup_web": "20261028020101906"})
+        self.assertIn('then echo "present $1: $2"; return 0; fi', command)
+        self.assertIn('echo "seeded $1: $previous -> $2"', command)
+        self.assertEqual(
+            mirror.parse_seed_output(
+                "seeded backup_web: 20261027020101906 -> 20261028020101906\n"
+                "present backup_db: 20261028030101906\n\nnoise\n"
+            ),
+            (["backup_web: 20261027020101906 -> 20261028020101906"], ["backup_db: 20261028030101906"]),
+        )
+
+    def test_file_counts_come_from_the_stats(self):
+        output = "Number of created files: 0\nNumber of deleted files: 112,602 (reg: 96,054)\n"
+        self.assertEqual(mirror.parse_file_counts(output), (0, 112602))
+        self.assertEqual(mirror.parse_file_counts("nichts"), (None, None))
+
     def test_literal_data_counts_as_transferred(self):
         output = "Total transferred file size: 9,000,000 bytes\nLiteral data: 1,024 bytes\n"
         self.assertEqual(mirror.parse_transferred_bytes(output), 1024)

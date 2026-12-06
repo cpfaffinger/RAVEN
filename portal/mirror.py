@@ -246,7 +246,8 @@ def seed_command(remote_path: str, selection: dict[str, str | None]) -> str:
     The newest run already on the mirror is hard linked under the name of the
     new run, so rsync only transfers files that changed and the copy costs no
     space. Its marker is removed, so an interrupted transfer never leaves a run
-    that looks complete.
+    that looks complete. Every line of output names what happened to one
+    account, see parse_seed_output.
     """
     if not ABSOLUTE_PATH_PATTERN.fullmatch(remote_path):
         raise ValueError("Zielpfad ist nicht sicher genug")
@@ -254,14 +255,14 @@ def seed_command(remote_path: str, selection: dict[str, str | None]) -> str:
         f"cd {shlex.quote(remote_path.rstrip('/'))} || exit 0",
         "seed() {",
         '  [ -d "$1" ] || return 0',
-        '  [ -e "$1/$2" ] && return 0',
+        '  if [ -e "$1/$2" ]; then echo "present $1: $2"; return 0; fi',
         "  previous=$(find \"$1\" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended "
         "-regex '.*/[0-9]{8,20}' -printf '%f\\n' | sort | tail -n 1)",
         '  [ -n "$previous" ] || return 0',
         f'  seed="$1/{SEED_PREFIX}$2"',
         '  rm -rf -- "$seed"',
         '  cp -al -- "$1/$previous" "$seed" && rm -f -- "$seed/.backup-ok" && mv -- "$seed" "$1/$2" '
-        '&& echo "$1: $previous -> $2"',
+        '&& echo "seeded $1: $previous -> $2"',
         "}",
     ]
     for account, run in sorted(selection.items()):
@@ -271,6 +272,23 @@ def seed_command(remote_path: str, selection: dict[str, str | None]) -> str:
             raise ValueError(f"{account}/{run} ist kein gueltiger Laufordner")
         lines.append(f"seed {shlex.quote(account)} {shlex.quote(run)}")
     return "\n".join(lines)
+
+
+def parse_seed_output(output: str) -> tuple[list[str], list[str]]:
+    """Split the seed output into seeded runs and runs the mirror already held.
+
+    A run that is already there is no failure: an earlier replication or a
+    copy made by hand brought it, and rsync only compares it.
+    """
+    seeded: list[str] = []
+    present: list[str] = []
+    for line in output.splitlines():
+        kind, _, detail = line.strip().partition(" ")
+        if kind == "seeded" and detail:
+            seeded.append(detail)
+        elif kind == "present" and detail:
+            present.append(detail)
+    return seeded, present
 
 
 def remote_destination(username: str, host: str, remote_path: str) -> str:
@@ -417,6 +435,15 @@ def parse_transferred_bytes(output: str) -> int | None:
         return int(match.group(1).replace(".", "").replace(",", ""))
     except ValueError:
         return None
+
+
+def parse_file_counts(output: str) -> tuple[int | None, int | None]:
+    """Return how many entries rsync created and deleted according to --stats."""
+    counts: list[int | None] = []
+    for label in ("created", "deleted"):
+        match = re.search(rf"Number of {label} files:\s*([\d.,]+)", output)
+        counts.append(int(match.group(1).replace(".", "").replace(",", "")) if match else None)
+    return counts[0], counts[1]
 
 
 def foreign_entries_command(remote_path: str, account_prefix: str) -> str:
