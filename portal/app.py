@@ -10,7 +10,7 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from core import (
@@ -222,6 +222,12 @@ def readiness() -> JSONResponse:
         {"status": "ready" if ready else "not_ready", "service": "backup-portal", "build": BUILD_INFO["label"], "checks": checks, "time": now_iso()},
         status_code=200 if ready else 503,
     )
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon() -> FileResponse:
+    """Browsers ask for the icon at the root when a page names none (JSON, raw logs)."""
+    return FileResponse(BASE_DIR / "static" / "favicon.ico", media_type="image/x-icon")
 
 
 @app.get("/healthz")

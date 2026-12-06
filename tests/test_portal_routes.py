@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import backup_check  # noqa: E402
 
 
-PUBLIC_PAGES = {"/livez", "/readyz", "/healthz", "/login"}
+PUBLIC_PAGES = {"/livez", "/readyz", "/healthz", "/login", "/favicon.ico"}
 PAGES_FOR_EVERY_USER = {
     "/", "/manual", "/account", "/checker", "/policies", "/policies/{policy_id}", "/clients/{client_id}",
 }
@@ -108,6 +108,15 @@ class AnonymousAccessTests(PortalTestCase):
 
     def test_the_probes_answer_without_a_session(self):
         self.assertEqual(self.client().get("/livez").status_code, 200)
+
+    def test_the_favicon_is_served_without_a_session(self):
+        client = self.client()
+        response = client.get("/favicon.ico")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["content-type"], "image/x-icon")
+        login = client.get("/login").text
+        self.assertIn('rel="icon" href="/static/favicon.svg?v=', login)
+        self.assertEqual(client.get("/static/favicon.svg").status_code, 200)
 
     def test_a_request_for_a_foreign_host_is_refused(self):
         response = self.client().get("/livez", headers={"Host": "evil.raven.test"})
