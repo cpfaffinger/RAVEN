@@ -21,8 +21,9 @@ sent 1,300,000 bytes  received 4,000 bytes  2,000.00 bytes/sec
 class FakeRemote:
     """Answer the ssh commands of a replication the way the mirror host would."""
 
-    def __init__(self, *, free=500 * GIB, seed_output="", prune_output="", foreign_output=""):
+    def __init__(self, *, free=500 * GIB, used=200 * GIB, seed_output="", prune_output="", foreign_output=""):
         self.free = free
+        self.used = used
         self.seed_output = seed_output
         self.prune_output = prune_output
         self.foreign_output = foreign_output
@@ -37,6 +38,9 @@ class FakeRemote:
                 "Filesystem 1-blocks Used Available Capacity Mounted\n"
                 f"/dev/sdb1 {1000 * GIB} {1000 * GIB - self.free} {self.free} 50% /srv\n"
             )
+        elif " du -s " in remote:
+            used = self.used.pop(0) if isinstance(self.used, list) else self.used
+            stdout = f"{used}\t/srv/raven\n"
         elif "seed()" in remote:
             stdout = self.seed_output
         elif "-mtime" in remote:
@@ -211,6 +215,62 @@ class TransferResultTests(MirrorRunTestCase):
         self.streaming.side_effect = transfer
         self.replicate()
         self.assertIn("to-chk=5/12", seen[0])
+
+
+class QuotaTests(MirrorRunTestCase):
+    def test_measures_the_used_space_after_every_run_without_a_quota(self):
+        self.remote.used = 321 * GIB
+        run, target = self.replicate()
+        self.assertEqual(len(self.remote.ran(" du -s ")), 1)
+        self.assertEqual(target["used_bytes"], 321 * GIB)
+        self.assertIsNotNone(target["used_checked_at"])
+        self.assertIn("Von RAVEN belegt: 321.00 GB", run["output"])
+        self.assertEqual(run["status"], "success")
+
+    def test_a_quota_is_checked_before_the_transfer(self):
+        self.remote.used = [200 * GIB, 250 * GIB]
+        run, target = self.replicate(quota_bytes=900 * GIB)
+        self.assertEqual(len(self.remote.ran(" du -s ")), 2)
+        self.assertEqual(run["status"], "success")
+        self.assertEqual(target["used_bytes"], 250 * GIB)
+        self.assertIn("von 900.00 GB Kontingent", run["output"])
+
+    def test_an_exhausted_quota_stops_the_run_although_the_disk_has_room(self):
+        self.remote.free = 5000 * GIB
+        self.remote.used = 900 * GIB - workers.MIRROR_MIN_FREE_BYTES // 2
+        run, target = self.replicate(quota_bytes=900 * GIB)
+        self.streaming.assert_not_called()
+        self.assertEqual(run["status"], "failure")
+        self.assertIn("Speicherkontingent", run["summary"])
+        self.assertIn("ausgeschöpft", run["summary"])
+        self.assertEqual(target["last_status"], "failure")
+
+    def test_a_full_disk_still_wins_over_a_roomy_quota(self):
+        self.remote.free = workers.MIRROR_MIN_FREE_BYTES - 1
+        self.remote.used = 10 * GIB
+        run, _target = self.replicate(quota_bytes=900 * GIB)
+        self.streaming.assert_not_called()
+        self.assertIn("ist voll", run["summary"])
+
+    def test_a_run_that_overshoots_the_quota_alarms(self):
+        self.remote.used = [800 * GIB, 950 * GIB]
+        run, target = self.replicate(quota_bytes=900 * GIB, next_run_at=hours_ahead(216))
+        self.streaming.assert_called_once()
+        self.assertEqual(run["status"], "failure")
+        self.assertIn("Speicherkontingent überschritten", run["summary"])
+        self.assertEqual(target["used_bytes"], 950 * GIB)
+
+    def test_an_unmeasurable_usage_does_not_stop_the_transfer(self):
+        def remote(command, **kwargs):
+            if " du -s " in command[-1]:
+                return subprocess.CompletedProcess(command, 1, "", "du: cannot read")
+            return self.remote(command, **kwargs)
+
+        self.subprocess_run.side_effect = remote
+        run, target = self.replicate(quota_bytes=900 * GIB)
+        self.assertEqual(run["status"], "success")
+        self.assertIn("Belegter Platz konnte nicht gemessen werden: du: cannot read", run["output"])
+        self.assertIsNone(target["used_bytes"])
 
 
 class RefusedRunTests(MirrorRunTestCase):

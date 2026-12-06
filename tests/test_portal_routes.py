@@ -185,6 +185,40 @@ class RoleTests(PortalTestCase):
             with self.subTest(path):
                 self.assertIn('<rect width="25.0"', self.admin.get(path).text)
 
+    def test_a_quota_replaces_the_disk_the_host_exposes(self):
+        gib = 1024**3
+        target_id = self.add_mirror_target(
+            total_bytes=20000 * gib, free_bytes=19000 * gib, quota_bytes=1000 * gib, used_bytes=250 * gib,
+            used_checked_at=core.now_iso(), space_checked_at=core.now_iso(),
+        )
+        for path in ("/mirrors", f"/mirrors/{target_id}"):
+            with self.subTest(path):
+                page = self.admin.get(path).text
+                self.assertIn('<rect width="25.0"', page)
+                self.assertIn("750.00 GB", page)
+                self.assertIn("250.00 GB", page)
+                self.assertNotIn("19.53 TB", page)
+
+    def test_an_admin_sets_and_clears_a_mirror_quota(self):
+        target_id = self.add_mirror_target(used_bytes=5, total_bytes=10, free_bytes=5)
+        form = {
+            "name": "box1", "host": "mirror.raven.test", "ssh_port": 22, "username": "mirror",
+            "remote_path": "/srv/raven", "rsync_options": "-a --delete --stats", "interval_value": 1,
+            "interval_unit": "days", "retention_days": 0, "strategy": "latest", "quota_gb": "900",
+        }
+        self.assertEqual(self.admin.submit(f"/mirrors/{target_id}", **form).status_code, 303)
+        target = self.row("SELECT * FROM mirror_targets WHERE id=?", target_id)
+        self.assertEqual(target["quota_bytes"], 900 * 1024**3)
+        self.assertEqual(target["used_bytes"], 5)
+        self.assertIn('value="900"', self.admin.get(f"/mirrors/{target_id}?tab=settings").text)
+        form.update(quota_gb="", remote_path="/srv/other")
+        self.assertEqual(self.admin.submit(f"/mirrors/{target_id}", **form).status_code, 303)
+        target = self.row("SELECT * FROM mirror_targets WHERE id=?", target_id)
+        self.assertIsNone(target["quota_bytes"])
+        self.assertIsNone(target["used_bytes"])
+        self.assertIsNone(target["free_bytes"])
+        self.assertEqual(self.admin.submit(f"/mirrors/{target_id}", **{**form, "quota_gb": "-1"}).status_code, 400)
+
     def test_an_admin_reaches_the_detail_pages(self):
         target_id = self.add_mirror_target(next_run_at=hours_ahead(24))
         run_id = self.add_mirror_run(target_id, "success", output="fertig")

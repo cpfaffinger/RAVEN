@@ -332,6 +332,74 @@ def parse_disk_usage(output: str) -> tuple[int, int]:
     raise ValueError("df lieferte keine auswertbare Zeile")
 
 
+def used_space_command(remote_path: str) -> str:
+    """Return a remote command that reports the bytes the mirror copy occupies.
+
+    ``du`` counts every hard linked file once, so the seeded runs of the latest
+    strategy show up with the space they really take. A target that does not
+    exist yet holds nothing.
+    """
+    if not ABSOLUTE_PATH_PATTERN.fullmatch(remote_path):
+        raise ValueError("Zielpfad ist nicht sicher genug")
+    base = shlex.quote(remote_path.rstrip("/") or "/")
+    return f"if [ -d {base} ]; then du -s -B1 -- {base}; else echo 0; fi"
+
+
+def parse_used_space(output: str) -> int:
+    """Return the byte count of ``du -s -B1`` output."""
+    for line in reversed(output.strip().splitlines()):
+        first = line.split(maxsplit=1)[0] if line.strip() else ""
+        if first.isdigit():
+            return int(first)
+    raise ValueError("du lieferte keine auswertbare Zeile")
+
+
+MAX_QUOTA_GB = 1_000_000
+GIB = 1024**3
+
+
+def quota_from_gb(value: Any) -> int | None:
+    """Turn the operator's quota in GB into bytes; empty or 0 means no quota."""
+    text = str(value if value is not None else "").strip().replace(",", ".")
+    if not text:
+        return None
+    try:
+        amount = float(text)
+    except ValueError as exc:
+        raise ValueError("Speicherkontingent muss eine Zahl in GB sein") from exc
+    if amount == 0:
+        return None
+    if not 1 <= amount <= MAX_QUOTA_GB:
+        raise ValueError(f"Speicherkontingent muss zwischen 1 und {MAX_QUOTA_GB} GB liegen")
+    return int(amount * GIB)
+
+
+def quota_in_gb(quota_bytes: int | None) -> str:
+    """Show a stored quota the way the operator entered it."""
+    if not quota_bytes:
+        return ""
+    amount = int(quota_bytes) / GIB
+    return f"{amount:.0f}" if amount == int(amount) else f"{amount:.2f}".rstrip("0").rstrip(".")
+
+
+def effective_space(
+    total: int | None, free: int | None, used: int | None, quota: int | None
+) -> tuple[int | None, int | None]:
+    """Return the total and free bytes RAVEN may count on at a target.
+
+    Some providers expose the whole storage of the host to a virtual machine
+    while the contract grants only a part of it. With a quota the usable space
+    is what is left of the quota after our own copy, and never more than the
+    filesystem really has free.
+    """
+    if not quota:
+        return total, free
+    if used is None:
+        return quota, None
+    remaining = max(0, int(quota) - int(used))
+    return int(quota), remaining if free is None else min(int(free), remaining)
+
+
 def parse_transferred_bytes(output: str) -> int | None:
     """Return the transferred byte count rsync reports with --stats.
 
@@ -384,7 +452,7 @@ def retention_command(remote_path: str, retention_days: int) -> str:
 
 def validated_target(
     *, host: str, username: str, remote_path: str, ssh_port: Any, interval_hours: Any,
-    retention_days: Any, rsync_options: str, strategy: str = DEFAULT_STRATEGY,
+    retention_days: Any, rsync_options: str, strategy: str = DEFAULT_STRATEGY, quota_gb: Any = "",
 ) -> dict[str, Any]:
     """Validate every operator supplied field of a mirror target."""
     host = host.strip().lower()
@@ -418,6 +486,7 @@ def validated_target(
         "interval_hours": interval,
         "retention_days": retention,
         "rsync_options": " ".join(validated_rsync_options(rsync_options or DEFAULT_RSYNC_OPTIONS)),
+        "quota_bytes": quota_from_gb(quota_gb),
     }
 
 

@@ -67,4 +67,7 @@
   </div>
   <div class="options">{{ option('enabled', 'Automatisch replizieren', target.enabled) }}</div>
 </div></div>
+<div class="setting"><div><h2>Speicherkontingent</h2><p class="muted">Manche Anbieter zeigen in der VM den ganzen Speicher ihres Hosts, vergeben aber nur einen Teil. Mit einem Kontingent rechnet RAVEN mit dem Platz, den die Kopie unter dem Zielpfad belegt, und repliziert nicht mehr, sobald es ausgeschöpft ist.</p></div><div class="setting-body">
+  <label>Kontingent in GB<small>Leer oder 0: der freie Platz laut <code>df</code> gilt. 1 TB = 1024 GB, wie in der Anzeige; etwas Reserve unter dem Vertragswert lassen.</small><input type="number" name="quota_gb" min="0" max="1000000" step="any" value="{{ target.quota_gb }}" placeholder="z. B. 900"></label>
+</div></div>
 {%- endmacro %}

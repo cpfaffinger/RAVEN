@@ -450,6 +450,7 @@ def init_db() -> None:
               next_run_at TEXT,
               last_status TEXT, last_run_at TEXT, last_message TEXT,
               total_bytes INTEGER, free_bytes INTEGER, space_checked_at TEXT,
+              quota_bytes INTEGER, used_bytes INTEGER, used_checked_at TEXT,
               updated_by INTEGER REFERENCES users(id),
               created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
@@ -758,6 +759,9 @@ def init_db() -> None:
             # Existing targets keep replicating the whole store until the
             # operator switches them; only new ones start with the latest runs.
             connection.execute("ALTER TABLE mirror_targets ADD COLUMN strategy TEXT NOT NULL DEFAULT 'full'")
+        for column in ("quota_bytes INTEGER", "used_bytes INTEGER", "used_checked_at TEXT"):
+            if column.split()[0] not in mirror_columns:
+                connection.execute(f"ALTER TABLE mirror_targets ADD COLUMN {column}")
         checker_defaults = CONFIG.get("checker", {})
         checker_interval = max(5, min(1440, int(checker_defaults.get("interval_minutes", 60))))
         checker_enabled = bool(checker_defaults.get("enabled", True))

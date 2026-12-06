@@ -27,12 +27,24 @@ def mirror_target_view(target: sqlite3.Row) -> dict[str, Any]:
     item["key_configured"] = bool(str(target["private_key_ciphertext"] or ""))
     item["host_key_configured"] = bool(str(target["host_key"] or "").strip())
     item["ready"] = item["key_configured"] and item["host_key_configured"]
-    item["free"] = format_size(target["free_bytes"]) if target["free_bytes"] is not None else "–"
-    item["total"] = format_size(target["total_bytes"]) if target["total_bytes"] is not None else "–"
-    total = int(target["total_bytes"] or 0)
-    free = int(target["free_bytes"] or 0)
-    item["free_percent"] = round(free / total * 100, 1) if total else None
-    item["used_percent"] = round((total - free) / total * 100, 1) if total else 0
+    quota = int(target["quota_bytes"]) if target["quota_bytes"] else None
+    used = int(target["used_bytes"]) if target["used_bytes"] is not None else None
+    total, free = mirror_module.effective_space(
+        target["total_bytes"], target["free_bytes"], used, quota,
+    )
+    item["quota_gb"] = mirror_module.quota_in_gb(quota)
+    item["quota"] = format_size(quota) if quota else ""
+    item["used"] = format_size(used) if used is not None else ""
+    item["free"] = format_size(free) if free is not None else "–"
+    item["total"] = format_size(total) if total is not None else "–"
+    total = int(total or 0)
+    free = int(free or 0)
+    measured = target["free_bytes"] is not None and (not quota or used is not None)
+    item["free_percent"] = round(free / total * 100, 1) if total and measured else None
+    item["used_percent"] = round((total - free) / total * 100, 1) if total and measured else 0
+    # With a quota the bar shows how much of it RAVEN fills; the filesystem
+    # may still be the tighter limit, which the free value already reflects.
+    item["over_quota"] = bool(quota and used is not None and used > quota)
     item["strategy_text"] = mirror_module.STRATEGIES.get(str(target["strategy"]), str(target["strategy"]))
     item["interval_text"] = mirror_module.describe_interval(int(target["interval_hours"]))
     item["interval_value"], item["interval_unit"] = mirror_module.interval_fields(
@@ -105,6 +117,7 @@ def mirror_create(
     interval_unit: str = Form("hours"),
     retention_days: int = Form(0),
     strategy: str = Form(mirror_module.DEFAULT_STRATEGY),
+    quota_gb: str = Form(""),
     enabled: str | None = Form(None),
     csrf_token: str = Form(...),
 ):
@@ -118,6 +131,7 @@ def mirror_create(
             host=host, username=username, remote_path=remote_path, ssh_port=ssh_port,
             interval_hours=mirror_module.interval_from_unit(interval_value, interval_unit),
             retention_days=retention_days, rsync_options=rsync_options, strategy=strategy,
+            quota_gb=quota_gb,
         )
         key = mirror_module.normalized_private_key(private_key)
     except ValueError as exc:
@@ -126,12 +140,13 @@ def mirror_create(
         with db() as connection:
             cursor = connection.execute(
                 "INSERT INTO mirror_targets(name,host,ssh_port,username,remote_path,private_key_ciphertext,"
-                "rsync_options,strategy,interval_hours,retention_days,enabled,updated_by,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "rsync_options,strategy,interval_hours,retention_days,quota_bytes,enabled,updated_by,"
+                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     name, values["host"], values["ssh_port"], values["username"], values["remote_path"],
                     encrypt_deployment_token(key), values["rsync_options"], values["strategy"],
-                    values["interval_hours"], values["retention_days"], bool(enabled), user["id"],
+                    values["interval_hours"], values["retention_days"], values["quota_bytes"],
+                    bool(enabled), user["id"],
                     now_iso(), now_iso(),
                 ),
             )
@@ -187,6 +202,7 @@ def mirror_update(
     interval_unit: str = Form("hours"),
     retention_days: int = Form(0),
     strategy: str = Form(mirror_module.DEFAULT_STRATEGY),
+    quota_gb: str = Form(""),
     enabled: str | None = Form(None),
     csrf_token: str = Form(...),
 ):
@@ -200,6 +216,7 @@ def mirror_update(
             host=host, username=username, remote_path=remote_path, ssh_port=ssh_port,
             interval_hours=mirror_module.interval_from_unit(interval_value, interval_unit),
             retention_days=retention_days, rsync_options=rsync_options, strategy=strategy,
+            quota_gb=quota_gb,
         )
         key = mirror_module.normalized_private_key(private_key) if private_key.strip() else ""
     except ValueError as exc:
@@ -215,23 +232,31 @@ def mirror_update(
             address_changed = (
                 values["host"] != str(current["host"]) or values["ssh_port"] != int(current["ssh_port"])
             )
+            # Space measured at another address or path says nothing about the new one.
+            location_changed = address_changed or values["remote_path"] != str(current["remote_path"])
             connection.execute(
                 "UPDATE mirror_targets SET name=?,host=?,ssh_port=?,username=?,remote_path=?,"
-                "rsync_options=?,strategy=?,interval_hours=?,retention_days=?,enabled=?,"
+                "rsync_options=?,strategy=?,interval_hours=?,retention_days=?,quota_bytes=?,enabled=?,"
                 "private_key_ciphertext=CASE WHEN ?<>'' THEN ? ELSE private_key_ciphertext END,"
                 "host_key=CASE WHEN ? THEN '' ELSE host_key END,"
+                "total_bytes=CASE WHEN ? THEN NULL ELSE total_bytes END,"
+                "free_bytes=CASE WHEN ? THEN NULL ELSE free_bytes END,"
+                "used_bytes=CASE WHEN ? THEN NULL ELSE used_bytes END,"
                 "updated_by=?,updated_at=? WHERE id=?",
                 (
                     name, values["host"], values["ssh_port"], values["username"], values["remote_path"],
                     values["rsync_options"], values["strategy"], values["interval_hours"],
-                    values["retention_days"], bool(enabled), key, encrypt_deployment_token(key) if key else "",
-                    address_changed, user["id"], now_iso(), target_id,
+                    values["retention_days"], values["quota_bytes"], bool(enabled),
+                    key, encrypt_deployment_token(key) if key else "",
+                    address_changed, location_changed, location_changed, location_changed,
+                    user["id"], now_iso(), target_id,
                 ),
             )
     except sqlite3.IntegrityError:
         raise HTTPException(409, "Ein Spiegelziel mit diesem Namen existiert bereits")
     audit(
-        request, "mirror.update", name, f"host={values['host']} strategy={values['strategy']}",
+        request, "mirror.update", name,
+        f"host={values['host']} strategy={values['strategy']} quota={values['quota_bytes'] or 0}",
         user_id=user["id"],
     )
     message = "Spiegelziel gespeichert"

@@ -117,6 +117,46 @@ class CommandTests(unittest.TestCase):
         )
         self.assertEqual(mirror.parse_disk_usage(output), (983349825536, 280001089536))
 
+    def test_used_space_parsing(self):
+        self.assertEqual(mirror.parse_used_space("703348736000\t/srv/raven\n"), 703348736000)
+        self.assertEqual(mirror.parse_used_space("0\n"), 0)
+        with self.assertRaises(ValueError):
+            mirror.parse_used_space("du: cannot access '/srv/raven'\n")
+
+    def test_used_space_command_tolerates_a_missing_target(self):
+        command = mirror.used_space_command("/srv/raven/")
+        self.assertIn("du -s -B1 -- /srv/raven;", command)
+        self.assertIn("else echo 0", command)
+        with self.assertRaises(ValueError):
+            mirror.used_space_command("/srv/$(reboot)")
+
+    def test_quota_in_gb(self):
+        gib = 1024**3
+        self.assertIsNone(mirror.quota_from_gb(""))
+        self.assertIsNone(mirror.quota_from_gb("0"))
+        self.assertEqual(mirror.quota_from_gb("900"), 900 * gib)
+        self.assertEqual(mirror.quota_from_gb("1,5"), int(1.5 * gib))
+        for raw in ("-1", "0.5", "abc", "2000000"):
+            with self.assertRaises(ValueError, msg=raw):
+                mirror.quota_from_gb(raw)
+        self.assertEqual(mirror.quota_in_gb(900 * gib), "900")
+        self.assertEqual(mirror.quota_in_gb(int(1.5 * gib)), "1.5")
+        self.assertEqual(mirror.quota_in_gb(None), "")
+
+    def test_effective_space_follows_the_tighter_limit(self):
+        gib = 1024**3
+        # The VM sees 20 TB of host storage, the contract grants 900 GB.
+        self.assertEqual(
+            mirror.effective_space(20000 * gib, 19000 * gib, 300 * gib, 900 * gib), (900 * gib, 600 * gib)
+        )
+        # The filesystem itself is tighter than the remaining quota.
+        self.assertEqual(
+            mirror.effective_space(1000 * gib, 100 * gib, 300 * gib, 900 * gib), (900 * gib, 100 * gib)
+        )
+        self.assertEqual(mirror.effective_space(1000, 400, 950, 900), (900, 0))
+        self.assertEqual(mirror.effective_space(1000, 400, None, None), (1000, 400))
+        self.assertEqual(mirror.effective_space(1000, 400, None, 900), (900, None))
+
     def test_disk_usage_rejects_garbage(self):
         with self.assertRaises(ValueError):
             mirror.parse_disk_usage("df: /srv: No such file or directory\n")
@@ -277,8 +317,13 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(target["ssh_port"], 2222)
         self.assertEqual(target["rsync_options"], "-a --delete")
 
+    def test_quota_is_optional(self):
+        self.assertIsNone(self.base()["quota_bytes"])
+        self.assertEqual(self.base(quota_gb="900")["quota_bytes"], 900 * 1024**3)
+
     def test_rejects_impossible_values(self):
         for overrides in (
+            {"quota_gb": "-5"},
             {"host": "not a host"},
             {"username": "Root Admin"},
             {"remote_path": "relative/path"},

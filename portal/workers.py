@@ -58,6 +58,8 @@ SILENT_AGENT_HOURS = 48
 # Below this the target cannot even hold rsync's temporary files, so a run
 # would only end in a broken pipe after a few minutes.
 MIRROR_MIN_FREE_BYTES = 1024**3
+# du walks the whole copy; on a large store with many runs that takes a while.
+MIRROR_DU_TIMEOUT_SECONDS = 1800
 MIRROR_OUTPUT_LIMIT = 250_000
 MIRROR_PUBLISH_SECONDS = 2.0
 
@@ -654,6 +656,39 @@ def mirror_disk_usage(target: sqlite3.Row, key_path: Path, known_hosts_path: Pat
     return mirror_module.parse_disk_usage(process.stdout)
 
 
+def mirror_used_space(
+    target: sqlite3.Row, key_path: Path, known_hosts_path: Path, sections: list[str]
+) -> int | None:
+    """Measure and store how much the mirror copy occupies; None if du failed."""
+    try:
+        process = subprocess.run(
+            mirror_module.ssh_command(
+                username=str(target["username"]), host=str(target["host"]),
+                remote_command=mirror_module.used_space_command(str(target["remote_path"])),
+                key_path=str(key_path), known_hosts_path=str(known_hosts_path),
+                port=int(target["ssh_port"]),
+            ),
+            capture_output=True, text=True, errors="replace", timeout=MIRROR_DU_TIMEOUT_SECONDS, check=False,
+        )
+        if process.returncode != 0:
+            raise RuntimeError((process.stderr or "du fehlgeschlagen").strip()[:300])
+        used = mirror_module.parse_used_space(process.stdout)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        sections.append(f"Belegter Platz konnte nicht gemessen werden: {exc}")
+        return None
+    with db() as connection:
+        connection.execute(
+            "UPDATE mirror_targets SET used_bytes=?,used_checked_at=? WHERE id=?",
+            (used, now_iso(), target["id"]),
+        )
+    quota = int(target["quota_bytes"]) if target["quota_bytes"] else None
+    sections.append(
+        f"Von RAVEN belegt: {format_size(used)}"
+        + (f" von {format_size(quota)} Kontingent" if quota else "")
+    )
+    return used
+
+
 def enqueue_due_mirrors() -> None:
     now = datetime.now(timezone.utc)
     with db() as connection:
@@ -768,8 +803,17 @@ def execute_mirror_run(run: sqlite3.Row) -> None:
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             free = None
             sections.append(f"Zielspeicher konnte nicht gelesen werden: {exc}")
-        if free is not None and free < MIRROR_MIN_FREE_BYTES:
+        # Some hosts show the whole disk of their hypervisor; the quota is what
+        # the provider actually grants, so it is checked before the transfer.
+        quota = int(target["quota_bytes"]) if target["quota_bytes"] else None
+        used = mirror_used_space(target, key_path, known_hosts_path, sections) if quota else None
+        _usable_total, usable = mirror_module.effective_space(None, free, used, quota)
+        if usable is not None and usable < MIRROR_MIN_FREE_BYTES:
+            quota_bound = quota is not None and used is not None and (free is None or quota - used <= free)
             summary = (
+                f"Speicherkontingent auf {target['host']} ist ausgeschöpft "
+                f"({format_size(used)} von {format_size(quota)} belegt); Replikation nicht gestartet"
+                if quota_bound else
                 f"Zielspeicher auf {target['host']} ist voll ({format_size(free)} frei); "
                 "Replikation nicht gestartet"
             )
@@ -842,6 +886,9 @@ def execute_mirror_run(run: sqlite3.Row) -> None:
                 + "\n".join(removed[:200])
             )
             publish_progress(sections)
+        used_after = mirror_used_space(target, key_path, known_hosts_path, sections)
+        publish_progress(sections)
+        over_quota = quota is not None and used_after is not None and used_after > quota
         if acceptable:
             # Entries outside the backup accounts are not replicated. Anything an
             # earlier run copied there stays untouched, so name it instead of
@@ -863,13 +910,20 @@ def execute_mirror_run(run: sqlite3.Row) -> None:
                     f"Nicht repliziert und weiterhin auf dem Ziel vorhanden ({len(names)}): "
                     + ", ".join(names)
                 )
-        status = "success" if acceptable else "failure"
+        status = "success" if acceptable and not over_quota else "failure"
         summary = (
             f"{'Neuester Stand' if latest else 'Replikation'} nach {target['host']} abgeschlossen"
             + (f", {format_size(transferred)} uebertragen" if transferred is not None else "")
             if acceptable
             else f"rsync endete mit Status {return_code}"
         )
+        if over_quota:
+            # The provider may throttle or suspend a box beyond its quota, so
+            # this alarms like a failed run even though the data arrived.
+            summary += (
+                f"; Speicherkontingent überschritten: {format_size(used_after)} "
+                f"von {format_size(quota)} belegt"
+            )
         finish_mirror_run(
             run_id, target_id, status, exit_code=return_code,
             summary=summary, output="\n\n".join(sections), transferred=transferred,
