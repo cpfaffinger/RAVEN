@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from core import (
     CONFIG, HOST_RE, LOG, PUBLIC_KEY_RE, agent_script_asset, application_settings,
-    client_already_deployed, db, now_iso, now_ts, smtp_configuration, token_hash,
+    client_already_deployed, db, now_iso, now_ts, parsed_timestamp, smtp_configuration, token_hash,
 )
 from auth import audit
 from workers import client_schedule_state, close_dead_run, policy_payload
@@ -272,6 +272,19 @@ async def agent_poll(request: Request):
     return JSONResponse(response)
 
 
+SKIP_PREFIX = "Intervall nicht abgelaufen: "
+
+
+def slot_already_covered(connection: sqlite3.Connection, command: sqlite3.Row) -> bool:
+    """Tell whether a scheduled command's slot already has a successful backup."""
+    if command["reason"] != "schedule":
+        return False
+    due_at = parsed_timestamp(command["due_at"])
+    row = connection.execute("SELECT last_success_at FROM clients WHERE id=?", (command["client_id"],)).fetchone()
+    last_success = parsed_timestamp(row["last_success_at"]) if row else None
+    return due_at is not None and last_success is not None and last_success >= due_at
+
+
 @router.post("/api/agent/commands/{command_id}")
 async def agent_command_state(request: Request, command_id: int):
     client = authenticated_agent(request)
@@ -291,6 +304,13 @@ async def agent_command_state(request: Request, command_id: int):
         ).fetchone()
         if not command:
             raise HTTPException(404, "Command not found")
+        if status == "skipped" and slot_already_covered(connection, command):
+            # The scheduler can queue a slot moments before another run (the
+            # initial backup after onboarding) fulfils it; the agent then
+            # rightly declines, but nothing was refused, so it is done.
+            status = "satisfied"
+            if message and message.startswith(SKIP_PREFIX):
+                message = message[len(SKIP_PREFIX):]
         if status == "running":
             connection.execute(
                 "UPDATE backup_commands SET status='running',started_at=?,run_id=?,message=? WHERE id=?",

@@ -635,6 +635,37 @@ class AgentCommandStateTests(AgentTestCase):
                 self.assertEqual(row["run_id"], "run-1")
                 self.assertIsNotNone(row["finished_at"])
 
+    def test_a_skipped_slot_that_a_backup_already_covered_counts_as_done(self):
+        # Onboarding: the scheduler queues today's slot, then the initial backup fulfils it.
+        self.execute(
+            "UPDATE clients SET last_success_at=? WHERE id=?", "2026-12-08T09:53:58+00:00", self.agent.id
+        )
+        command_id = self.add_command(
+            self.agent.id, status="claimed", reason="schedule", due_at="2026-12-08T00:00:00+01:00"
+        )
+        message = "Intervall nicht abgelaufen: Termin ist durch das Backup bereits erfuellt"
+        self.assertEqual(self.set_command_state(command_id, status="skipped", message=message).status_code, 200)
+        row = self.command(command_id)
+        self.assertEqual(row["status"], "satisfied")
+        self.assertEqual(row["message"], "Termin ist durch das Backup bereits erfuellt")
+        self.assertIsNotNone(row["finished_at"])
+
+    def test_a_skip_stays_a_refusal_unless_a_backup_covered_the_slot(self):
+        cases = {
+            "manual trigger": {"reason": "manual", "due_at": "2026-12-08T00:00:00+01:00"},
+            "older backup": {"reason": "schedule", "due_at": "2026-12-09T00:00:00+01:00"},
+        }
+        self.execute(
+            "UPDATE clients SET last_success_at=? WHERE id=?", "2026-12-08T09:53:58+00:00", self.agent.id
+        )
+        for name, columns in cases.items():
+            with self.subTest(name):
+                command_id = self.add_command(self.agent.id, status="claimed", **columns)
+                self.set_command_state(command_id, status="skipped", message="Intervall nicht abgelaufen: x")
+                row = self.command(command_id)
+                self.assertEqual(row["status"], "skipped")
+                self.assertEqual(row["message"], "Intervall nicht abgelaufen: x")
+
     def test_a_final_state_takes_a_new_run_id(self):
         command_id = self.add_command(self.agent.id, status="running")
         self.set_command_state(command_id, status="success", run_id="run-2")
