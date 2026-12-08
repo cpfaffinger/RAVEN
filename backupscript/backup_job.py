@@ -50,6 +50,9 @@ ATTEMPT_STARTED_AT: str | None = None
 LOG_UPLOAD_ID = uuid.uuid4().hex
 RUN_CONTENT_HASHES: dict[str, str] = {}
 STREAM_TIMEOUT_SECONDS = 43200
+# Below this much RAM, zstd compresses on its own thread instead of buffering
+# whole jobs for worker threads (about 20 MB less at level 3).
+SMALL_HOST_MEMORY_BYTES = 512 * 1024 * 1024
 PORTAL_LOG_HANDLER: "BoundedLogHandler | None" = None
 
 
@@ -870,6 +873,29 @@ def harmless_dump_diagnostics(lines: list[str]) -> bool:
     return in_block
 
 
+def host_memory_bytes() -> int | None:
+    try:
+        with open("/proc/meminfo", encoding="ascii") as handle:
+            for line in handle:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def zstd_compress_command(level: int) -> str:
+    """Return the zstd compressor for pipelines, sized to the host's memory.
+
+    -T0 keeps the compressor in multithreaded mode even on one core, where it
+    holds whole jobs in memory. On a host with little RAM that alone can push
+    the backup over the limit, so there zstd runs single-threaded.
+    """
+    memory = host_memory_bytes()
+    threads = "--single-thread" if memory is not None and memory < SMALL_HOST_MEMORY_BYTES else "-T0"
+    return f"/usr/bin/zstd -q {threads} -{level}"
+
+
 def stream_compressed(
     cfg: dict[str, Any], producer: list[str], remote_file: str, *, attempts: int,
     tolerated_exit_codes: frozenset[int] = frozenset(),
@@ -888,7 +914,7 @@ def stream_compressed(
         f"mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_file)}"
     )
     pipeline = (
-        f"{producer_shell(producer, tolerated_exit_codes)} | /usr/bin/zstd -q -T0 -{compression_level} | "
+        f"{producer_shell(producer, tolerated_exit_codes)} | {zstd_compress_command(compression_level)} | "
         f"{shlex.join(ssh_command(cfg, remote_write))}"
     )
 
@@ -954,7 +980,7 @@ def upload_archive_index(cfg: dict[str, Any], index_file: str, archive: str, arc
         )
         pipeline = (
             f"{{ printf '%s\\n' {shlex.quote(header)}; cat -- {shlex.quote(index_file)}; }} | "
-            f"/usr/bin/zstd -q -T0 -3 | {shlex.join(ssh_command(cfg, remote_write))}"
+            f"{zstd_compress_command(3)} | {shlex.join(ssh_command(cfg, remote_write))}"
         )
         proc = run_pipeline(pipeline, timeout=3600)
         if proc.returncode != 0:

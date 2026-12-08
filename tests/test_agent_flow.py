@@ -520,6 +520,31 @@ class ArchiveIndexUploadTests(AgentTestCase):
         self.assertEqual(self.host.pipelines, [])
 
 
+class CompressorMemoryTests(AgentTestCase):
+    def compressor_in_backup(self, memory_bytes):
+        self.start(mock.patch.object(backup_job, "host_memory_bytes", return_value=memory_bytes))
+        self.portal.poll_answer = backup_command()
+        self.assertEqual(self.run_main("--poll"), 0)
+        tar = next(pipeline for pipeline in self.host.pipelines if "/usr/bin/tar" in pipeline)
+        return tar.split(" | ")[-2]
+
+    def test_a_host_with_little_ram_compresses_on_one_thread(self):
+        self.assertEqual(self.compressor_in_backup(128 * 1024 * 1024), "/usr/bin/zstd -q --single-thread -3")
+
+    def test_a_normal_host_keeps_worker_threads(self):
+        self.assertEqual(self.compressor_in_backup(4 * 1024 ** 3), "/usr/bin/zstd -q -T0 -3")
+
+    def test_unknown_memory_keeps_worker_threads(self):
+        self.assertEqual(self.compressor_in_backup(None), "/usr/bin/zstd -q -T0 -3")
+
+    def test_the_archive_list_uses_the_same_compressor(self):
+        self.start(mock.patch.object(backup_job, "host_memory_bytes", return_value=100 * 1024 * 1024))
+        index = self.root / "index.txt"
+        index.write_text("data/\n", encoding="utf-8")
+        backup_job.upload_archive_index(self.cfg, str(index), f"{REMOTE_HOME}/x/filesystem/data.tar.zst", 10)
+        self.assertIn(" | /usr/bin/zstd -q --single-thread -3 | ", self.host.pipelines[-1])
+
+
 class ScriptUpdateTests(AgentTestCase):
     ORIGINAL = b"#!/usr/bin/env python3\nprint('old')\n"
 
