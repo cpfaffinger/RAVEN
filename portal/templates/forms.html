@@ -31,7 +31,7 @@
   </div>
 </div></div>
 <div class="setting"><div><h2>Datenbanken und System</h2><p class="muted">Der Agent findet MariaDB, lokale PostgreSQL-Cluster und PostgreSQL-Container selbst. Server ohne sie bleiben unberührt.</p></div><div class="setting-body options">
-  {{ option('mariadb_databases_enabled', 'MariaDB-Datenbanken', policy.mariadb_databases_enabled, 'Schemas, Trigger, Routinen, Events und Nutzdaten') }}
+  {{ option('mariadb_databases_enabled', 'MariaDB-Datenbanken', policy.mariadb_databases_enabled, 'Schemas, Trigger, Routinen, Events und Nutzdaten, lokal und in MariaDB-/MySQL-Containern') }}
   {{ option('mariadb_users_enabled', 'MariaDB-Benutzer und Rechte', policy.mariadb_users_enabled, 'CREATE USER- und GRANT-Anweisungen') }}
   {{ option('postgresql_databases_enabled', 'PostgreSQL-Datenbanken', policy.postgresql_databases_enabled, 'Konsistenter pg_dump jeder Datenbank, je Instanz getrennt') }}
   {{ option('postgresql_roles_enabled', 'PostgreSQL-Rollen und Rechte', policy.postgresql_roles_enabled, 'Rollen, Mitgliedschaften und Tablespaces') }}

@@ -140,6 +140,9 @@ def apply_command_policy(cfg: dict[str, Any], command: dict[str, Any]) -> None:
     cfg["backup"]["mariadb_databases_enabled"] = databases_enabled
     cfg["backup"]["mariadb_users_enabled"] = users_enabled
     cfg["backup"]["mariadb_enabled"] = databases_enabled or users_enabled
+    # Containers follow the policy itself, whether or not the host has a MariaDB of its own.
+    cfg["backup"]["mariadb_policy_databases_enabled"] = bool(policy.get("mariadb_databases_enabled", legacy_enabled))
+    cfg["backup"]["mariadb_policy_users_enabled"] = bool(policy.get("mariadb_users_enabled", legacy_enabled))
     cfg["backup"]["postgresql_databases_enabled"] = bool(policy.get("postgresql_databases_enabled", False))
     cfg["backup"]["postgresql_roles_enabled"] = bool(policy.get("postgresql_roles_enabled", False))
     cfg["backup"]["crontab_enabled"] = bool(policy.get("crontab_enabled", True))
@@ -284,6 +287,12 @@ def setup_logging(cfg: dict[str, Any] | None = None) -> None:
         root.addHandler(PORTAL_LOG_HANDLER)
 
 
+def failure_reason(exc: BaseException) -> str:
+    """Name why a command failed in one line, without the command line itself."""
+    lines = [line.strip() for line in (getattr(exc, "stderr", "") or str(exc)).splitlines() if line.strip()]
+    return lines[-1][:300] if lines else "unbekannter Fehler"
+
+
 def run(
     args: list[str],
     *,
@@ -303,7 +312,12 @@ def run(
     )
     if check and proc.returncode != 0:
         stderr = (proc.stderr or "").strip() if capture else ""
-        raise RuntimeError(f"Befehl fehlgeschlagen ({proc.returncode}): {shlex.join(args)}{': ' + stderr if stderr else ''}")
+        error = RuntimeError(
+            f"Befehl fehlgeschlagen ({proc.returncode}): {shlex.join(args)}{': ' + stderr if stderr else ''}"
+        )
+        # What the program said, apart from its command line, for a one-line reason.
+        error.stderr = stderr  # type: ignore[attr-defined]
+        raise error
     return proc
 
 
@@ -357,12 +371,54 @@ def command_exists(command: str) -> bool:
     return subprocess.run(["/usr/bin/sh", "-c", f"command -v {shlex.quote(command)} >/dev/null 2>&1"]).returncode == 0
 
 
-def mariadb_query(sql: str, *, database: str | None = None) -> list[list[str]]:
-    args = ["/usr/bin/mariadb", "--protocol=socket", "--batch", "--skip-column-names"]
+# The MariaDB of the host itself, reached on its socket as root through unix_socket authentication.
+LOCAL_MARIADB: dict[str, Any] = {
+    "name": "local",
+    "kind": "local",
+    "label": "lokale MariaDB",
+    "client": "/usr/bin/mariadb",
+    "dump": "/usr/bin/mariadb-dump",
+    "connection": ["--protocol=socket"],
+    "flavor": "mariadb",
+}
+# The root password of a container stays in the container: it is read there
+# from MARIADB_ROOT_PASSWORD or MYSQL_ROOT_PASSWORD, or the file a *_FILE
+# variable names, and handed to the client as MYSQL_PWD. It never appears on a
+# command line, in the agent's memory or in a log. Without one the client
+# still tries, since root may log in through unix_socket authentication.
+MARIADB_DOCKER_WRAPPER = (
+    'pw=; '
+    'if [ -n "${MARIADB_ROOT_PASSWORD_FILE:-}" ] && [ -r "$MARIADB_ROOT_PASSWORD_FILE" ]; then '
+    'pw=$(cat "$MARIADB_ROOT_PASSWORD_FILE"); '
+    'elif [ -n "${MYSQL_ROOT_PASSWORD_FILE:-}" ] && [ -r "$MYSQL_ROOT_PASSWORD_FILE" ]; then '
+    'pw=$(cat "$MYSQL_ROOT_PASSWORD_FILE"); '
+    'elif [ -n "${MARIADB_ROOT_PASSWORD:-}" ]; then pw=$MARIADB_ROOT_PASSWORD; '
+    'elif [ -n "${MYSQL_ROOT_PASSWORD:-}" ]; then pw=$MYSQL_ROOT_PASSWORD; fi; '
+    'if [ -n "$pw" ]; then MYSQL_PWD=$pw; export MYSQL_PWD; fi; unset pw; '
+    'exec "$0" --user=root "$@"'
+)
+
+
+def mariadb_command(instance: dict[str, Any] | None, tool: str, *args: str) -> list[str]:
+    """Return the command that runs the client or the dump program of a MariaDB/MySQL server."""
+    instance = instance or LOCAL_MARIADB
+    program = instance[tool]
+    if instance["kind"] == "docker":
+        return [
+            "/usr/bin/docker", "exec", instance["container"], "sh", "-c", MARIADB_DOCKER_WRAPPER,
+            program, *instance["connection"], *args,
+        ]
+    return [program, *instance["connection"], *args]
+
+
+def mariadb_query(
+    sql: str, *, database: str | None = None, instance: dict[str, Any] | None = None,
+) -> list[list[str]]:
+    args = ["--batch", "--skip-column-names"]
     if database:
         args.extend(["--database", database])
     args.extend(["--execute", sql])
-    proc = run(args, capture=True, timeout=120)
+    proc = run(mariadb_command(instance, "client", *args), capture=True, timeout=120)
     return [line.split("\t") for line in proc.stdout.splitlines() if line]
 
 
@@ -421,6 +477,10 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
     version = mariadb_query("SELECT VERSION()") if mariadb_enabled else [["deaktiviert"]]
     if mariadb_enabled and not version:
         raise RuntimeError("lokale MariaDB ist nicht per Unix-Socket erreichbar")
+    mariadb_policy_databases, mariadb_policy_users = mariadb_policy_flags(backup)
+    mariadb_containers, mariadb_skipped = (
+        docker_mariadb_instances() if mariadb_policy_databases or mariadb_policy_users else ([], [])
+    )
     postgres, postgres_skipped = postgres_instances() if postgresql_enabled else ([], [])
     excluded_paths = dumped_data_directories(cfg, postgres)
     source_estimated_bytes = 0
@@ -438,6 +498,9 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
             "WHERE table_schema NOT IN ('information_schema','performance_schema','mysql','sys')"
         )
         database_estimated_bytes = int(db_size_rows[0][0])
+    if mariadb_policy_databases:
+        for instance in mariadb_containers:
+            database_estimated_bytes += sum(database_inventory(instance)[1].values())
     if bool(backup.get("postgresql_databases_enabled", False)):
         for instance in postgres:
             database_estimated_bytes += sum(postgres_database_inventory(instance)[1].values())
@@ -459,7 +522,12 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
         format_size(available_bytes),
         format_size(estimated_upper_bound),
         format_size(minimum_free),
-        version[0][0],
+        ", ".join(
+            ([f"lokal {version[0][0]}"] if mariadb_enabled and mariadb_containers else [version[0][0]])
+            + [f"{item['label']} {item['version']}" for item in mariadb_containers]
+        ) if mariadb_enabled or mariadb_containers else (
+            "keine Instanz gefunden" if mariadb_policy_databases or mariadb_policy_users else "deaktiviert"
+        ),
         ", ".join(f"{item['label']} {item['version']}" for item in postgres)
         or ("keine Instanz gefunden" if postgresql_enabled else "deaktiviert"),
     )
@@ -471,6 +539,8 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
         "mariadb_enabled": mariadb_enabled,
         "mariadb_databases_enabled": mariadb_databases_enabled,
         "mariadb_users_enabled": mariadb_users_enabled,
+        "mariadb_instances": mariadb_containers,
+        "mariadb_skipped": mariadb_skipped,
         "postgresql_instances": postgres,
         "postgresql_skipped": postgres_skipped,
     }
@@ -720,6 +790,7 @@ def compact_portal_report(report: dict[str, Any] | None, error: BaseException | 
     if report:
         mariadb = dict(report.get("mariadb", {}))
         mariadb.pop("databases", None)
+        mariadb.pop("instances", None)
         postgresql = dict(report.get("postgresql", {}))
         postgresql.pop("instances", None)
         return {
@@ -995,14 +1066,17 @@ def remote_file_size(cfg: dict[str, Any], remote_file: str) -> int:
     return int(proc.stdout.strip())
 
 
-def database_inventory() -> tuple[list[str], dict[str, int]]:
-    databases = [row[0] for row in mariadb_query("SHOW DATABASES") if row[0] not in SYSTEM_DATABASES]
+def database_inventory(instance: dict[str, Any] | None = None) -> tuple[list[str], dict[str, int]]:
+    databases = [
+        row[0] for row in mariadb_query("SHOW DATABASES", instance=instance) if row[0] not in SYSTEM_DATABASES
+    ]
     sizes = {name: 0 for name in databases}
     rows = mariadb_query(
         "SELECT table_schema,COALESCE(SUM(data_length+index_length),0) "
         "FROM information_schema.tables "
         "WHERE table_schema NOT IN ('information_schema','performance_schema','mysql','sys') "
-        "GROUP BY table_schema"
+        "GROUP BY table_schema",
+        instance=instance,
     )
     for name, value in rows:
         if name in sizes:
@@ -1012,52 +1086,69 @@ def database_inventory() -> tuple[list[str], dict[str, int]]:
 
 # The database is always named positionally, never via --databases: that keeps
 # CREATE DATABASE and USE out of the dump, so it restores into any target schema.
-def dump_schema(cfg: dict[str, Any], db: str, db_dir: str, attempts: int) -> int:
-    producer = [
-        "/usr/bin/mariadb-dump", "--protocol=socket", "--skip-comments", "--hex-blob",
+def dump_schema(
+    cfg: dict[str, Any], db: str, db_dir: str, attempts: int, instance: dict[str, Any] | None = None,
+) -> int:
+    producer = mariadb_command(
+        instance, "dump", "--skip-comments", "--hex-blob",
         "--routines", "--events", "--triggers", "--no-data", db,
-    ]
+    )
     destination = f"{db_dir}/schema.sql.zst"
     stream_compressed(cfg, producer, destination, attempts=attempts)
     return remote_file_size(cfg, destination)
 
 
-def dump_database_data(cfg: dict[str, Any], db: str, db_dir: str, attempts: int) -> int:
-    producer = [
-        "/usr/bin/mariadb-dump", "--protocol=socket", "--skip-comments", "--hex-blob",
+def dump_database_data(
+    cfg: dict[str, Any], db: str, db_dir: str, attempts: int, instance: dict[str, Any] | None = None,
+) -> int:
+    producer = mariadb_command(
+        instance, "dump", "--skip-comments", "--hex-blob",
         "--single-transaction", "--quick", "--no-create-info", "--skip-triggers", db,
-    ]
+    )
     destination = f"{db_dir}/data.sql.zst"
     stream_compressed(cfg, producer, destination, attempts=attempts)
     return remote_file_size(cfg, destination)
 
 
-def dump_database_by_table(cfg: dict[str, Any], db: str, db_dir: str, attempts: int) -> tuple[int, int]:
-    rows = mariadb_query("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'", database=db)
+def dump_database_by_table(
+    cfg: dict[str, Any], db: str, db_dir: str, attempts: int, instance: dict[str, Any] | None = None,
+) -> tuple[int, int]:
+    rows = mariadb_query("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'", database=db, instance=instance)
     table_count = 0
     compressed_bytes = 0
     for row in rows:
         table = row[0]
         safe_name = quote(table, safe="._-")
         destination = f"{db_dir}/tables/{safe_name}.sql.zst"
-        producer = [
-            "/usr/bin/mariadb-dump", "--protocol=socket", "--skip-comments", "--hex-blob",
+        producer = mariadb_command(
+            instance, "dump", "--skip-comments", "--hex-blob",
             "--single-transaction", "--quick", "--no-create-info", "--skip-triggers", db, table,
-        ]
+        )
         stream_compressed(cfg, producer, destination, attempts=attempts)
         compressed_bytes += remote_file_size(cfg, destination)
         table_count += 1
     return table_count, compressed_bytes
 
 
-def backup_databases(cfg: dict[str, Any], run_dir: str) -> dict[str, Any]:
+def backup_databases(cfg: dict[str, Any], run_dir: str, instance: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Dump one MariaDB/MySQL server: the host's own under database/, a container under mariadb/<instanz>/.
+
+    Both use the same layout and the same policy switches; the local server is
+    additionally gated by whether the host has one at all.
+    """
     backup = cfg["backup"]
     attempts = int(backup.get("stream_attempts", 2))
     split_threshold = int(backup.get("database_split_threshold_bytes", 2 * 1024**3))
-    legacy_enabled = bool(backup.get("mariadb_enabled", True))
-    databases_enabled = bool(backup.get("mariadb_databases_enabled", legacy_enabled))
-    users_enabled = bool(backup.get("mariadb_users_enabled", legacy_enabled))
-    databases, sizes = database_inventory() if databases_enabled else ([], {})
+    if instance is None:
+        legacy_enabled = bool(backup.get("mariadb_enabled", True))
+        databases_enabled = bool(backup.get("mariadb_databases_enabled", legacy_enabled))
+        users_enabled = bool(backup.get("mariadb_users_enabled", legacy_enabled))
+        base = f"{run_dir}/database"
+    else:
+        databases_enabled, users_enabled = mariadb_policy_flags(backup)
+        base = f"{run_dir}/mariadb/{instance['name']}"
+    label = (instance or LOCAL_MARIADB)["label"]
+    databases, sizes = database_inventory(instance) if databases_enabled else ([], {})
     report: dict[str, Any] = {
         "databases_enabled": databases_enabled,
         "users_enabled": users_enabled,
@@ -1073,11 +1164,16 @@ def backup_databases(cfg: dict[str, Any], run_dir: str) -> dict[str, Any]:
         "databases": {},
     }
 
-    if users_enabled:
-        users_file = f"{run_dir}/database/system/users-and-grants.sql.zst"
+    if users_enabled and (instance or LOCAL_MARIADB).get("flavor") != "mariadb":
+        # --system=users is MariaDB's; MySQL's mysqldump has no equivalent.
+        LOG.info("%s ist ein MySQL-Server; Benutzer und Rechte werden nicht exportiert", label)
+        report["users_enabled"] = False
+        report["users_skipped_reason"] = "mysqldump kann Benutzer und Rechte nicht exportieren"
+    elif users_enabled:
+        users_file = f"{base}/system/users-and-grants.sql.zst"
         stream_compressed(
             cfg,
-            ["/usr/bin/mariadb-dump", "--protocol=socket", "--skip-comments", "--system=users"],
+            mariadb_command(instance, "dump", "--skip-comments", "--system=users"),
             users_file,
             attempts=attempts,
         )
@@ -1094,10 +1190,15 @@ def backup_databases(cfg: dict[str, Any], run_dir: str) -> dict[str, Any]:
 
     for index, db in enumerate(databases, start=1):
         safe_db = quote(db, safe="._-")
-        db_dir = f"{run_dir}/database/{safe_db}"
+        db_dir = f"{base}/{safe_db}"
         estimated = sizes.get(db, 0)
-        LOG.info("MariaDB %d/%d: %s (%s geschaetzt)", index, len(databases), db, format_size(estimated))
-        schema_bytes = dump_schema(cfg, db, db_dir, attempts)
+        if instance is None:
+            LOG.info("MariaDB %d/%d: %s (%s geschaetzt)", index, len(databases), db, format_size(estimated))
+        else:
+            LOG.info(
+                "MariaDB %s %d/%d: %s (%s geschaetzt)", label, index, len(databases), db, format_size(estimated),
+            )
+        schema_bytes = dump_schema(cfg, db, db_dir, attempts, instance)
         mode = "single-file"
         table_count: int | None = None
         try:
@@ -1105,11 +1206,11 @@ def backup_databases(cfg: dict[str, Any], run_dir: str) -> dict[str, Any]:
                 raise OverflowError(
                     f"Datenbankgroesse {format_size(estimated)} ueber Split-Schwelle {format_size(split_threshold)}"
                 )
-            data_bytes = dump_database_data(cfg, db, db_dir, attempts)
+            data_bytes = dump_database_data(cfg, db, db_dir, attempts, instance)
         except Exception as exc:
             LOG.warning("%s: Wechsel auf Tabellen-Fallback: %s", db, exc)
             ssh(cfg, f"rm -f -- {shlex.quote(db_dir + '/data.sql.zst')} {shlex.quote(db_dir + '/data.sql.zst.partial')}")
-            table_count, data_bytes = dump_database_by_table(cfg, db, db_dir, attempts)
+            table_count, data_bytes = dump_database_by_table(cfg, db, db_dir, attempts, instance)
             mode = "per-table"
         report["compressed_bytes"] += schema_bytes + data_bytes
         report["schema_compressed_bytes"] += schema_bytes
@@ -1127,25 +1228,221 @@ def backup_databases(cfg: dict[str, Any], run_dir: str) -> dict[str, Any]:
     return report
 
 
+def mariadb_policy_flags(backup: dict[str, Any]) -> tuple[bool, bool]:
+    """Return what the policy asks of MariaDB, whether or not the host runs one itself.
+
+    The local switches are off on a host without a local MariaDB; containers
+    follow the policy as it is, so they are not tied to that.
+    """
+    legacy_enabled = bool(backup.get("mariadb_enabled", True))
+    databases = backup.get("mariadb_policy_databases_enabled", backup.get("mariadb_databases_enabled", legacy_enabled))
+    users = backup.get("mariadb_policy_users_enabled", backup.get("mariadb_users_enabled", legacy_enabled))
+    return bool(databases), bool(users)
+
+
+MARIADB_SOCKET_PATHS = ("/run/mysqld/mysqld.sock", "/var/run/mysqld/mysqld.sock", "/var/lib/mysql/mysql.sock")
+MARIADB_DEFAULT_PORT = "3306"
+MARIADB_DOCKER_ENV_PREFIXES = ("MARIADB_", "MYSQL_")
+MARIADB_PASSWORD_ENV_KEYS = (
+    "MARIADB_ROOT_PASSWORD", "MYSQL_ROOT_PASSWORD", "MARIADB_ROOT_PASSWORD_FILE", "MYSQL_ROOT_PASSWORD_FILE",
+)
+MARIADB_RANDOM_PASSWORD_ENV_KEYS = ("MARIADB_RANDOM_ROOT_PASSWORD", "MYSQL_RANDOM_ROOT_PASSWORD")
+# Names the client and dump programs, then the server's options: those it was
+# started with, then those of its configuration files, and keeps the sockets
+# among them and the usual ones that exist. The first socket named wins.
+MARIADB_DOCKER_PROBE = (
+    "for t in mariadb mysql; do command -v \"$t\" >/dev/null 2>&1 && { echo \"client $t\"; break; }; done; "
+    "for t in mariadb-dump mysqldump; do command -v \"$t\" >/dev/null 2>&1 && { echo \"dump $t\"; break; }; done; "
+    "{ for p in /proc/[0-9]*; do case \"$(cat \"$p/comm\" 2>/dev/null)\" in mariadbd|mysqld) "
+    "tr '\\000' '\\n' < \"$p/cmdline\" 2>/dev/null; echo ;; esac; done; "
+    "my_print_defaults mysqld server mariadbd mariadb 2>/dev/null; } | "
+    "while IFS= read -r a; do case \"$a\" in "
+    "--socket=*) s=${a#--socket=}; [ -S \"$s\" ] && echo \"socket $s\" ;; "
+    "--port=*) echo \"port ${a#--port=}\" ;; esac; done; "
+    "for s in " + " ".join(MARIADB_SOCKET_PATHS) + "; do [ -S \"$s\" ] && echo \"socket $s\"; done; true"
+)
+
+
+def docker_mariadb_containers() -> list[tuple[str, dict[str, str]]]:
+    """Name the running containers whose environment looks like a MariaDB or MySQL server, with that environment."""
+    found: list[tuple[str, dict[str, str]]] = []
+    for name in docker_container_names():
+        env = docker_container_env(name)
+        if env is not None and any(key.startswith(MARIADB_DOCKER_ENV_PREFIXES) for key in env):
+            found.append((name, env))
+    return found
+
+
+def docker_container_runs_mariadb(container: str) -> bool:
+    """Tell a server from a container that only carries the variables, such as an application using it."""
+    probe = run(
+        ["/usr/bin/docker", "exec", container, "sh", "-c",
+         "grep -lxE 'mariadbd|mysqld' /proc/[0-9]*/comm >/dev/null 2>&1"],
+        capture=True, timeout=60, check=False,
+    )
+    return probe.returncode == 0
+
+
+def mariadb_connection(lines: list[str]) -> tuple[list[str], str]:
+    """Choose how to reach the server from the probe's answer: a socket if there is one, else TCP on loopback."""
+    sockets = [line.split(" ", 1)[1].strip() for line in lines if line.startswith("socket ")]
+    ports = [line.split(" ", 1)[1].strip() for line in lines if line.startswith("port ")]
+    if sockets:
+        return ["--protocol=socket", f"--socket={sockets[0]}"], f"Socket {sockets[0]}"
+    port = next((value for value in ports if re.fullmatch(r"\d{1,5}", value)), MARIADB_DEFAULT_PORT)
+    return (
+        ["--protocol=tcp", "--host=127.0.0.1", f"--port={port}"],
+        f"TCP 127.0.0.1:{port} (kein Unix-Socket in {', '.join(MARIADB_SOCKET_PATHS)})",
+    )
+
+
+def mariadb_credentials_note(env: dict[str, str]) -> str:
+    """Explain a refused login by what the container offers, without naming any value."""
+    if any(env.get(key) for key in MARIADB_PASSWORD_ENV_KEYS):
+        return ""
+    if any(env.get(key) for key in MARIADB_RANDOM_PASSWORD_ENV_KEYS):
+        return "; das Root-Passwort wurde zufaellig erzeugt und steht nicht im Container"
+    return "; kein Root-Passwort im Container (MARIADB_ROOT_PASSWORD, MYSQL_ROOT_PASSWORD oder *_FILE)"
+
+
+def docker_mariadb_instances() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Find MariaDB and MySQL servers in containers and how to reach each.
+
+    A container counts when its environment names MariaDB or MySQL, a
+    mariadbd or mysqld process runs in it and it carries mariadb-dump or
+    mysqldump. The socket comes from the server's options or the usual paths,
+    else TCP on 127.0.0.1 at the server's port. A server that refuses the
+    login is returned as skipped with the reason and the way it was tried.
+    """
+    instances: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    for container, env in docker_mariadb_containers():
+        if not docker_container_runs_mariadb(container):
+            LOG.debug("Container %s nennt MariaDB/MySQL, fuehrt aber keinen Server aus; uebersprungen", container)
+            continue
+        probe = run(["/usr/bin/docker", "exec", container, "sh", "-c", MARIADB_DOCKER_PROBE],
+                    capture=True, timeout=60, check=False)
+        lines = [line.strip() for line in probe.stdout.splitlines() if line.strip()] if probe.returncode == 0 else []
+        tools = {kind: value for kind, _, value in (line.partition(" ") for line in lines) if kind in {"client", "dump"}}
+        if "dump" not in tools or "client" not in tools:
+            LOG.info(
+                "Container %s fuehrt MariaDB/MySQL aus, enthaelt aber kein mariadb-dump/mysqldump; uebersprungen",
+                container,
+            )
+            continue
+        connection, endpoint = mariadb_connection(lines)
+        instance: dict[str, Any] = {
+            "name": "docker_" + re.sub(r"[^A-Za-z0-9_.-]", "_", container),
+            "kind": "docker",
+            "container": container,
+            "label": f"Docker-Container {container}",
+            "client": tools["client"],
+            "dump": tools["dump"],
+            "connection": connection,
+            "endpoint": endpoint,
+        }
+        try:
+            version = mariadb_query("SELECT VERSION()", instance=instance)
+        except RuntimeError as exc:
+            reason = f"{failure_reason(exc)} (versucht: {endpoint}){mariadb_credentials_note(env)}"
+            LOG.warning("MariaDB %s ist nicht erreichbar und wird nicht gesichert: %s", instance["label"], reason)
+            skipped.append({"instance": instance["label"], "reason": reason})
+            continue
+        instance["version"] = version[0][0] if version and version[0] else "unbekannt"
+        instance["flavor"] = "mariadb" if "mariadb" in instance["version"].lower() else "mysql"
+        instances.append(instance)
+    return instances, skipped
+
+
+MARIADB_REPORT_COUNTERS = (
+    "database_count", "estimated_bytes", "compressed_bytes", "schema_compressed_bytes", "data_compressed_bytes",
+    "data_file_count", "split_database_count", "users_and_grants_bytes", "users_and_grants_statements",
+)
+
+
+def backup_mariadb_instances(
+    cfg: dict[str, Any], run_dir: str, instances: list[dict[str, Any]], report: dict[str, Any],
+) -> dict[str, Any]:
+    """Dump every MariaDB container into ``mariadb/<instanz>/`` and add it to the MariaDB report.
+
+    The totals cover the host and its containers together, so mail, portal and
+    classifications count every MariaDB database; ``instances`` keeps each
+    container apart.
+    """
+    report.setdefault("instances", {})
+    for instance in instances:
+        part = backup_databases(cfg, run_dir, instance)
+        report["instances"][instance["name"]] = {
+            "label": instance["label"],
+            "version": instance.get("version"),
+            "connection": instance.get("endpoint"),
+            **part,
+        }
+        for key in MARIADB_REPORT_COUNTERS:
+            report[key] = int(report.get(key, 0)) + int(part[key])
+        report["databases_enabled"] = bool(report.get("databases_enabled")) or part["databases_enabled"]
+        report["users_enabled"] = bool(report.get("users_enabled")) or part["users_enabled"]
+        report.pop("disabled", None)
+    return report
+
+
 POSTGRES_SOCKET_DIR = Path("/var/run/postgresql")
+# Where servers put their unix sockets. /var/run usually links to /run, so the
+# same socket shows up twice; the first directory named here wins, and it is
+# the one the client library looks in when PGHOST is unset.
+POSTGRES_SOCKET_DIRS = ("/var/run/postgresql", "/run/postgresql", "/tmp")
+POSTGRES_DEFAULT_PORT = "5432"
 POSTGRES_DOCKER_ENV_KEYS = {"PGDATA", "PG_MAJOR", "PG_VERSION"}
 # Inside a container the superuser is whatever the image was started with;
-# the official images and their derivatives publish it as POSTGRES_USER.
-POSTGRES_DOCKER_WRAPPER = 'PGUSER="${POSTGRES_USER:-postgres}" exec "$0" "$@"'
+# the official images and their derivatives publish it as POSTGRES_USER. The
+# password stays in the container: it is read there from POSTGRES_PASSWORD or
+# the file POSTGRES_PASSWORD_FILE names, never passed on a command line. A
+# socket connection with trust or peer authentication does not use it.
+POSTGRES_DOCKER_WRAPPER = (
+    'PGUSER="${POSTGRES_USER:-postgres}"; export PGUSER; '
+    'if [ -z "${PGPASSWORD:-}" ]; then '
+    'if [ -n "${POSTGRES_PASSWORD_FILE:-}" ] && [ -r "$POSTGRES_PASSWORD_FILE" ]; then '
+    'PGPASSWORD=$(cat "$POSTGRES_PASSWORD_FILE"); else PGPASSWORD=${POSTGRES_PASSWORD:-}; fi; '
+    'if [ -n "$PGPASSWORD" ]; then export PGPASSWORD; else unset PGPASSWORD; fi; fi; '
+    'exec "$0" "$@"'
+)
+# Lists the sockets of the container, the command lines of its postmasters and
+# the port in postmaster.pid, whose fifth line names a socket directory outside
+# the usual ones. Children rename themselves to "postgres: <role>" and are left out.
+POSTGRES_DOCKER_PROBE = (
+    "for d in " + " ".join(POSTGRES_SOCKET_DIRS) + "; do for s in \"$d\"/.s.PGSQL.*; do "
+    '[ -S "$s" ] && echo "socket $s"; done; done; '
+    'if [ -n "${PGDATA:-}" ] && [ -r "$PGDATA/postmaster.pid" ]; then '
+    'port=$(sed -n 4p "$PGDATA/postmaster.pid"); dir=$(sed -n 5p "$PGDATA/postmaster.pid"); '
+    '[ -n "$dir" ] && [ -S "$dir/.s.PGSQL.$port" ] && echo "socket $dir/.s.PGSQL.$port"; '
+    'echo "pidport $port"; fi; '
+    'for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = postgres ] || continue; '
+    "c=$(tr '\\000' ' ' < \"$p/cmdline\" 2>/dev/null); "
+    'case "$c" in "postgres: "*) continue ;; esac; echo "cmdline $c"; done; true'
+)
 POSTGRES_LIST_DATABASES = (
     "SELECT datname, pg_database_size(datname) FROM pg_database "
     "WHERE datallowconn AND NOT datistemplate ORDER BY datname"
 )
+# Environment variables whose values the agent does not keep, only whether they are set.
+SECRET_ENV_KEY = re.compile(r"PASSWORD|PASSWD|SECRET|TOKEN|CREDENTIAL|(^|_)KEY($|_)", re.IGNORECASE)
 
 
 def postgres_command(instance: dict[str, Any], program: str, *args: str) -> list[str]:
-    """Return the command that runs one PostgreSQL client program for an instance."""
+    """Return the command that runs one PostgreSQL client program for an instance.
+
+    ``env`` carries PGPORT and PGHOST where the server is not where the client
+    looks by default. Neither is a secret, so both may show on the command line.
+    """
+    env = instance.get("env") or {}
     if instance["kind"] == "docker":
+        flags = [item for key, value in sorted(env.items()) for item in ("-e", f"{key}={value}")]
         return [
-            "/usr/bin/docker", "exec", instance["container"],
+            "/usr/bin/docker", "exec", *flags, instance["container"],
             "sh", "-c", POSTGRES_DOCKER_WRAPPER, program, *args,
         ]
-    return [instance["runuser"], "-u", "postgres", "--", program, *args]
+    prefix = ["/usr/bin/env", *(f"{key}={value}" for key, value in sorted(env.items()))] if env else []
+    return [instance["runuser"], "-u", "postgres", "--", *prefix, program, *args]
 
 
 def postgres_conninfo(database: str) -> str:
@@ -1167,26 +1464,47 @@ def postgres_query(instance: dict[str, Any], sql: str, database: str = "postgres
     return [line.split("\t") for line in proc.stdout.splitlines() if line]
 
 
-def docker_postgres_containers() -> list[str]:
-    """Name the running containers whose image is a PostgreSQL server.
-
-    The environment of the image decides, not its name, so derivatives such as
-    PostGIS or TimescaleDB are found as well as the official image.
-    """
+def docker_container_names() -> list[str]:
+    """Name the running containers, or none when Docker is missing or does not answer."""
     if not Path("/usr/bin/docker").exists():
         return []
     listing = run(["/usr/bin/docker", "ps", "--format", "{{.Names}}"], capture=True, timeout=60, check=False)
     if listing.returncode != 0:
         LOG.warning("Docker-Container konnten nicht gelistet werden: %s", (listing.stderr or "").strip()[:300])
         return []
+    return sorted(line.strip() for line in listing.stdout.splitlines() if line.strip())
+
+
+def docker_container_env(container: str) -> dict[str, str] | None:
+    """Return the environment a container was started with, secrets reduced to whether they are set.
+
+    A password is only ever read inside the container, so the agent has no use
+    for its value and does not hold it.
+    """
+    inspect = run(
+        ["/usr/bin/docker", "inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", container],
+        capture=True, timeout=60, check=False,
+    )
+    if inspect.returncode != 0:
+        return None
+    env: dict[str, str] = {}
+    for line in inspect.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            env[key] = ("***" if value else "") if SECRET_ENV_KEY.search(key) else value
+    return env
+
+
+def docker_postgres_containers() -> list[str]:
+    """Name the running containers whose image is a PostgreSQL server.
+
+    The environment of the image decides, not its name, so derivatives such as
+    PostGIS or TimescaleDB are found as well as the official image.
+    """
     found: list[str] = []
-    for name in sorted(line.strip() for line in listing.stdout.splitlines() if line.strip()):
-        inspect = run(
-            ["/usr/bin/docker", "inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", name],
-            capture=True, timeout=60, check=False,
-        )
-        keys = {line.split("=", 1)[0] for line in inspect.stdout.splitlines() if "=" in line}
-        if inspect.returncode == 0 and keys & POSTGRES_DOCKER_ENV_KEYS:
+    for name in docker_container_names():
+        env = docker_container_env(name)
+        if env is not None and set(env) & POSTGRES_DOCKER_ENV_KEYS:
             found.append(name)
     return found
 
@@ -1205,24 +1523,150 @@ def docker_container_runs_postgres(container: str) -> bool:
     return probe.returncode == 0
 
 
-def postgres_instances() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Find the PostgreSQL servers on this host: the local cluster and containers.
+def postgres_port_from_cmdline(cmdline: str) -> str | None:
+    """Read the port a postmaster was started with: ``-p 5433``, ``-c port=5433`` or ``--port=5433``."""
+    tokens = cmdline.split()
+    for index, token in enumerate(tokens):
+        following = tokens[index + 1] if index + 1 < len(tokens) else ""
+        value: str | None = None
+        if token in {"-p", "--port"}:
+            value = following
+        elif token.startswith("--port="):
+            value = token[len("--port="):]
+        elif token.startswith("-p"):
+            value = token[2:]
+        elif token == "-c" and following.replace(" ", "").startswith("port="):
+            value = following.split("=", 1)[1]
+        elif token.startswith("-cport="):
+            value = token[len("-cport="):]
+        if value and re.fullmatch(r"\d{1,5}", value.strip()):
+            return value.strip()
+    return None
 
-    Whatever is not found is not backed up, so a host without PostgreSQL needs
-    no special policy. A server that is running but refuses the connection is
-    returned as skipped with its reason instead of failing the run: the files
-    of the host are still worth saving, and the skip is reported by mail.
+
+def postgres_socket_ports(paths: list[str]) -> list[tuple[str, str]]:
+    """Return (port, directory) for each server socket; the port is part of the file name."""
+    found: dict[str, str] = {}
+    for path in paths:
+        match = re.fullmatch(r"(/.*)/\.s\.PGSQL\.(\d{1,5})", path.strip())
+        if match and match.group(2) not in found:
+            found[match.group(2)] = match.group(1)
+    return sorted(((port, directory) for port, directory in found.items()), key=lambda item: int(item[0]))
+
+
+def postgres_connections(
+    sockets: list[str], fallback_port: str | None, own_env: dict[str, str] | None = None, *, tcp: bool = True,
+) -> list[dict[str, Any]]:
+    """Decide how to reach each server: one connection per socket, else TCP on loopback.
+
+    PGPORT and PGHOST the container sets itself stay in force wherever they
+    already lead to the server; only a value that differs is passed on top. A
+    server without a unix socket is reached on 127.0.0.1 at the port its
+    process was started with, with the password the container holds.
+    """
+    own_env = own_env or {}
+    own_port = own_env.get("PGPORT", "").strip() or POSTGRES_DEFAULT_PORT
+    own_host = own_env.get("PGHOST", "").strip() or str(POSTGRES_SOCKET_DIR)
+    connections: list[dict[str, Any]] = []
+    for port, directory in postgres_socket_ports(sockets):
+        env: dict[str, str] = {}
+        if port != own_port:
+            env["PGPORT"] = port
+        if directory != own_host:
+            env["PGHOST"] = directory
+        connections.append({"port": port, "env": env, "endpoint": f"Socket {directory}/.s.PGSQL.{port}"})
+    if connections or not tcp:
+        return connections
+    port = fallback_port or own_port
+    env = {"PGHOST": "127.0.0.1"}
+    if port != own_port:
+        env["PGPORT"] = port
+    return [{
+        "port": port,
+        "env": env,
+        "endpoint": f"TCP 127.0.0.1:{port} (kein Unix-Socket in {', '.join(POSTGRES_SOCKET_DIRS)})",
+    }]
+
+
+def named_connections(base: str, label: str, connections: list[dict[str, Any]]) -> list[tuple[str, str, dict[str, Any]]]:
+    """Name one instance per connection.
+
+    The only server, or the one on the default port, keeps the plain name, so a
+    host with one server keeps its backup paths and history. Any other server
+    gets its port appended.
+    """
+    named: list[tuple[str, str, dict[str, Any]]] = []
+    for connection in connections:
+        port = connection["port"]
+        if len(connections) == 1:
+            named.append((base, label, connection))
+        elif port == POSTGRES_DEFAULT_PORT:
+            named.append((base, f"{label} Port {port}", connection))
+        else:
+            named.append((f"{base}_{port}", f"{label} Port {port}", connection))
+    return named
+
+
+def local_postgres_sockets() -> list[str]:
+    found: list[str] = []
+    for directory in POSTGRES_SOCKET_DIRS:
+        path = Path(directory)
+        if not path.is_dir():
+            continue
+        for item in sorted(path.glob(".s.PGSQL.*")):
+            if item.is_socket():
+                found.append(f"{directory}/{item.name}")
+    return found
+
+
+def docker_postgres_probe(container: str) -> tuple[list[str], str | None] | None:
+    """Return the sockets of a container and the port its server process names, or None if it cannot be asked."""
+    probe = run(["/usr/bin/docker", "exec", container, "sh", "-c", POSTGRES_DOCKER_PROBE],
+                capture=True, timeout=60, check=False)
+    if probe.returncode != 0:
+        return None
+    sockets: list[str] = []
+    command_port: str | None = None
+    pid_port: str | None = None
+    for line in probe.stdout.splitlines():
+        kind, _, value = line.partition(" ")
+        if kind == "socket":
+            sockets.append(value.strip())
+        elif kind == "cmdline" and command_port is None:
+            command_port = postgres_port_from_cmdline(value)
+        elif kind == "pidport" and re.fullmatch(r"\d{1,5}", value.strip()):
+            pid_port = value.strip()
+    return sockets, command_port or pid_port
+
+
+def postgres_instances() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Find the PostgreSQL servers on this host: local clusters and containers.
+
+    Every unix socket is a server, its port is part of the socket's name, so a
+    second cluster on 5433 or a container on 33026 is found like the default.
+    A container without a socket is asked over TCP on loopback. Whatever is not
+    found is not backed up, so a host without PostgreSQL needs no special
+    policy. A server that is running but refuses the connection is returned as
+    skipped with its reason and the way it was tried instead of failing the
+    run: the files of the host are still worth saving, and the skip is
+    reported by mail.
     """
     instances: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     runuser = next((path for path in ("/usr/sbin/runuser", "/sbin/runuser") if Path(path).exists()), None)
-    has_socket = POSTGRES_SOCKET_DIR.is_dir() and any(POSTGRES_SOCKET_DIR.glob(".s.PGSQL.*"))
-    if has_socket and runuser and Path("/usr/bin/pg_dump").exists():
+    sockets = local_postgres_sockets()
+    if sockets and runuser and Path("/usr/bin/pg_dump").exists():
         try:
             pwd.getpwnam("postgres")
-            instances.append({"name": "local", "kind": "local", "runuser": runuser, "label": "lokaler Cluster"})
         except KeyError:
             LOG.warning("PostgreSQL-Socket vorhanden, aber kein Systembenutzer postgres; lokaler Cluster wird uebersprungen")
+        else:
+            connections = postgres_connections(sockets, None, tcp=False)
+            for name, label, connection in named_connections("local", "lokaler Cluster", connections):
+                instances.append({
+                    "name": name, "kind": "local", "runuser": runuser, "label": label,
+                    "env": connection["env"], "port": connection["port"], "endpoint": connection["endpoint"],
+                })
     for container in docker_postgres_containers():
         if not docker_container_runs_postgres(container):
             LOG.info("Container %s enthaelt PostgreSQL-Werkzeuge, fuehrt aber keinen Server aus; uebersprungen", container)
@@ -1234,19 +1678,25 @@ def postgres_instances() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
         if probe.returncode != 0:
             LOG.info("Container %s sieht nach PostgreSQL aus, enthaelt aber kein pg_dump; uebersprungen", container)
             continue
-        instances.append({
-            "name": "docker_" + re.sub(r"[^A-Za-z0-9_.-]", "_", container),
-            "kind": "docker",
-            "container": container,
-            "label": f"Docker-Container {container}",
-        })
+        found = docker_postgres_probe(container)
+        if found is None:
+            # The container cannot list its sockets; its own defaults are all there is.
+            connections = [{"port": None, "env": {}, "endpoint": "Standardverbindung des Containers"}]
+        else:
+            connections = postgres_connections(found[0], found[1], docker_container_env(container) or {})
+        base = "docker_" + re.sub(r"[^A-Za-z0-9_.-]", "_", container)
+        for name, label, connection in named_connections(base, f"Docker-Container {container}", connections):
+            instances.append({
+                "name": name, "kind": "docker", "container": container, "label": label,
+                "env": connection["env"], "port": connection["port"], "endpoint": connection["endpoint"],
+            })
     reachable: list[dict[str, Any]] = []
     for instance in instances:
         try:
             version = postgres_query(instance, "SHOW server_version")
             data_directory = postgres_query(instance, "SHOW data_directory")
         except RuntimeError as exc:
-            reason = str(exc).splitlines()[-1][:300] if str(exc) else "unbekannter Fehler"
+            reason = f"{failure_reason(exc)} (versucht: {instance['endpoint']})"
             LOG.warning("PostgreSQL %s ist nicht erreichbar und wird nicht gesichert: %s", instance["label"], reason)
             skipped.append({"instance": instance["label"], "reason": reason})
             continue
@@ -1432,6 +1882,7 @@ def postgres_restore_script(
         "#!/bin/sh",
         "# RAVEN: Wiederherstellung PostgreSQL " + instance["label"],
         f"# Version {instance.get('version') or 'unbekannt'}, Quelle {socket.getfqdn()}, Lauf {run_id}",
+        f"# Verbindung der Quelle: {instance.get('endpoint') or 'Standard-Socket'}",
         "#",
         "# Ziel ist ein frisch initialisierter Cluster mit demselben Image bzw. derselben",
         "# Hauptversion und denselben Extensions. Den Dienst, der die Datenbanken nutzt,",
@@ -1439,6 +1890,11 @@ def postgres_restore_script(
         "#",
         '#   PSQL="docker exec -i <container> psql -U postgres" sh restore.sh          alle Datenbanken',
         '#   PSQL="docker exec -i <container> psql -U postgres" sh restore.sh <name>   nur diese',
+        "#",
+        "# Laeuft der Zielserver nicht auf Port 5432 am Standard-Socket, Port und Socket-",
+        "# Verzeichnis (oder -h 127.0.0.1 samt PGPASSWORD) mitgeben, etwa",
+        '#   PSQL="docker exec -i -e PGPORT=<port> <container> psql -U postgres" sh restore.sh',
+        '#   PSQL="runuser -u postgres -- psql -p <port>" sh restore.sh                lokaler Cluster',
         "#",
         "# Die Datenbanken duerfen im Ziel noch nicht existieren. Rollen kommen zuerst aus",
         "# globals.sql.zst (SKIP_GLOBALS=1 laesst das aus). Jede Datei wird vorher gegen ihre",
@@ -1568,6 +2024,7 @@ def backup_postgresql(
         entry: dict[str, Any] = {
             "label": instance["label"],
             "version": instance.get("version"),
+            "connection": instance.get("endpoint"),
             "roles_bytes": 0,
             "databases": {},
             "settings": postgres_changed_settings(instance) if databases_enabled else [],
@@ -1906,24 +2363,30 @@ def describe_skipped_postgres(skipped: list[dict[str, str]]) -> str:
     return "; ".join(f"{item['instance']}: {item['reason']}" for item in skipped)
 
 
-def notify_degraded(cfg: dict[str, Any], run_id: str, skipped: list[dict[str, str]]) -> None:
-    """Warn by mail that a finished backup left PostgreSQL servers out."""
-    if not skipped or not notifications_enabled(cfg, "failure"):
+def notify_degraded(
+    cfg: dict[str, Any], run_id: str, skipped: list[dict[str, str]],
+    mariadb_skipped: list[dict[str, str]] | None = None,
+) -> None:
+    """Warn by mail that a finished backup left database servers out."""
+    entries = [("PostgreSQL", item) for item in skipped] + [("MariaDB", item) for item in mariadb_skipped or []]
+    if not entries or not notifications_enabled(cfg, "failure"):
         return
+    engines = sorted({engine for engine, _item in entries}, reverse=True)
     try:
         send_mail(
             cfg,
             f"[Backup-WARNUNG] {socket.getfqdn()} {run_id}",
-            "Backup ohne PostgreSQL-Instanzen",
-            "Das Backup ist abgeschlossen, einzelne PostgreSQL-Server waren aber nicht erreichbar "
+            f"Backup ohne {' und '.join(engines)}-Instanzen",
+            "Das Backup ist abgeschlossen, einzelne Datenbankserver waren aber nicht erreichbar "
             "und sind darin nicht enthalten.\n"
-            f"Quelle: {socket.getfqdn()}\nBackup-ID: {run_id}\n{describe_skipped_postgres(skipped)}",
+            f"Quelle: {socket.getfqdn()}\nBackup-ID: {run_id}\n"
+            + "\n".join(f"{engine} {item['instance']}: {item['reason']}" for engine, item in entries),
             success=False,
             report_rows=[("Status", "Mit Warnung abgeschlossen"), ("Backup-ID", run_id)]
-            + [(f"Nicht gesichert: {item['instance']}", item["reason"]) for item in skipped],
+            + [(f"Nicht gesichert: {engine} {item['instance']}", item["reason"]) for engine, item in entries],
         )
     except Exception:
-        LOG.exception("Warnmail ueber ausgelassene PostgreSQL-Instanzen konnte nicht gesendet werden")
+        LOG.exception("Warnmail ueber ausgelassene Datenbankserver konnte nicht gesendet werden")
 
 
 def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, Any]:
@@ -1971,6 +2434,8 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
             "users_enabled": False,
             "disabled": True,
         }
+    backup_mariadb_instances(cfg, run_dir, preflight_result["mariadb_instances"], db_report)
+    db_report["skipped_instances"] = preflight_result["mariadb_skipped"]
     CURRENT_PHASE = "postgresql"
     pg_report = backup_postgresql(cfg, run_dir, preflight_result["postgresql_instances"])
     pg_report["skipped_instances"] = preflight_result["postgresql_skipped"]
@@ -2085,7 +2550,7 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
         format_size(run_bytes),
     )
 
-    notify_degraded(cfg, run_id, pg_report["skipped_instances"])
+    notify_degraded(cfg, run_id, pg_report["skipped_instances"], db_report["skipped_instances"])
     notify_success = notifications_enabled(cfg, "success") or force_success_mail
     if notify_success:
         users_size = classifications["mariadb_users"]["compressed_bytes"]
@@ -2147,6 +2612,14 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
             ),
             ("Vorheriges Backup", previous or "keines"),
         ])
+        if db_report.get("instances"):
+            rows.append((
+                "MariaDB in Containern",
+                ", ".join(f"{item['label']} ({item['database_count']} Datenbanken)"
+                          for item in db_report["instances"].values()),
+            ))
+        if db_report["skipped_instances"]:
+            rows.append(("MariaDB nicht gesichert", describe_skipped_postgres(db_report["skipped_instances"])))
         if pg_report["skipped_instances"]:
             rows.append(("PostgreSQL nicht gesichert", describe_skipped_postgres(pg_report["skipped_instances"])))
         try:

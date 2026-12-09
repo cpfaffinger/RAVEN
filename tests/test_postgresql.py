@@ -65,7 +65,7 @@ class DiscoveryTests(unittest.TestCase):
                 raise outcome
             return [["17.1"]] if "version" in sql else [[""]]
 
-        with mock.patch.object(backup_job, "POSTGRES_SOCKET_DIR", Path(tempfile.gettempdir()) / "no-such-socket-dir"), \
+        with mock.patch.object(backup_job, "local_postgres_sockets", return_value=[]), \
                 mock.patch.object(backup_job, "docker_postgres_containers", return_value=containers), \
                 mock.patch.object(backup_job, "docker_container_runs_postgres", side_effect=lambda c: c in servers), \
                 mock.patch.object(backup_job, "run", return_value=completed()), \
@@ -100,6 +100,169 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIn("/proc/", run.call_args.args[0][-1])
         with mock.patch.object(backup_job, "run", return_value=completed(0)):
             self.assertTrue(backup_job.docker_container_runs_postgres("db"))
+
+
+class PortDiscoveryTests(unittest.TestCase):
+    """A server is reached wherever it listens, not only on 5432 at the default socket."""
+
+    def discover(self, *, local=(), containers=None, refuse=()):
+        """Run the discovery against fake containers: name -> (probe output, environment lines)."""
+        containers = containers or {}
+        asked: list[dict] = []
+
+        def fake_run(args, **kwargs):
+            if args[:2] == ["/usr/bin/docker", "inspect"]:
+                return completed(stdout=containers[args[-1]][1])
+            if args[-1] == backup_job.POSTGRES_DOCKER_PROBE:
+                return completed(stdout=containers[args[2]][0])
+            return completed()
+
+        def fake_query(instance, sql, database="postgres"):
+            asked.append(instance)
+            if instance["endpoint"] in refuse:
+                error = RuntimeError("Befehl fehlgeschlagen (2): docker exec ...")
+                error.stderr = "psql: error: connection to server failed\nIs the server running locally?"
+                raise error
+            return [["18.1"]] if "version" in sql else [["/var/lib/postgresql/data"]]
+
+        with mock.patch.object(backup_job, "local_postgres_sockets", return_value=list(local)), \
+                mock.patch.object(backup_job, "Path", side_effect=lambda p: mock.Mock(exists=lambda: True)), \
+                mock.patch.object(backup_job.pwd, "getpwnam", create=True, return_value=object()), \
+                mock.patch.object(backup_job, "docker_postgres_containers", return_value=list(containers)), \
+                mock.patch.object(backup_job, "docker_container_runs_postgres", return_value=True), \
+                mock.patch.object(backup_job, "docker_host_path", return_value=None), \
+                mock.patch.object(backup_job, "run", fake_run), \
+                mock.patch.object(backup_job, "postgres_query", fake_query):
+            instances, skipped = backup_job.postgres_instances()
+        return instances, skipped
+
+    def test_container_on_a_non_default_port_is_reached_through_its_socket(self):
+        probe = "socket /var/run/postgresql/.s.PGSQL.33026\ncmdline postgres -c port=33026 \n"
+        instances, skipped = self.discover(containers={"mailrelay-db": (probe, "PG_MAJOR=18\n")})
+        self.assertEqual(skipped, [])
+        [instance] = instances
+        # One server keeps the plain name, so backup paths and history stay where they were.
+        self.assertEqual(instance["name"], "docker_mailrelay-db")
+        self.assertEqual(instance["label"], "Docker-Container mailrelay-db")
+        self.assertEqual(instance["version"], "18.1")
+        command = backup_job.postgres_command(instance, "pg_dump", "--no-password")
+        self.assertEqual(command[:5], ["/usr/bin/docker", "exec", "-e", "PGPORT=33026", "mailrelay-db"])
+        self.assertEqual(command[-2:], ["pg_dump", "--no-password"])
+
+    def test_a_port_the_container_sets_itself_is_left_alone(self):
+        probe = "socket /var/run/postgresql/.s.PGSQL.33026\nsocket /run/postgresql/.s.PGSQL.33026\n"
+        env = "PG_MAJOR=18\nPGPORT=33026\nPOSTGRES_PASSWORD=s3cret\n"
+        instances, _skipped = self.discover(containers={"mailrelay-db": (probe, env)})
+        [instance] = instances
+        self.assertEqual(instance["env"], {})
+        command = backup_job.postgres_command(instance, "psql")
+        self.assertEqual(command[:3], ["/usr/bin/docker", "exec", "mailrelay-db"])
+        self.assertNotIn("s3cret", " ".join(command))
+
+    def test_two_local_clusters_are_two_instances(self):
+        sockets = ["/var/run/postgresql/.s.PGSQL.5432", "/var/run/postgresql/.s.PGSQL.5433",
+                   "/run/postgresql/.s.PGSQL.5432"]
+        instances, _skipped = self.discover(local=sockets)
+        self.assertEqual([item["name"] for item in instances], ["local", "local_5433"])
+        self.assertEqual([item["label"] for item in instances],
+                         ["lokaler Cluster Port 5432", "lokaler Cluster Port 5433"])
+        default, second = (backup_job.postgres_command(item, "psql") for item in instances)
+        self.assertEqual(default, [instances[0]["runuser"], "-u", "postgres", "--", "psql"])
+        self.assertEqual(second[4:], ["/usr/bin/env", "PGPORT=5433", "psql"])
+
+    def test_two_sockets_in_one_container_are_two_servers(self):
+        probe = "socket /var/run/postgresql/.s.PGSQL.5432\nsocket /tmp/.s.PGSQL.6543\n"
+        instances, _skipped = self.discover(containers={"multi": (probe, "PGDATA=/data\n")})
+        self.assertEqual([item["name"] for item in instances], ["docker_multi", "docker_multi_6543"])
+        self.assertEqual(instances[1]["env"], {"PGPORT": "6543", "PGHOST": "/tmp"})
+
+    def test_a_single_local_cluster_keeps_its_name_on_any_port(self):
+        instances, _skipped = self.discover(local=["/var/run/postgresql/.s.PGSQL.5433"])
+        [instance] = instances
+        self.assertEqual((instance["name"], instance["label"]), ("local", "lokaler Cluster"))
+        self.assertEqual(instance["env"], {"PGPORT": "5433"})
+
+    def test_without_a_socket_the_server_is_asked_over_tcp_at_its_port(self):
+        probe = "cmdline postgres -c listen_addresses=127.0.0.1 -c port=33026 \n"
+        instances, _skipped = self.discover(containers={"db": (probe, "PG_MAJOR=18\nPOSTGRES_PASSWORD=s3cret\n")})
+        [instance] = instances
+        self.assertEqual(instance["env"], {"PGHOST": "127.0.0.1", "PGPORT": "33026"})
+        self.assertTrue(instance["endpoint"].startswith("TCP 127.0.0.1:33026"))
+        self.assertNotIn("s3cret", repr(instance))
+
+    def test_postmaster_pid_names_the_port_when_the_command_line_does_not(self):
+        probe = "pidport 6000\ncmdline /usr/lib/postgresql/17/bin/postgres -D /data -c config_file=/etc/pg.conf \n"
+        instances, _skipped = self.discover(containers={"db": (probe, "PG_MAJOR=17\n")})
+        self.assertEqual(instances[0]["env"], {"PGHOST": "127.0.0.1", "PGPORT": "6000"})
+
+    def test_the_skip_reason_names_what_was_tried(self):
+        probe = "socket /var/run/postgresql/.s.PGSQL.33026\n"
+        endpoint = "Socket /var/run/postgresql/.s.PGSQL.33026"
+        instances, skipped = self.discover(containers={"db": (probe, "PG_MAJOR=18\n")}, refuse={endpoint})
+        self.assertEqual(instances, [])
+        self.assertEqual(skipped, [{
+            "instance": "Docker-Container db",
+            "reason": f"Is the server running locally? (versucht: {endpoint})",
+        }])
+
+    def test_ports_are_read_from_every_spelling_of_the_command_line(self):
+        cases = {
+            "postgres -c port=33026": "33026",
+            "postgres -p 5433 -D /data": "5433",
+            "postgres -p5434": "5434",
+            "postgres --port=5435": "5435",
+            "/usr/lib/postgresql/16/bin/postgres -D /var/lib/postgresql/16/main": None,
+            "postgres -c listen_addresses=* -c shared_buffers=1GB": None,
+        }
+        for cmdline, port in cases.items():
+            self.assertEqual(backup_job.postgres_port_from_cmdline(cmdline), port, cmdline)
+
+    def test_lock_files_next_to_sockets_are_not_servers(self):
+        self.assertEqual(
+            backup_job.postgres_socket_ports(["/tmp/.s.PGSQL.5432.lock", "/tmp/.s.PGSQL.5432"]),
+            [("5432", "/tmp")],
+        )
+
+    def test_container_environment_keeps_no_secret_values(self):
+        listing = "PGPORT=33026\nPOSTGRES_PASSWORD=s3cret\nPOSTGRES_PASSWORD_FILE=\nAPI_KEY=abc\nPATH=/bin\n"
+        with mock.patch.object(backup_job, "run", return_value=completed(stdout=listing)):
+            env = backup_job.docker_container_env("db")
+        self.assertEqual(env, {
+            "PGPORT": "33026", "POSTGRES_PASSWORD": "***", "POSTGRES_PASSWORD_FILE": "", "API_KEY": "***",
+            "PATH": "/bin",
+        })
+
+
+@unittest.skipUnless(shutil.which("sh"), "sh is required")
+class DockerWrapperTests(unittest.TestCase):
+    """The password is read inside the container and handed to the client by environment only."""
+
+    def wrapped_env(self, environment):
+        result = subprocess.run(
+            ["sh", "-c", backup_job.POSTGRES_DOCKER_WRAPPER, "env"],
+            env={"PATH": "/usr/bin:/bin", **environment}, capture_output=True, text=True, check=True,
+        )
+        return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+    def test_password_comes_from_the_container_environment(self):
+        env = self.wrapped_env({"POSTGRES_USER": "app", "POSTGRES_PASSWORD": "s3cret"})
+        self.assertEqual((env["PGUSER"], env["PGPASSWORD"]), ("app", "s3cret"))
+
+    def test_password_file_wins_over_the_variable(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as handle:
+            handle.write("from-file\n")
+        try:
+            env = self.wrapped_env({"POSTGRES_PASSWORD_FILE": handle.name, "POSTGRES_PASSWORD": "other"})
+        finally:
+            Path(handle.name).unlink()
+        self.assertEqual((env["PGUSER"], env["PGPASSWORD"]), ("postgres", "from-file"))
+
+    def test_a_password_the_container_sets_itself_stays(self):
+        env = self.wrapped_env({"PGPASSWORD": "own", "POSTGRES_PASSWORD": "other"})
+        self.assertEqual(env["PGPASSWORD"], "own")
+
+    def test_no_password_leaves_pgpassword_unset(self):
+        self.assertNotIn("PGPASSWORD", self.wrapped_env({}))
 
 
 class DataDirectoryTests(unittest.TestCase):

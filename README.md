@@ -9,8 +9,8 @@ RAVEN verbindet ein TLS-geschütztes Verwaltungsportal mit einem schlanken Pytho
 - Policy-basierte Sicherung von Dateisystempfaden als Current Sync oder persistentes `tar.zst`
 - zentral gepflegte Wunschzeit und Backup-Intervall je Policy, die der Agent bei jedem Abruf live übernimmt
 - je Policy einstellbar, bei welchen Backup-Ereignissen eine Mail entsteht, und je Checker-Lauf, bei welchen Prüfergebnissen
-- MariaDB-Dumps einschließlich optionaler Benutzer und Rechte
-- PostgreSQL-Dumps lokaler Cluster und automatisch erkannter Docker-Container einschließlich Rollen
+- MariaDB-Dumps lokal und automatisch erkannter MariaDB-/MySQL-Container einschließlich optionaler Benutzer und Rechte
+- PostgreSQL-Dumps lokaler Cluster und automatisch erkannter Docker-Container einschließlich Rollen, auf jedem Port und Socket
 - zentrales Scheduling mit zufälligem Startversatz, Laufstatus, Protokolle, Rotation und Speicherwarnungen
 - Erkennung unveränderter Sicherungen über SHA-256-Prüfsummen statt über die Byte-Größe
 - Backup Explorer für Verzeichnisse, Zstandard-Archive und einzelne Downloads
@@ -330,8 +330,15 @@ Jede Policy kann zusätzlich die Crontab von root sichern (`crontab -u root -l`,
 
 Policies sichern neben MariaDB auch PostgreSQL, getrennt nach **Datenbanken** und **Rollen und Rechte**; beides ist für bestehende Policies aktiv. Der Agent sucht bei jedem Lauf selbst nach Instanzen:
 
-- einen lokalen Cluster, wenn ein Socket unter `/var/run/postgresql` liegt; Zugriff per `runuser -u postgres` über Peer-Authentifizierung
+- lokale Cluster: jeder Socket `.s.PGSQL.<port>` unter `/var/run/postgresql`, `/run/postgresql` oder `/tmp` ist ein Server; Zugriff per `runuser -u postgres` über Peer-Authentifizierung, bei einem anderen Port als 5432 mit `PGPORT` (unter Debian wählt `pg_wrapper` damit auch die passende Version)
 - laufende Docker-Container, deren Image ein PostgreSQL-Server ist (Umgebung mit `PGDATA`, `PG_MAJOR` oder `PG_VERSION`, also auch PostGIS oder TimescaleDB) und in denen tatsächlich ein `postgres`-Prozess läuft; Zugriff per `docker exec` als der im Container gesetzte `POSTGRES_USER`. Hilfscontainer auf Basis des Server-Images, etwa für pgbackrest, die nur einen Server in einem anderen Container ansprechen, werden ignoriert
+
+Port und Socket ermittelt der Agent selbst, kein Host braucht dafür eine Einstellung:
+
+- Im Container listet er die Sockets in denselben drei Verzeichnissen sowie im Socket-Verzeichnis aus `$PGDATA/postmaster.pid`; der Port steht im Dateinamen. Er wird als `PGPORT` übergeben (`docker exec -e PGPORT=33026 …`), ein anderes Verzeichnis als `PGHOST`. Setzt der Container `PGPORT` oder `PGHOST` selbst und führen sie zum gefundenen Socket, bleibt es dabei.
+- Jeder Socket ist ein eigener Server. Der einzige Server bzw. der auf Port 5432 behält seinen bisherigen Namen (`local`, `docker_<container>`), jeder weitere bekommt den Port angehängt (`local_5433`, `docker_<container>_6543`). Pfade und Verlauf eines Hosts mit einem Server ändern sich also nicht.
+- Hat ein Container keinen Unix-Socket, fragt der Agent über TCP `127.0.0.1` an dem Port, den der Server-Prozess nennt (`-c port=…`, `-p …`, `--port=…` in `/proc/<pid>/cmdline`, sonst `postmaster.pid`, sonst 5432). Das Passwort liest erst die Shell im Container aus `POSTGRES_PASSWORD` oder der Datei aus `POSTGRES_PASSWORD_FILE` und reicht es als `PGPASSWORD` an `psql`/`pg_dump` weiter; es steht auf keiner Befehlszeile, in keinem Log und keiner Mail, und der Agent liest auch beim `docker inspect` keine Werte von Variablen, die nach Passwort oder Schlüssel aussehen.
+- Scheitert die Verbindung, nennt der Grund im Bericht und in der Warnmail, was versucht wurde, etwa `(versucht: Socket /var/run/postgresql/.s.PGSQL.33026)` oder `(versucht: TCP 127.0.0.1:5432 (kein Unix-Socket in …))`. `manifest.json` hält den Weg je Instanz unter `connection` fest.
 
 Je Instanz entstehen `postgresql/<instanz>/globals.sql.zst` (`pg_dumpall --globals-only`) und für jede Datenbank `postgresql/<instanz>/databases/<name>.sql.zst` (`pg_dump`, Klartext-SQL). `pg_dump` liest aus einem Snapshot und ist damit auch bei laufendem Server konsistent. Eine Policy nennt dabei nie einen Container oder eine Datenbank, jeder Host ermittelt seine Instanzen selbst; Server ohne PostgreSQL bleiben unberührt. Ist ein laufender Server nicht erreichbar (zum Beispiel Passwortanmeldung abgelehnt), wird er ausgelassen: Dateien und übrige Datenbanken werden trotzdem gesichert, der Lauf steht als Warnung im Agentenlog und im Bericht (`postgresql.skipped_instances`), und mit „Mail bei Fehler“ geht eine Warnmail raus.
 
@@ -354,6 +361,32 @@ zstd -dc databases/app.sql.zst | psql -U postgres -d zieldatenbank
 ```
 
 Für TimescaleDB vor dem Einspielen `SELECT timescaledb_pre_restore();` und danach `SELECT timescaledb_post_restore();` in der Zieldatenbank ausführen.
+
+Läuft der Zielserver nicht auf Port 5432 am Standard-Socket, Port und gegebenenfalls Socket-Verzeichnis mitgeben, wie es auch der Kopf von `restore.sh` beschreibt:
+
+```sh
+PSQL="docker exec -i -e PGPORT=33026 <container> psql -U postgres" sh restore.sh
+PSQL="runuser -u postgres -- psql -p 5433" sh restore.sh          # zweiter lokaler Cluster
+```
+
+## MariaDB und MySQL in Docker
+
+Die Schalter **MariaDB-Datenbanken** und **MariaDB-Benutzer und Rechte** einer Policy gelten auch für MariaDB- und MySQL-Server in Containern, unabhängig davon, ob der Host selbst eine MariaDB hat. Ein Container zählt, wenn seine Umgebung Variablen mit `MARIADB_` oder `MYSQL_` trägt, in ihm ein `mariadbd`- oder `mysqld`-Prozess läuft und er `mariadb-dump` oder `mysqldump` mitbringt. Anwendungscontainer, die nur `MYSQL_HOST` und Co. setzen, und reine Werkzeug-Images werden ignoriert.
+
+- Verbindung: der Socket aus den Startoptionen des Servers bzw. seiner Konfiguration (`--socket=…`, per `my_print_defaults`), sonst `/run/mysqld/mysqld.sock`, `/var/run/mysqld/mysqld.sock` oder `/var/lib/mysql/mysql.sock`; ohne Socket TCP `127.0.0.1` an dem Port aus `--port=…`, sonst 3306.
+- Anmeldung als `root`: das Passwort liest die Shell im Container aus `MARIADB_ROOT_PASSWORD`, `MYSQL_ROOT_PASSWORD` oder der Datei aus `MARIADB_ROOT_PASSWORD_FILE`/`MYSQL_ROOT_PASSWORD_FILE` und reicht es als `MYSQL_PWD` an den Client – nie auf einer Befehlszeile, nie im Log. Ohne Passwort versucht der Client die Socket-Anmeldung (`unix_socket`), die neuere MariaDB-Images für root erlauben.
+- Format und Schalter sind dieselben wie bei der lokalen MariaDB, abgelegt unter `mariadb/docker_<container>/`: `system/users-and-grants.sql.zst` sowie je Datenbank `<name>/schema.sql.zst` und `<name>/data.sql.zst` bzw. `<name>/tables/` beim Tabellen-Fallback. Die lokale MariaDB bleibt unter `database/`. Benutzer und Rechte exportiert nur `mariadb-dump --system=users`; bei MySQL entfallen sie mit einem Hinweis im Bericht (`users_skipped_reason`).
+- Bericht: Die Summen unter `mariadb` und die Klassifizierungen zählen Host und Container zusammen, `mariadb.instances` führt jeden Container mit Version und Verbindung. Ein Server, der die Anmeldung verweigert (etwa bei `MARIADB_RANDOM_ROOT_PASSWORD` ohne Passwort im Container), wird wie bei PostgreSQL ausgelassen und mit Grund und versuchtem Weg unter `mariadb.skipped_instances`, im Agentenlog und in der Warnmail genannt; Dateien und übrige Datenbanken werden trotzdem gesichert.
+
+Wiederherstellen in einen Container, Schema vor Daten:
+
+```sh
+docker exec -i <container> sh -c 'export MYSQL_PWD="$MARIADB_ROOT_PASSWORD"; exec mariadb -uroot -e "CREATE DATABASE \`zieldatenbank\`"'
+zstd -dc schema.sql.zst | docker exec -i <container> sh -c 'export MYSQL_PWD="$MARIADB_ROOT_PASSWORD"; exec mariadb -uroot zieldatenbank'
+zstd -dc data.sql.zst   | docker exec -i <container> sh -c 'export MYSQL_PWD="$MARIADB_ROOT_PASSWORD"; exec mariadb -uroot zieldatenbank'
+```
+
+Bei MySQL-Images `mysql` statt `mariadb` und `MYSQL_ROOT_PASSWORD` verwenden.
 
 ## Veränderung erkennen
 
