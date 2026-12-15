@@ -24,6 +24,23 @@ def command_exists(command):
     ).returncode == 0
 
 
+MARIADB_SERVER_PROGRAMS = ("/usr/sbin/mariadbd", "/usr/sbin/mysqld", "/usr/libexec/mysqld")
+
+
+def local_mariadb_server():
+    """Name the program of a MariaDB/MySQL server installed on the host itself, or None.
+
+    Servers in containers do not count: they are dumped with their own programs.
+    """
+    return next((program for program in MARIADB_SERVER_PROGRAMS if pathlib.Path(program).exists()), None)
+
+
+def mariadb_client_present():
+    return (command_exists("mariadb") or command_exists("mysql")) and (
+        command_exists("mariadb-dump") or command_exists("mysqldump")
+    )
+
+
 def os_release():
     values = {}
     path = pathlib.Path("/etc/os-release")
@@ -72,6 +89,12 @@ def ensure_backup_dependencies():
         ).returncode == 0
     if system_python.is_file() and not toml_available:
         missing_packages.add("python3-tomli")
+    # Only a host that runs MariaDB itself needs its client, and then the one of
+    # the sources the server came from. mariadb-client pulls no server; no
+    # repository is added. Next to a MySQL server it would replace MySQL's
+    # client, so it is left to the operator there.
+    mariadb_server = local_mariadb_server()
+    mariadb_client_package = mariadb_server == "/usr/sbin/mariadbd" and not mariadb_client_present()
 
     if missing_packages:
         if not pathlib.Path("/usr/bin/apt-get").is_file():
@@ -94,6 +117,30 @@ def ensure_backup_dependencies():
             )
         except subprocess.CalledProcessError as exc:
             fail(f"Paketinstallation fehlgeschlagen (apt-get Status {exc.returncode})")
+    if mariadb_client_package:
+        print("Lokale MariaDB ohne Client gefunden; installiere nur mariadb-client", flush=True)
+        environment = os.environ.copy()
+        environment["DEBIAN_FRONTEND"] = "noninteractive"
+        environment["APT_LISTCHANGES_FRONTEND"] = "none"
+        try:
+            if not missing_packages:
+                subprocess.run(
+                    ["/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=180", "-q", "update"],
+                    env=environment,
+                    check=True,
+                )
+            # --no-remove: rather fail than let apt take anything away for it.
+            subprocess.run(
+                ["/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=180", "-y", "--no-install-recommends", "--no-remove",
+                 "install", "mariadb-client"],
+                env=environment,
+                check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            fail(f"Installation von mariadb-client fehlgeschlagen (apt-get Status {exc.returncode})")
+    if mariadb_server and not mariadb_client_present():
+        fail(f"lokaler MariaDB/MySQL-Server ({mariadb_server}) ohne mariadb/mysql und mariadb-dump/mysqldump; "
+             "Client-Paket ohne Server installieren und Onboarding wiederholen")
 
     missing_commands = [command for command in packages_by_command if not command_exists(command)]
     toml_import = subprocess.run(
@@ -227,7 +274,7 @@ payload = json.dumps(
     {
         "public_key": public_key,
         "source_hostname": socket.getfqdn(),
-        "has_mariadb": bool(subprocess.run(["/bin/sh", "-c", "command -v mariadb >/dev/null && command -v mariadb-dump >/dev/null"]).returncode == 0),
+        "has_mariadb": local_mariadb_server() is not None,
     }
 ).encode("utf-8")
 request = urllib.request.Request(

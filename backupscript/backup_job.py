@@ -16,6 +16,7 @@ import os
 import pwd
 import re
 import shlex
+import shutil
 import signal
 import smtplib
 import socket
@@ -372,6 +373,7 @@ def command_exists(command: str) -> bool:
 
 
 # The MariaDB of the host itself, reached on its socket as root through unix_socket authentication.
+# Preflight puts in the client and dump programs it finds on the host.
 LOCAL_MARIADB: dict[str, Any] = {
     "name": "local",
     "kind": "local",
@@ -381,6 +383,64 @@ LOCAL_MARIADB: dict[str, Any] = {
     "connection": ["--protocol=socket"],
     "flavor": "mariadb",
 }
+# A server installed on the host leaves its program here even while it is
+# stopped, so a stopped server fails the run instead of being left out.
+MARIADB_SERVER_PROGRAMS = ("/usr/sbin/mariadbd", "/usr/sbin/mysqld", "/usr/libexec/mysqld")
+MARIADB_SERVER_PROCESSES = {"mariadbd", "mysqld"}
+# MariaDB's own names first; mysql and mysqldump are the drop-ins of MySQL
+# hosts and of MariaDB's compatibility links.
+MARIADB_CLIENT_PROGRAMS = ("mariadb", "mysql")
+MARIADB_DUMP_PROGRAMS = ("mariadb-dump", "mysqldump")
+AGENT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def host_runs_mariadb(proc: Path = Path("/proc")) -> bool:
+    """Tell whether a mariadbd or mysqld of the host itself runs, not one of a container.
+
+    Container processes are visible in the host's /proc as well; they live in
+    a mount namespace of their own. Where namespaces cannot be read every
+    server process counts as the host's.
+    """
+    try:
+        own_namespace: str | None = os.readlink(proc / "self" / "ns" / "mnt")
+    except OSError:
+        own_namespace = None
+    for comm in proc.glob("[0-9]*/comm"):
+        try:
+            if comm.read_text(encoding="utf-8", errors="replace").strip() not in MARIADB_SERVER_PROCESSES:
+                continue
+            if own_namespace is None or os.readlink(comm.parent / "ns" / "mnt") == own_namespace:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def local_mariadb_server() -> str | None:
+    """Name what shows a MariaDB or MySQL server on the host itself, or None without one.
+
+    The host is asked on every run rather than trusting what onboarding saw:
+    a server removed later is no longer backed up and fails nothing, one
+    installed later is backed up from its first run. Servers in containers
+    are found separately and dumped with their own programs.
+    """
+    for program in MARIADB_SERVER_PROGRAMS:
+        if Path(program).exists():
+            return program
+    return "laufender Serverprozess" if host_runs_mariadb() else None
+
+
+def local_mariadb_tools() -> tuple[str | None, str | None]:
+    """Find the client and dump programs for the host's own server, MariaDB's names before MySQL's."""
+    def first(names: tuple[str, ...]) -> str | None:
+        return next((found for found in (shutil.which(name, path=AGENT_PATH) for name in names) if found), None)
+    return first(MARIADB_CLIENT_PROGRAMS), first(MARIADB_DUMP_PROGRAMS)
+
+
+def mariadb_dump_flavor(dump: str) -> str:
+    """Tell MariaDB's dump program from MySQL's: only MariaDB's can export users and grants."""
+    proc = run([dump, "--version"], capture=True, timeout=30, check=False)
+    return "mariadb" if "mariadb" in (proc.stdout + proc.stderr).lower() else "mysql"
 # The root password of a container stays in the container: it is read there
 # from MARIADB_ROOT_PASSWORD or MYSQL_ROOT_PASSWORD, or the file a *_FILE
 # variable names, and handed to the client as MYSQL_PWD. It never appears on a
@@ -424,10 +484,18 @@ def mariadb_query(
 
 def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
     backup = cfg["backup"]
-    legacy_mariadb_enabled = bool(backup.get("mariadb_enabled", True))
-    mariadb_databases_enabled = bool(backup.get("mariadb_databases_enabled", legacy_mariadb_enabled))
-    mariadb_users_enabled = bool(backup.get("mariadb_users_enabled", legacy_mariadb_enabled))
+    mariadb_policy_databases, mariadb_policy_users = mariadb_policy_flags(backup)
+    # Whether the host runs a MariaDB of its own is asked now, not taken from
+    # onboarding; the backup of the local server below follows this answer.
+    local_server = local_mariadb_server() if mariadb_policy_databases or mariadb_policy_users else None
+    mariadb_databases_enabled = local_server is not None and mariadb_policy_databases
+    mariadb_users_enabled = local_server is not None and mariadb_policy_users
     mariadb_enabled = mariadb_databases_enabled or mariadb_users_enabled
+    backup["mariadb_databases_enabled"] = mariadb_databases_enabled
+    backup["mariadb_users_enabled"] = mariadb_users_enabled
+    backup["mariadb_enabled"] = mariadb_enabled
+    if not local_server and backup.get("mariadb_available") and (mariadb_policy_databases or mariadb_policy_users):
+        LOG.info("Keine lokale MariaDB mehr auf dem Host; nur Container werden nach MariaDB durchsucht")
     postgresql_enabled = bool(backup.get("postgresql_databases_enabled", False)) or bool(
         backup.get("postgresql_roles_enabled", False)
     )
@@ -435,11 +503,18 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
     configured_exclude_patterns(cfg)
     if any(item["mode"] == "tar" for item in configured_backup_paths(cfg)):
         required.append("tar")
-    if mariadb_enabled:
-        required.extend(["mariadb", "mariadb-dump"])
     missing = [name for name in required if not command_exists(name)]
     if missing:
         raise RuntimeError("fehlende Programme: " + ", ".join(missing))
+    if mariadb_enabled:
+        client, dump = local_mariadb_tools()
+        if not client or not dump:
+            absent = [names for names, found in (("mariadb/mysql", client), ("mariadb-dump/mysqldump", dump)) if not found]
+            raise RuntimeError(
+                f"lokaler MariaDB-Server vorhanden ({local_server}), aber es fehlen {', '.join(absent)}; "
+                "nur den Client nachinstallieren: apt-get install --no-install-recommends --no-remove mariadb-client"
+            )
+        LOCAL_MARIADB.update(client=client, dump=dump, flavor="mariadb")
 
     actual_source = socket.getfqdn()
     expected_source = str(backup["expected_source_hostname"])
@@ -477,7 +552,10 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
     version = mariadb_query("SELECT VERSION()") if mariadb_enabled else [["deaktiviert"]]
     if mariadb_enabled and not version:
         raise RuntimeError("lokale MariaDB ist nicht per Unix-Socket erreichbar")
-    mariadb_policy_databases, mariadb_policy_users = mariadb_policy_flags(backup)
+    if mariadb_enabled and not (
+        "mariadb" in version[0][0].lower() and mariadb_dump_flavor(LOCAL_MARIADB["dump"]) == "mariadb"
+    ):
+        LOCAL_MARIADB["flavor"] = "mysql"
     mariadb_containers, mariadb_skipped = (
         docker_mariadb_instances() if mariadb_policy_databases or mariadb_policy_users else ([], [])
     )
@@ -752,7 +830,7 @@ def poll_portal(cfg: dict[str, Any], config_path: str) -> dict[str, Any]:
             "hostname": socket.getfqdn(),
             "time": datetime.now(timezone.utc).isoformat(),
             "config_version": int(cfg["backup"].get("config_version", 0)),
-            "mariadb_available": bool(cfg["backup"].get("mariadb_available", False)),
+            "mariadb_available": local_mariadb_server() is not None,
             "script_sha256": script_digest(),
         },
     )

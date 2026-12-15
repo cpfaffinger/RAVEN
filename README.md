@@ -369,6 +369,12 @@ PSQL="docker exec -i -e PGPORT=33026 <container> psql -U postgres" sh restore.sh
 PSQL="runuser -u postgres -- psql -p 5433" sh restore.sh          # zweiter lokaler Cluster
 ```
 
+## Lokale MariaDB
+
+Ob der Host selbst einen MariaDB-/MySQL-Server hat, prüft der Agent bei jedem Lauf und bei jedem Poll neu, wie bei PostgreSQL: Er zählt, wenn `/usr/sbin/mariadbd`, `/usr/sbin/mysqld` oder `/usr/libexec/mysqld` installiert ist oder ein `mariadbd`/`mysqld` im Mount-Namespace des Hosts läuft (Container-Prozesse zählen nicht). Ein installierter, aber gestoppter Server lässt den Lauf weiterhin fehlschlagen; ein deinstallierter wird nicht mehr gesichert, ohne dass der Lauf scheitert, und eine später installierte MariaDB wird ab dem nächsten Lauf mitgesichert. Das Portal übernimmt das Ergebnis aus dem Poll.
+
+Nur für einen solchen Server braucht der Host Client-Programme: `mariadb` und `mariadb-dump`, ersatzweise `mysql` und `mysqldump`. Benutzer und Rechte exportiert nur MariaDBs eigenes Dump-Programm (`--system=users`); mit MySQLs `mysqldump` entfallen sie wie bei MySQL-Containern. Die Server-Pakete bringen den Client mit. Fehlt er bei einer lokalen MariaDB, installiert das Onboarding nur `mariadb-client` mit `--no-install-recommends --no-remove` aus den bereits eingerichteten Paketquellen – kein Server, kein zusätzliches Repository. Neben einem MySQL-Server installiert es nichts, weil `mariadb-client` dort den MySQL-Client ersetzen würde. Container und PostgreSQL brauchen auf dem Host keine Datenbankprogramme.
+
 ## MariaDB und MySQL in Docker
 
 Die Schalter **MariaDB-Datenbanken** und **MariaDB-Benutzer und Rechte** einer Policy gelten auch für MariaDB- und MySQL-Server in Containern, unabhängig davon, ob der Host selbst eine MariaDB hat. Ein Container zählt, wenn seine Umgebung Variablen mit `MARIADB_` oder `MYSQL_` trägt, in ihm ein `mariadbd`- oder `mysqld`-Prozess läuft und er `mariadb-dump` oder `mysqldump` mitbringt. Anwendungscontainer, die nur `MYSQL_HOST` und Co. setzen, und reine Werkzeug-Images werden ignoriert.
