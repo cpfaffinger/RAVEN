@@ -3,36 +3,82 @@
 
 from __future__ import annotations
 
-import argparse
-import base64
 import fcntl
-import fnmatch
-import hashlib
-import html
-import io
-import json
-import logging
 import os
-import pwd
-import re
-import shlex
-import shutil
-import signal
-import smtplib
-import socket
-import subprocess
 import sys
-import tarfile
-import tempfile
 import time
-import traceback
-import urllib.request
-import uuid
-from datetime import datetime, timedelta, timezone
-from email.message import EmailMessage
-from pathlib import Path
-from typing import Any
-from urllib.parse import quote
+
+
+def leave_if_busy(argv: list[str]) -> None:
+    """End a --poll call at once while a run of this host holds the lock.
+
+    Cron starts the agent every minute. Loaded in full it peaks near 25 MB,
+    a bare interpreter near 10 MB; on a 128 MB host a run that already
+    competes for memory got the OOM killer from these calls. So the lock is
+    probed before anything heavy is imported. Without Python's own TOML
+    reader, or with anything unclear, the normal start decides.
+    """
+    if "--poll" not in argv:
+        return
+    config = "/root/backup-job.toml"
+    for index, argument in enumerate(argv):
+        if argument == "--config" and index + 1 < len(argv):
+            config = argv[index + 1]
+        elif argument.startswith("--config="):
+            config = argument.split("=", 1)[1]
+    try:
+        import tomllib as light_toml
+        with open(config, "rb") as handle:
+            settings = light_toml.load(handle)
+        lock_path = str(settings["backup"].get("local_lock_path", "/run/raven-backup-agent.lock"))
+        logging_settings = settings.get("logging", {})
+        descriptor = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC)
+    except Exception:
+        return
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if logging_settings.get("local_enabled", True) and str(
+            logging_settings.get("level", "INFO")
+        ).upper() in {"DEBUG", "INFO"}:
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            print(f"{stamp} INFO Backup-Agent ist bereits aktiv; dieser Aufruf wird uebersprungen", flush=True)
+        os._exit(0)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
+if __name__ == "__main__":
+    leave_if_busy(sys.argv)
+
+import argparse  # noqa: E402 - only after the lock probe above
+import base64  # noqa: E402
+import fnmatch  # noqa: E402
+import hashlib  # noqa: E402
+import html  # noqa: E402
+import io  # noqa: E402
+import json  # noqa: E402
+import logging  # noqa: E402
+import pwd  # noqa: E402
+import re  # noqa: E402
+import shlex  # noqa: E402
+import shutil  # noqa: E402
+import signal  # noqa: E402
+import smtplib  # noqa: E402
+import socket  # noqa: E402
+import subprocess  # noqa: E402
+import tarfile  # noqa: E402
+import tempfile  # noqa: E402
+import traceback  # noqa: E402
+import urllib.request  # noqa: E402
+import uuid  # noqa: E402
+from datetime import datetime, timedelta, timezone  # noqa: E402
+from email.message import EmailMessage  # noqa: E402
+from pathlib import Path  # noqa: E402
+from typing import Any  # noqa: E402
+from urllib.parse import quote  # noqa: E402
 
 try:
     import tomllib
