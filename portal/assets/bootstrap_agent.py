@@ -70,6 +70,7 @@ def ensure_backup_dependencies():
         "tar": "tar",
         "du": "coreutils",
         "crontab": "cron",
+        "flock": "util-linux",
     }
     missing_packages = {
         package for command, package in packages_by_command.items() if not command_exists(command)

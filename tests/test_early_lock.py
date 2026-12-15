@@ -77,5 +77,18 @@ class LeaveIfBusyTests(unittest.TestCase):
         leave.assert_not_called()
 
 
+class CronLineTests(unittest.TestCase):
+    def test_cron_starts_no_second_agent_while_one_runs(self):
+        from portal_harness import portal_routes_agent_api
+
+        line = portal_routes_agent_api.agent_cron_line("tunnel")
+        self.assertTrue(line.startswith(
+            "* * * * * /usr/bin/flock -n -o -E 0 /run/raven-backup-cron-tunnel.lock /usr/bin/python3 -u /root/backup "
+        ))
+        # The bootstrap drops earlier lines of this job by these two names.
+        self.assertIn("/root/backup", line)
+        self.assertIn("backup-job.toml --poll >> /var/log/raven-backup.log 2>&1", line)
+
+
 if __name__ == "__main__":
     unittest.main()

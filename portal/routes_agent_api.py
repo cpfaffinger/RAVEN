@@ -87,6 +87,20 @@ def validate_public_key(value: str) -> str:
     return "ssh-ed25519 " + match.group(1)
 
 
+def agent_cron_line(slug: str) -> str:
+    """Return the root crontab line that polls the portal every minute.
+
+    flock keeps cron from starting the agent at all while the previous call
+    still runs: loading the agent costs about 18 MB, flock about 1 MB, which
+    matters on hosts with 128 MB. The agent's own run lock stays the guard
+    of a run; -o keeps the cron lock out of the agent and its children.
+    """
+    return (
+        f"* * * * * /usr/bin/flock -n -o -E 0 /run/raven-backup-cron-{slug}.lock "
+        "/usr/bin/python3 -u /root/backup --config /root/backup-job.toml --poll >> /var/log/raven-backup.log 2>&1"
+    )
+
+
 def build_agent_config(client: sqlite3.Row, source_hostname: str, has_mariadb: bool, agent_token: str) -> str:
     onboarding = application_settings()
     smtp = smtp_configuration()
@@ -151,7 +165,7 @@ async def onboard_register(request: Request):
     alias = f"raven-backup-{client['slug']}"
     ssh_config = f"Host {alias}\n    HostName {settings['fqdn']}\n    Port {int(settings['backup_ssh_port'])}\n    User {client['username']}\n    IdentityFile /root/.ssh/raven_backup_{client['slug']}\n    IdentitiesOnly yes\n    Compression yes\n    BatchMode yes\n    StrictHostKeyChecking yes\n"
     backup_config = build_agent_config(client, source_hostname, has_mariadb, agent_token).encode("utf-8")
-    cron_line = "* * * * * /usr/bin/python3 -u /root/backup --config /root/backup-job.toml --poll >> /var/log/raven-backup.log 2>&1"
+    cron_line = agent_cron_line(client["slug"])
     audit(
         request,
         "client.onboard",
