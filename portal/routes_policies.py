@@ -214,7 +214,7 @@ def policy_detail(request: Request, policy_id: int):
         if not policy:
             raise HTTPException(404)
         copy_name = suggested_copy_name(connection, str(policy["name"]))
-    now = datetime.now().astimezone()
+    now = backup_schedule.local_time(datetime.now().astimezone())
     _current, following = backup_schedule.schedule_window(
         now, policy["schedule_hour"], policy["schedule_minute"], policy["interval_hours"]
     )

@@ -133,7 +133,7 @@ def client_schedule_state(
     """Return the live schedule of a client including its next due time."""
     hour, minute, interval_hours, offset = policy_schedule(connection, client["policy_id"])
     state = backup_schedule.schedule_state(
-        now or datetime.now().astimezone(),
+        now or backup_schedule.local_time(datetime.now().astimezone()),
         parsed_timestamp(client["last_success_at"]),
         hour,
         minute,
@@ -147,7 +147,7 @@ def client_schedule_state(
 
 
 def enqueue_due_schedules() -> None:
-    local_now = datetime.now().astimezone()
+    local_now = backup_schedule.local_time(datetime.now().astimezone())
     with db() as connection:
         # Short intervals produce one bookkeeping row per slot; drop the old ones
         # so the command history stays readable and bounded.

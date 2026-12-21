@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import re
 import sys
 import tempfile
@@ -9,7 +10,9 @@ import unittest
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -1069,11 +1072,8 @@ class EnqueueDueSchedulesTests(AgentTestCase):
         workers.enqueue_due_schedules()
         self.assertEqual(self.commands_in("queued", host), 1)
 
-    @unittest.expectedFailure
     def test_a_negative_start_offset_starts_the_host_before_the_wish_time(self):
-        # The policy form promises "± Minuten um die Wunschzeit". slot_plan only
-        # switches to the new slot at the wish time itself, so a negative jitter
-        # is lost and all those hosts start at the same moment.
+        # The policy form promises "± Minuten um die Wunschzeit".
         slot = datetime(2026, 10, 30, 12, 0).astimezone()
         previous_success = (slot - timedelta(hours=23)).isoformat()
         host, jitter = self.host_with_jitter(
@@ -1082,6 +1082,23 @@ class EnqueueDueSchedulesTests(AgentTestCase):
         self.freeze(slot + timedelta(minutes=jitter + 1))
         workers.enqueue_due_schedules()
         self.assertEqual(self.commands_in("queued", host), 1)
+
+    def test_the_night_the_clocks_go_back_gets_one_backup(self):
+        self.patch(workers.backup_schedule, "system_zone", return_value=ZoneInfo("Europe/Vienna"))
+        policy_id = self.add_policy("Nachts", schedule_hour=2)
+        self.execute("UPDATE clients SET policy_id=? WHERE id=?", policy_id, self.agent.id)
+        self.freeze(datetime(2026, 10, 25, 0, 1, tzinfo=timezone.utc))  # 02:01 summer time
+        workers.enqueue_due_schedules()
+        self.assertEqual(self.commands_in("queued"), 1)
+        self.execute("UPDATE backup_commands SET status='success'")
+        self.execute(
+            "UPDATE clients SET last_event='success',last_success_at=? WHERE id=?",
+            "2026-10-25T00:20:00+00:00", self.agent.id,
+        )
+        for hour in range(1, 20):
+            FrozenClock.current = datetime(2026, 10, 25, hour, 30, tzinfo=timezone.utc)
+            workers.enqueue_due_schedules()
+        self.assertEqual(self.count("backup_commands"), 1)
 
 
 class PolicyUpdateTests(AgentTestCase):

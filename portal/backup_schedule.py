@@ -14,8 +14,11 @@ Only intervals that keep the anchor stable are allowed: either a divisor of 24
 from __future__ import annotations
 
 import hashlib
-from datetime import date, datetime, time, timedelta
+import os
+from datetime import date, datetime, time, timedelta, timezone
+from functools import lru_cache
 from typing import Any
+from zoneinfo import ZoneInfo
 
 
 INTERVAL_CHOICES = (1, 2, 3, 4, 6, 8, 12, 24, 48, 72, 96, 120, 168)
@@ -58,6 +61,29 @@ def normalized_interval_hours(value: Any) -> int:
     return hours
 
 
+@lru_cache(maxsize=1)
+def system_zone() -> ZoneInfo | None:
+    """Return the zone of this machine, or None where it cannot be read."""
+    name = os.environ.get("TZ", "").lstrip(":")
+    try:
+        if name:
+            return ZoneInfo(name)
+        with open("/etc/localtime", "rb") as handle:
+            return ZoneInfo.from_file(handle)
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def local_time(moment: datetime) -> datetime:
+    """Return a moment in the zone of this machine, for the schedule functions.
+
+    datetime.astimezone() only carries the offset valid at that moment. With it,
+    the slot of a night whose clocks change would move by an hour afterwards
+    and count as a new one, so the same day would be backed up twice.
+    """
+    return moment.astimezone(system_zone())
+
+
 def _slot_at(day: date, hour: int, minute: int, tzinfo: Any) -> datetime:
     return datetime.combine(day, time(hour, minute), tzinfo)
 
@@ -66,6 +92,8 @@ def schedule_window(now: datetime, hour: int, minute: int, interval_hours: int) 
     """Return the slot that is currently open and the slot that follows it.
 
     The current slot is the most recent scheduled time at or before ``now``.
+    Slots of whole days keep their wall-clock time when the clocks change;
+    shorter intervals keep their real distance.
     """
     hour = normalized_hour(hour)
     minute = normalized_minute(minute)
@@ -78,6 +106,9 @@ def schedule_window(now: datetime, hour: int, minute: int, interval_hours: int) 
         if current > now:
             current = _slot_at(current.date() - step, hour, minute, tzinfo)
         return current, _slot_at(current.date() + step, hour, minute, tzinfo)
+    if now.utcoffset() is not None:
+        tzinfo = timezone(now.utcoffset())
+        now = now.astimezone(tzinfo)
     step = timedelta(hours=interval_hours)
     current = _slot_at(now.date(), hour, minute, tzinfo)
     while current > now:
@@ -117,10 +148,14 @@ def slot_plan(
     offset_minutes: int = 0,
     seed: str = "",
 ) -> dict[str, Any]:
-    """Return the current slot with its acceptance window and planned start."""
-    current, following = schedule_window(now, hour, minute, interval_hours)
+    """Return the current slot with its acceptance window and planned start.
+
+    A slot is current from the start of its window on, not only from the desired
+    time: the random shift goes both ways, so a source may have to start earlier.
+    """
     offset = normalized_offset_minutes(offset_minutes, interval_hours)
     span = timedelta(minutes=offset)
+    current, following = schedule_window(now + span, hour, minute, interval_hours)
     return {
         "slot": current,
         "next_slot": following,
