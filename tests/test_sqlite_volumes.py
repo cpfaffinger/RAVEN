@@ -259,7 +259,7 @@ class ArchiveTests(LocalTargetTestCase):
     def test_rsync_leaves_out_the_same_files_and_drops_them_from_the_mirror(self):
         self.tree()
         mirror = self.root / "mirror"
-        with mock.patch.object(backup_job, "run", side_effect=lambda args: subprocess.run(
+        with mock.patch.object(backup_job, "run", side_effect=lambda args, **_kwargs: subprocess.run(
             [arg for arg in args[:-2] if arg not in ("-e", "--rsync-path=/usr/bin/rsync --fake-super")
              and "BatchMode" not in arg] + [args[-2], str(mirror) + "/"], check=True, capture_output=True,
         )):
