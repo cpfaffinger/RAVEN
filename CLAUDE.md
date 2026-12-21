@@ -19,15 +19,15 @@ verwerfen, sondern melden, dass das Deployen daran scheitert.
 Hier stehen nur **Fundorte**, keine Zugangsdaten. Die Schlüssel liegen außerhalb des Repos in OneDrive.
 
 - Produktion: `root@backup-prd.pulseone.cloud`, SSH-Port `49150`, nur Key-Login.
-- SSH-Key: `C:\Users\cp\OneDrive\SSH Keys\hosthatch_backup-prd\id_rsa`
+- SSH-Key: `C:\Users\cp\OneDrive\SSH Keys\backup-prd.pulseone.cloud_hosthatch\backup-prd.pulseone.cloud_hosthatch`
   (das `.ppk` daneben nutzt die WinSCP-Session in `C:\Users\cp\OneDrive\Dokumente\WinSCP.ini`).
-- Weitere Hosts: Quellserver dev1 `srv-dev1.pulseone.cloud:49150` mit Key unter
-  `...\SSH Keys\hosthatch_dev1-pulseone-cloud\`, Mirror-Boxen unter `...\SSH Keys\BackupBoxen_PulseMedia\backupbox1|2`.
+- Weitere Hosts: Quellserver dev1 `dev1.pulseone.cloud:49150` mit Key unter
+  `...\SSH Keys\dev1.pulseone.cloud_hosthatch\`, Mirror-Boxen unter `...\SSH Keys\BackupBoxen_PulseMedia\backupbox1|2`.
 - Deployen aus der Git-Bash, auf sauberem, gepushtem `master`:
 
   ```bash
   RAVEN_SSH_TARGET=root@backup-prd.pulseone.cloud \
-  RAVEN_SSH_KEY="/c/Users/cp/OneDrive/SSH Keys/hosthatch_backup-prd/id_rsa" \
+  RAVEN_SSH_KEY="/c/Users/cp/OneDrive/SSH Keys/backup-prd.pulseone.cloud_hosthatch/backup-prd.pulseone.cloud_hosthatch" \
   bash deploy/deploy.sh
   ```
 
@@ -41,7 +41,7 @@ Hier stehen nur **Fundorte**, keine Zugangsdaten. Die Schlüssel liegen außerha
 `fastapi` und `pwd` fehlen unter Windows. Die Suite läuft in WSL mit dem vorhandenen venv:
 
 ```bash
-wsl -d Debian -- bash -lc 'cd /mnt/c/Users/cp/PycharmProjects/RAVEN && ~/raven-venv/bin/python -m unittest discover -s tests'
+wsl -d Debian -- bash -lc 'cd "/mnt/c/Users/cp/Claude Code/raven" && ~/raven-venv/bin/python -m unittest discover -s tests'
 ```
 
 CI (`.github/workflows`) führt dasselbe plus `bash -n` auf den Shell-Skripten aus.
