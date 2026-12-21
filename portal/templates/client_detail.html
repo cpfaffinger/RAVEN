@@ -43,7 +43,8 @@
   <article class="panel"><div class="panel-head"><h2>Was gesichert wird</h2></div><dl>
     <dt>Policy</dt><dd><a href="/policies/{{ policy.id }}">{{ policy.name }}</a></dd>
     <dt>Ordner</dt><dd>{% for item in policy_paths %}<code>{{ item.source_path }}</code>{{ ' (nur aktueller Stand)' if item.mode == 'sync' }}{{ ', ' if not loop.last }}{% else %}keine{% endfor %}</dd>
-    <dt>Datenbanken</dt><dd>{% set engines = [] %}{% if policy.mariadb_databases_enabled or policy.mariadb_users_enabled %}{% set _ = engines.append('MariaDB') %}{% endif %}{% if policy.postgresql_databases_enabled or policy.postgresql_roles_enabled %}{% set _ = engines.append('PostgreSQL') %}{% endif %}{{ engines|join(', ') or 'keine' }}</dd>
+    <dt>Datenbanken</dt><dd>{% set engines = [] %}{% if policy.mariadb_databases_enabled or policy.mariadb_users_enabled %}{% set _ = engines.append('MariaDB') %}{% endif %}{% if policy.postgresql_databases_enabled or policy.postgresql_roles_enabled %}{% set _ = engines.append('PostgreSQL') %}{% endif %}{% if policy.sqlite_enabled %}{% set _ = engines.append('SQLite') %}{% endif %}{{ engines|join(', ') or 'keine' }}</dd>
+    <dt>Docker-Volumes</dt><dd>{{ 'ja' if policy.docker_volumes_enabled else 'nein' }}</dd>
     <dt>Crontab</dt><dd>{{ 'ja' if policy.crontab_enabled else 'nein' }}</dd>
     <dt>Aufbewahrung</dt><dd>{{ retention_summary }}</dd>
     <dt>Mail</dt><dd>{{ policy_mail_summary }}</dd>

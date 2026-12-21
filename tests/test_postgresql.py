@@ -279,6 +279,7 @@ class DataDirectoryTests(unittest.TestCase):
         result = subprocess.CompletedProcess([], 0, stdout="/var/log\t/srv/log\n", stderr="")
         with mock.patch.object(backup_job, "run", return_value=result):
             self.assertIsNone(backup_job.docker_host_path("db-1", "/var/lib/postgresql/data"))
+            self.assertIn('(eq .Type "volume")', backup_job.run.call_args.args[0][3])
 
     def test_only_paths_below_a_source_are_excluded(self):
         excluded = ["/etc/compose/db/data", "/var/lib/postgresql/17/main", "/etc"]

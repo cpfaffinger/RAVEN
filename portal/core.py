@@ -639,6 +639,11 @@ def init_db() -> None:
         # policy starts with it enabled (the column default).
         if "crontab_enabled" not in policy_columns:
             connection.execute("ALTER TABLE backup_policies ADD COLUMN crontab_enabled INTEGER NOT NULL DEFAULT 1")
+        # Both start off: agents update themselves on every host at once, and the
+        # volumes of a host can be far larger than its folders. Each policy opts in.
+        for column in ("sqlite_enabled", "docker_volumes_enabled"):
+            if column not in policy_columns:
+                connection.execute(f"ALTER TABLE backup_policies ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
         # The policy preselected when onboarding a server. Until now that was
         # simply the alphabetically first one, so existing installations keep it.
         if "is_default" not in policy_columns:

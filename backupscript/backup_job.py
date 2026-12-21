@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified, direct-to-SSH filesystem, MariaDB and PostgreSQL backup job."""
+"""Unified, direct-to-SSH filesystem, database and Docker volume backup job."""
 
 from __future__ import annotations
 
@@ -68,16 +68,18 @@ import shutil  # noqa: E402
 import signal  # noqa: E402
 import smtplib  # noqa: E402
 import socket  # noqa: E402
+import stat  # noqa: E402
 import subprocess  # noqa: E402
 import tarfile  # noqa: E402
 import tempfile  # noqa: E402
 import traceback  # noqa: E402
 import urllib.request  # noqa: E402
 import uuid  # noqa: E402
+from contextlib import contextmanager  # noqa: E402
 from datetime import datetime, timedelta, timezone  # noqa: E402
 from email.message import EmailMessage  # noqa: E402
 from pathlib import Path  # noqa: E402
-from typing import Any  # noqa: E402
+from typing import Any, Iterator  # noqa: E402
 from urllib.parse import quote  # noqa: E402
 
 try:
@@ -193,6 +195,8 @@ def apply_command_policy(cfg: dict[str, Any], command: dict[str, Any]) -> None:
     cfg["backup"]["postgresql_databases_enabled"] = bool(policy.get("postgresql_databases_enabled", False))
     cfg["backup"]["postgresql_roles_enabled"] = bool(policy.get("postgresql_roles_enabled", False))
     cfg["backup"]["crontab_enabled"] = bool(policy.get("crontab_enabled", True))
+    cfg["backup"]["sqlite_enabled"] = bool(policy.get("sqlite_enabled", False))
+    cfg["backup"]["docker_volumes_enabled"] = bool(policy.get("docker_volumes_enabled", False))
     cfg["backup"]["exclude_patterns"] = list(policy.get("exclude_patterns", []))
 
 
@@ -615,6 +619,10 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
         for path in excluded_below(source, excluded_paths):
             skipped = run(["/usr/bin/du", "-sb", "--", f"{source}/{path}"], capture=True, timeout=900)
             source_estimated_bytes -= int(skipped.stdout.split()[0])
+    volumes = plan_docker_volumes(
+        cfg, excluded_paths + mariadb_data_directories(cfg, mariadb_containers),
+    ) if bool(backup.get("docker_volumes_enabled", False)) else []
+    source_estimated_bytes += sum(int(item.get("logical_bytes", 0)) for item in volumes)
     database_estimated_bytes = 0
     if mariadb_databases_enabled:
         db_size_rows = mariadb_query(
@@ -667,6 +675,7 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
         "mariadb_skipped": mariadb_skipped,
         "postgresql_instances": postgres,
         "postgresql_skipped": postgres_skipped,
+        "docker_volumes": volumes,
     }
 
 
@@ -910,6 +919,10 @@ def post_command_state(
         return False
 
 
+def without_details(section: dict[str, Any] | None, *keys: str) -> dict[str, Any]:
+    return {key: value for key, value in (section or {}).items() if key not in keys}
+
+
 def compact_portal_report(report: dict[str, Any] | None, error: BaseException | None) -> dict[str, Any]:
     if report:
         mariadb = dict(report.get("mariadb", {}))
@@ -930,6 +943,8 @@ def compact_portal_report(report: dict[str, Any] | None, error: BaseException | 
             "mariadb": mariadb,
             "postgresql": postgresql,
             "crontab": report.get("crontab"),
+            "sqlite": without_details(report.get("sqlite"), "files"),
+            "docker_volumes": without_details(report.get("docker_volumes"), "volumes"),
         }
     if error:
         return {
@@ -1099,13 +1114,16 @@ def stream_compressed(
 
     The target hashes the temporary file before renaming it, so the content
     fingerprint costs one warm read instead of a second transfer, and a failed
-    checksum keeps the incomplete file from being published.
+    checksum keeps the incomplete file from being published. zstd -t reads the
+    file back there: every frame carries a checksum of its content, so a damaged
+    transfer fails here and not at the restore.
     """
     compression_level = int(cfg["backup"].get("zstd_level", 3))
     remote_tmp = remote_file + ".partial"
     remote_write = (
         f"umask 077; mkdir -p {shlex.quote(str(Path(remote_file).parent))}; "
-        f"cat > {shlex.quote(remote_tmp)} && sha256sum -- {shlex.quote(remote_tmp)} && "
+        f"cat > {shlex.quote(remote_tmp)} && zstd -tq < {shlex.quote(remote_tmp)} && "
+        f"sha256sum -- {shlex.quote(remote_tmp)} && "
         f"mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_file)}"
     )
     pipeline = (
@@ -1834,12 +1852,12 @@ def postgres_instances() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
 
 
 def docker_host_path(container: str, path: str) -> str | None:
-    """Translate a path inside a container to the host path of its bind mount."""
+    """Translate a path inside a container to the host path of its bind mount or volume."""
     if not path.startswith("/"):
         return None
     inspect = run(
         ["/usr/bin/docker", "inspect", "--format",
-         "{{range .Mounts}}{{if eq .Type \"bind\"}}{{.Destination}}\t{{.Source}}{{println}}{{end}}{{end}}",
+         "{{range .Mounts}}{{if or (eq .Type \"bind\") (eq .Type \"volume\")}}{{.Destination}}\t{{.Source}}{{println}}{{end}}{{end}}",
          container],
         capture=True, timeout=60, check=False,
     )
@@ -2251,6 +2269,534 @@ def backup_crontab(cfg: dict[str, Any], run_dir: str) -> dict[str, Any]:
     return report
 
 
+SQLITE_HEADER = b"SQLite format 3\x00"
+SQLITE_SIDE_FILES = ("-wal", "-shm", "-journal")
+# A database is a whole number of pages of at least 512 bytes, so any other file
+# is not opened at all, unless its name says database: then it may be a damaged one.
+SQLITE_PAGE_UNIT = 512
+SQLITE_SUFFIXES = (".db", ".db3", ".sqlite", ".sqlite3", ".sqlitedb", ".s3db")
+SQLITE_BUSY_TIMEOUT_SECONDS = 20
+SQLITE_LOCK_DEADLINE_SECONDS = 120
+SQLITE_WORK_PREFIX = "sqlite-dump-"
+SQLITE_FREE_RESERVE_BYTES = 256 * 1024 * 1024
+SQLITE_BUSY_CODES = {5, 6}  # SQLITE_BUSY and SQLITE_LOCKED; the module names them only from Python 3.11 on
+
+
+def is_sqlite_file(path: str) -> bool:
+    """Tell a SQLite database by its header. An empty file is none, however it is called."""
+    try:
+        details = os.lstat(path)
+        if not stat.S_ISREG(details.st_mode) or details.st_size == 0:
+            return False
+        if details.st_size % SQLITE_PAGE_UNIT and not path.lower().endswith(SQLITE_SUFFIXES):
+            return False
+        with open(path, "rb") as handle:
+            return handle.read(len(SQLITE_HEADER)) == SQLITE_HEADER
+    except OSError:
+        return False
+
+
+def entry_excluded(parts: list[str], below: list[str], anywhere: list[str]) -> bool:
+    """Match one path against the policy's exclusions the way tar does.
+
+    ``parts`` starts with the source's own name. Parents are checked before
+    their content, so only a match that ends at this entry matters.
+    """
+    def matches(pattern: str, names: list[str]) -> bool:
+        wanted = pattern.split("/")
+        return len(wanted) == len(names) and all(map(fnmatch.fnmatchcase, names, wanted))
+
+    return any(matches(pattern, parts[1:]) for pattern in below) or any(
+        matches(pattern, parts[-(pattern.count("/") + 1):]) for pattern in anywhere
+    )
+
+
+def find_sqlite_files(source: str, skipped: list[str], below: list[str], anywhere: list[str]) -> list[str]:
+    """Return every SQLite database below a source that the policy backs up."""
+    leaf = Path(source).name
+    without = set(skipped)
+    found: list[str] = []
+    for directory, folders, files in os.walk(source):
+        relative = os.path.relpath(directory, source)
+        parts = [leaf] + ([] if relative == "." else relative.split("/"))
+        folders[:] = [
+            name for name in folders
+            if os.path.join(directory, name) not in without and not entry_excluded(parts + [name], below, anywhere)
+        ]
+        for name in files:
+            path = os.path.join(directory, name)
+            if is_sqlite_file(path) and not entry_excluded(parts + [name], below, anywhere):
+                found.append(path)
+    return sorted(found)
+
+
+def dump_sqlite(source: str, target: str) -> None:
+    """Copy a live database through SQLite's online backup API and check the copy.
+
+    The copy is one transaction and includes what is still in the WAL. Writers
+    keep going in WAL mode. Python's backup() waits forever for a database
+    that stays locked, so the deadline is kept here. As root, SQLite gives a
+    -wal or -shm it has to create to the owner of the database.
+    """
+    import sqlite3  # only hosts with databases pay for it
+
+    deadline = time.monotonic() + SQLITE_LOCK_DEADLINE_SECONDS
+
+    def give_up(status: int, _remaining: int, _total: int) -> None:
+        if status & 0xFF in SQLITE_BUSY_CODES and time.monotonic() > deadline:
+            raise TimeoutError(f"Datenbank blieb {SQLITE_LOCK_DEADLINE_SECONDS} Sekunden gesperrt")
+
+    # mode=rw: a missing file is an error instead of a new empty database, and a
+    # WAL database without its -shm cannot be read with mode=ro.
+    live = sqlite3.connect(f"file:{quote(source)}?mode=rw", uri=True, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+    try:
+        copy = sqlite3.connect(target)
+        try:
+            copy.text_factory = lambda raw: raw.decode("utf-8", "replace")
+            copy.execute("PRAGMA synchronous=OFF")
+            live.backup(copy, progress=give_up)
+            findings = [" ".join(str(row[0]).split()) for row in copy.execute("PRAGMA quick_check(5)")]
+        finally:
+            copy.close()
+    finally:
+        live.close()
+    if findings != ["ok"]:
+        raise RuntimeError("quick_check meldet: " + ("; ".join(findings)[:300] or "kein Ergebnis"))
+    if os.path.exists(target + "-wal") and os.path.getsize(target + "-wal"):
+        raise RuntimeError("Dump ist unvollstaendig: das WAL der Kopie wurde nicht uebernommen")
+
+
+def sqlite_work_directory(cfg: dict[str, Any]) -> str:
+    """Create the folder a dump rests in until it is sent, next to the agent's state.
+
+    Not /tmp: it is often held in memory. The run lock is held, so whatever a
+    killed run left behind can go.
+    """
+    parent = state_file(cfg).parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for leftover in parent.glob(SQLITE_WORK_PREFIX + "*"):
+        shutil.rmtree(leftover, ignore_errors=True)
+    return tempfile.mkdtemp(prefix=SQLITE_WORK_PREFIX, dir=parent)
+
+
+def sqlite_roots(
+    cfg: dict[str, Any], data_directories: list[str], volumes: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return the folders to search for databases: the backup paths and the volumes that are saved."""
+    if not bool(cfg["backup"].get("sqlite_enabled", False)):
+        return []
+    patterns = configured_exclude_patterns(cfg)
+    folders = [(item["source_path"], data_directories) for item in configured_backup_paths(cfg)]
+    folders += [
+        (item["mountpoint"], [f"{item['mountpoint']}/{path}" for path in item["data_directories"]])
+        for item in volumes if item["status"] == "save"
+    ]
+    roots = []
+    for source, skipped in folders:
+        below, anywhere, _applied = exclusions_for_source(source, patterns)
+        roots.append({"source": source, "skipped": skipped, "below": below, "anywhere": anywhere})
+    return roots
+
+
+def backup_sqlite(cfg: dict[str, Any], run_dir: str, roots: list[dict[str, Any]]) -> dict[str, Any]:
+    """Dump every SQLite database below the given roots into ``sqlite/<pfad>.zst``.
+
+    A database that cannot be dumped does not end the run: its raw files stay
+    in the archive of their folder and it is reported with the reason.
+    """
+    enabled = bool(cfg["backup"].get("sqlite_enabled", False))
+    report: dict[str, Any] = {
+        "enabled": enabled, "database_count": 0, "source_bytes": 0, "compressed_bytes": 0, "files": {}, "failed": [],
+    }
+    if not enabled:
+        return report
+    databases: list[str] = []
+    for root in roots:
+        for path in find_sqlite_files(root["source"], root["skipped"], root["below"], root["anywhere"]):
+            if path not in databases:
+                databases.append(path)
+    if not databases:
+        LOG.info("SQLite: keine Datenbank gefunden")
+        return report
+    attempts = int(cfg["backup"].get("stream_attempts", 2))
+    work = sqlite_work_directory(cfg)
+    try:
+        for index, path in enumerate(databases, start=1):
+            shown = path.encode("utf-8", "backslashreplace").decode("utf-8")
+            target = os.path.join(work, "dump.sqlite")
+            try:
+                if shown != path or any(ord(char) < 32 for char in path):
+                    raise RuntimeError("Dateiname enthaelt Steuerzeichen oder ist kein gueltiges UTF-8")
+                details = os.stat(path)
+                needed = details.st_size + (os.path.getsize(path + "-wal") if os.path.exists(path + "-wal") else 0)
+                LOG.info("SQLite %d/%d: %s (%s)", index, len(databases), path, format_size(needed))
+                free = shutil.disk_usage(work).free
+                if free < needed + SQLITE_FREE_RESERVE_BYTES:
+                    raise RuntimeError(
+                        f"zu wenig Platz fuer den Dump in {Path(work).parent}: {format_size(free)} frei, "
+                        f"{format_size(needed + SQLITE_FREE_RESERVE_BYTES)} noetig"
+                    )
+                dump_sqlite(path, target)
+                destination = f"{run_dir}/sqlite{path}.zst"
+                stream_compressed(cfg, ["/usr/bin/cat", "--", target], destination, attempts=attempts)
+                stored = remote_file_size(cfg, destination)
+            except Exception as exc:
+                reason = failure_reason(exc)
+                LOG.warning("SQLite %s nicht gedumpt, Rohkopie bleibt im Archiv: %s", shown, reason)
+                report["failed"].append({"instance": shown, "reason": reason})
+                continue
+            finally:
+                for suffix in ("", *SQLITE_SIDE_FILES):
+                    Path(target + suffix).unlink(missing_ok=True)
+            report["database_count"] += 1
+            report["source_bytes"] += details.st_size
+            report["compressed_bytes"] += stored
+            report["files"][path] = {
+                "source_bytes": details.st_size, "stored_bytes": stored,
+                "uid": details.st_uid, "gid": details.st_gid, "mode": f"{stat.S_IMODE(details.st_mode):04o}",
+            }
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if report["files"]:
+        base = f"{run_dir}/sqlite"
+        script = sqlite_restore_script(report["files"], run_id_of(run_dir), base, RUN_CONTENT_HASHES)
+        write_remote_files(cfg, base, {"restore.sh": (script.encode("utf-8"), 0o700)})
+    return report
+
+
+def sqlite_live_files(report: dict[str, Any]) -> list[str]:
+    """Return the files the dumps replace: each dumped database with its WAL, index and journal."""
+    return [path + suffix for path in report["files"] for suffix in ("", *SQLITE_SIDE_FILES)]
+
+
+def restore_selection(names: list[str], function: str) -> list[str]:
+    """Return the end of a restore script: all entries without arguments, else the named ones."""
+    return [
+        'if [ "$#" -eq 0 ]; then',
+        "    set -- " + " ".join(shell_word(name) for name in names),
+        "fi",
+        'for eintrag in "$@"; do',
+        '    case "$eintrag" in',
+        *(f"        {shell_word(name)}) {function}_{number} ;;" for number, name in enumerate(names, start=1)),
+        '        *) echo "Nicht in diesem Lauf: $eintrag" >&2; exit 2 ;;',
+        "    esac",
+        "done",
+        "",
+    ]
+
+
+RESTORE_CHECK = [
+    "pruefen() {  # datei pruefsumme",
+    '    [ "$2" != - ] || { echo "Ohne Pruefsumme: $1" >&2; return 0; }',
+    """    printf '%s  %s\\n' "$2" "$1" | sha256sum -c --quiet - || { echo "Pruefsumme falsch: $1" >&2; exit 1; }""",
+    "}",
+    "",
+]
+
+
+def sqlite_restore_script(files: dict[str, dict[str, Any]], run_id: str, base: str, hashes: dict[str, str]) -> str:
+    """Write the restore of the SQLite dumps as a shell script that lives beside them.
+
+    It never replaces a file. A leftover -wal or -journal stops it as well,
+    because SQLite would apply it to the restored database and damage it.
+    """
+    names = sorted(files)
+    lines = [
+        "#!/bin/sh",
+        "# RAVEN: Wiederherstellung der SQLite-Datenbanken",
+        f"# Quelle {socket.getfqdn()}, Lauf {run_id}",
+        "#",
+        "# Zuerst die Ordner und Volumes wiederherstellen (filesystem/, volumes/), dann im Ordner",
+        "# dieses Skripts als root:",
+        "#",
+        "#   ZIEL=/tmp/probe sh restore.sh          alle, unterhalb von /tmp/probe",
+        "#   ZIEL=/ sh restore.sh /etc/app/x.db     nur diese, an ihren Ort in der Quelle",
+        "#",
+        "# Den Dienst, der eine Datenbank nutzt, vorher anhalten. Vorhandene Dateien werden nie",
+        "# ersetzt: die Datenbank samt -wal, -shm und -journal vorher beiseitelegen.",
+        "",
+        "set -eu",
+        'cd "$(dirname "$0")"',
+        ': "${ZIEL:?ZIEL angeben, etwa ZIEL=/tmp/probe oder ZIEL=/ fuer den Ort in der Quelle}"',
+        "ZIEL=${ZIEL%/}",
+        "",
+        *RESTORE_CHECK,
+        "wiederherstellen() {  # pfad pruefsumme uid gid modus",
+        '    datei="$ZIEL$1"',
+        '    for vorhanden in "$datei" "$datei-wal" "$datei-shm" "$datei-journal"; do',
+        '        [ ! -e "$vorhanden" ] || { echo "Vorhanden, wird nicht ersetzt: $vorhanden" >&2; exit 1; }',
+        "    done",
+        '    pruefen "./${1#/}.zst" "$2"',
+        '    mkdir -p "$(dirname "$datei")"',
+        '    (umask 077; zstd -dc -- "./${1#/}.zst" > "$datei.raven-restore")',
+        '    chown "$3:$4" "$datei.raven-restore"',
+        '    chmod "$5" "$datei.raven-restore"',
+        '    mv "$datei.raven-restore" "$datei"',
+        '    echo "ok $datei"',
+        "}",
+        "",
+    ]
+    for number, path in enumerate(names, start=1):
+        details = files[path]
+        digest = hashes.get(f"{base}{path}.zst") or "-"
+        lines.append(
+            f"db_{number}() {{ wiederherstellen {shell_word(path)} {digest} "
+            f"{details['uid']} {details['gid']} {details['mode']}; }}"
+        )
+    return "\n".join([*lines, "", *restore_selection(names, "db")])
+
+
+DOCKER_VOLUME_ROOT = Path("/var/lib/docker/volumes")
+
+
+def docker_volume_list() -> tuple[list[dict[str, Any]], str | None]:
+    """Return what Docker knows about each volume, and why that is unknown if it is."""
+    if not Path("/usr/bin/docker").exists():
+        return [], None
+    listing = run(["/usr/bin/docker", "volume", "ls", "-q"], capture=True, timeout=60, check=False)
+    if listing.returncode != 0:
+        reason = (listing.stderr or "").strip()[:300] or f"docker volume ls endete mit {listing.returncode}"
+        if DOCKER_VOLUME_ROOT.is_dir() and any(entry.is_dir() for entry in DOCKER_VOLUME_ROOT.iterdir()):
+            return [], reason
+        LOG.info("Docker ist installiert, antwortet aber nicht und hat keine Volumes: %s", reason)
+        return [], None
+    volumes: list[dict[str, Any]] = []
+    for name in sorted(set(listing.stdout.split())):
+        # One call each: a volume removed since the listing must not hide the others.
+        inspect = run(["/usr/bin/docker", "volume", "inspect", name], capture=True, timeout=60, check=False)
+        if inspect.returncode == 0:
+            volumes.extend(json.loads(inspect.stdout))
+    return volumes, None
+
+
+def docker_volume_users() -> dict[str, list[str]]:
+    """Map each volume to the containers that mount it, running or not."""
+    listing = run(
+        ["/usr/bin/docker", "ps", "-a", "--no-trunc", "--format", "{{.Names}}\t{{.Mounts}}"],
+        capture=True, timeout=60, check=False,
+    )
+    users: dict[str, list[str]] = {}
+    for line in listing.stdout.splitlines() if listing.returncode == 0 else []:
+        container, _, mounts = line.partition("\t")
+        for mount in mounts.split(","):
+            if mount and not mount.startswith("/"):
+                users.setdefault(mount, []).append(container)
+    return users
+
+
+def volume_excluded_by(name: str, mountpoint: str, patterns: list[str]) -> str | None:
+    """Return the policy exclusion that covers a whole volume, by its path or its name."""
+    base = [part for part in mountpoint.split("/") if part]
+    for pattern in patterns:
+        if not pattern.startswith("/"):
+            if fnmatch.fnmatchcase(name, pattern):
+                return pattern
+            continue
+        parts = pattern[1:].split("/")
+        if len(parts) <= len(base) and all(map(fnmatch.fnmatchcase, base, parts)):
+            return pattern
+    return None
+
+
+def holds_files(directory: str, without: list[str]) -> bool:
+    """Tell whether a folder holds anything but folders, leaving out the given ones."""
+    skipped = set(without)
+    if directory in skipped:
+        return False
+    for current, folders, files in os.walk(directory):
+        folders[:] = [name for name in folders if os.path.join(current, name) not in skipped]
+        if files:
+            return True
+    return False
+
+
+def folder_bytes(path: str) -> int:
+    """Return the size of a folder; files that vanish while du reads do not matter for an estimate."""
+    fields = run(["/usr/bin/du", "-sb", "--", path], capture=True, timeout=900, check=False).stdout.split()
+    return int(fields[0]) if fields else 0
+
+
+def mariadb_data_directories(cfg: dict[str, Any], instances: list[dict[str, Any]]) -> list[str]:
+    """Return the host paths of the data directories that the MariaDB dumps cover."""
+    if not mariadb_policy_flags(cfg["backup"])[0]:
+        return []
+    found: set[str] = set()
+    for instance in instances:
+        try:
+            rows = mariadb_query("SELECT @@datadir", instance=instance)
+        except RuntimeError as exc:
+            LOG.info("Datenverzeichnis von %s nicht ermittelt: %s", instance["label"], failure_reason(exc))
+            continue
+        path = docker_host_path(instance["container"], rows[0][0].rstrip("/")) if rows and rows[0] else None
+        if path:
+            found.add(path)
+    return sorted(found)
+
+
+def plan_docker_volumes(cfg: dict[str, Any], data_directories: list[str]) -> list[dict[str, Any]]:
+    """Decide for every Docker volume of the host what happens to it, and why.
+
+    A volume is saved unless there is a reason not to, so a new one is part of
+    the next run without anybody naming it. ``status`` is save, excluded (by
+    the policy), covered (by a database dump or a backup path), empty or
+    failed; the last one is reported by mail.
+    """
+    volumes, unavailable = docker_volume_list()
+    if unavailable:
+        return [{"name": "alle", "status": "failed", "reason": f"Docker antwortet nicht: {unavailable}"}]
+    if not volumes:
+        return []
+    users = docker_volume_users()
+    patterns = configured_exclude_patterns(cfg)
+    sources = [item["source_path"] for item in configured_backup_paths(cfg)]
+    plan: list[dict[str, Any]] = []
+    for volume in volumes:
+        name, mountpoint = str(volume["Name"]), str(volume.get("Mountpoint") or "")
+        options = volume.get("Options") or {}
+        device = str(options.get("device", ""))
+        driver = str(volume.get("Driver", ""))
+        inside = excluded_below(mountpoint, data_directories) if mountpoint else []
+        pattern = volume_excluded_by(name, mountpoint, patterns)
+        source = next((item for item in sources for path in (mountpoint, device) if path.startswith(item + "/")), None)
+        if pattern:
+            status, reason = "excluded", f"Ausschluss {pattern} der Policy"
+        elif source:
+            status, reason = "covered", f"liegt unter {source} und ist dort enthalten"
+        elif options.get("type") == "tmpfs":
+            status, reason = "empty", "liegt nur im Arbeitsspeicher"
+        elif driver != "local":
+            status, reason = "failed", f"Treiber {driver or 'unbekannt'} wird nicht unterstuetzt"
+        elif not os.path.isdir(mountpoint):
+            status, reason = "failed", f"Verzeichnis fehlt: {mountpoint}"
+        elif device and not os.path.ismount(mountpoint):
+            status, reason = "failed", f"nicht eingehaengt: {device}"
+        elif not os.listdir(mountpoint):
+            status, reason = "empty", "ist leer"
+        elif (inside or mountpoint in data_directories) and not holds_files(mountpoint, data_directories):
+            status, reason = "covered", "Inhalt ist durch den Datenbank-Dump gesichert"
+        else:
+            status, reason = "save", ""
+        plan.append({
+            "name": name, "mountpoint": mountpoint, "driver": driver, "options": options,
+            "labels": volume.get("Labels") or {}, "containers": sorted(users.get(name, [])),
+            "data_directories": inside, "status": status, "reason": reason,
+            "logical_bytes": folder_bytes(mountpoint) - sum(folder_bytes(f"{mountpoint}/{path}") for path in inside)
+            if status == "save" else 0,
+        })
+    return plan
+
+
+def backup_docker_volumes(
+    cfg: dict[str, Any], run_dir: str, plan: list[dict[str, Any]], replaced: list[str],
+) -> dict[str, Any]:
+    """Store each planned volume as ``volumes/<name>.tar.zst``, with owners, modes, ACLs and attributes.
+
+    A volume that fails is reported and the run goes on with the others.
+    """
+    report: dict[str, Any] = {
+        "enabled": bool(cfg["backup"].get("docker_volumes_enabled", False)),
+        "volume_count": 0, "logical_bytes": 0, "stored_bytes": 0, "volumes": {}, "failed": [],
+    }
+    attempts = int(cfg["backup"].get("stream_attempts", 2))
+    patterns = configured_exclude_patterns(cfg)
+    for entry in plan:
+        name = entry["name"]
+        if entry["status"] == "save":
+            destination = f"{run_dir}/volumes/{name}.tar.zst"
+            LOG.info("Docker-Volume %s (%s) -> %s", name, format_size(entry["logical_bytes"]), destination)
+            try:
+                below, anywhere, applied = exclusions_for_source(entry["mountpoint"], patterns)
+                stored = stream_tar(
+                    cfg, entry["mountpoint"], destination, attempts=attempts,
+                    excluded=entry["data_directories"], below=below, anywhere=anywhere, replaced=replaced,
+                )
+            except Exception as exc:
+                entry = {**entry, "status": "failed", "reason": failure_reason(exc)}
+            else:
+                entry = {
+                    **entry, "status": "saved", "destination": destination, "stored_bytes": stored,
+                    "exclude_patterns": applied,
+                    "sqlite": [path for path in replaced if path.startswith(entry["mountpoint"] + "/")
+                               and not path.endswith(SQLITE_SIDE_FILES)],
+                }
+                report["volume_count"] += 1
+                report["logical_bytes"] += entry["logical_bytes"]
+                report["stored_bytes"] += stored
+        if entry["status"] == "failed":
+            LOG.warning("Docker-Volume %s nicht gesichert: %s", name, entry["reason"])
+            report["failed"].append({"instance": name, "reason": entry["reason"]})
+        elif entry["status"] != "saved":
+            LOG.info("Docker-Volume %s ausgelassen: %s", name, entry["reason"])
+        report["volumes"][name] = {key: value for key, value in entry.items() if key != "name"}
+    saved = {name: entry for name, entry in report["volumes"].items() if entry["status"] == "saved"}
+    if saved:
+        base = f"{run_dir}/volumes"
+        script = volume_restore_script(saved, run_id_of(run_dir), base, RUN_CONTENT_HASHES)
+        write_remote_files(cfg, base, {"restore.sh": (script.encode("utf-8"), 0o700)})
+    return report
+
+
+def volume_restore_script(volumes: dict[str, dict[str, Any]], run_id: str, base: str, hashes: dict[str, str]) -> str:
+    """Write the restore of the Docker volumes as a shell script that lives beside the archives.
+
+    A missing volume is created with the labels of the source, so Compose
+    recognizes it as its own. Only an empty volume is filled.
+    """
+    names = sorted(volumes)
+    lines = [
+        "#!/bin/sh",
+        "# RAVEN: Wiederherstellung der Docker-Volumes",
+        f"# Quelle {socket.getfqdn()}, Lauf {run_id}",
+        "#",
+        "# Als root im Ordner dieses Skripts:",
+        "#",
+        "#   ZIEL=/tmp/probe sh restore.sh      alle nach /tmp/probe/<volume>/_data, ohne Docker",
+        "#   ZIEL=docker sh restore.sh <name>   in das Docker-Volume, das bei Bedarf angelegt wird",
+        "#",
+        "# Besitzer (numerisch), Rechte, ACLs und Attribute kommen aus dem Archiv. Gefuellt wird nur",
+        "# ein leeres Volume, das kein laufender Container benutzt. Datenbankserver und SQLite-",
+        "# Dateien sind nicht enthalten: danach postgresql/, mariadb/ und sqlite/ einspielen.",
+        "",
+        "set -eu",
+        'cd "$(dirname "$0")"',
+        ': "${ZIEL:?ZIEL angeben, etwa ZIEL=/tmp/probe oder ZIEL=docker}"',
+        "",
+        *RESTORE_CHECK,
+        "entpacken() {  # name pruefsumme ordner",
+        '    [ -z "$(ls -A "$3")" ] || { echo "Nicht leer, wird nicht ersetzt: $3" >&2; exit 1; }',
+        '    pruefen "./$1.tar.zst" "$2"',
+        "    zstd -dc -- \"./$1.tar.zst\" | tar --acls --xattrs '--xattrs-include=*' --numeric-owner -p -xf - "
+        '-C "$(dirname "$3")"',
+        '    echo "ok $3"',
+        "}",
+        "",
+        "wiederherstellen() {  # name pruefsumme [optionen fuer docker volume create]",
+        '    name=$1 summe=$2; shift 2',
+        '    if [ "$ZIEL" != docker ]; then',
+        '        mkdir -p "$ZIEL/$name/_data"',
+        '        entpacken "$name" "$summe" "$ZIEL/$name/_data"',
+        "        return",
+        "    fi",
+        '    [ -z "$(docker ps -q --filter "volume=$name")" ] || { echo "Container mit $name zuerst anhalten" >&2; exit 1; }',
+        '    docker volume inspect "$name" >/dev/null 2>&1 || docker volume create "$@" "$name" >/dev/null',
+        '    ordner=$(docker volume inspect -f "{{.Mountpoint}}" "$name")',
+        '    entpacken "$name" "$summe" "$ordner"',
+        "}",
+        "",
+    ]
+    for number, name in enumerate(names, start=1):
+        entry = volumes[name]
+        digest = hashes.get(f"{base}/{name}.tar.zst") or "-"
+        create = [f"--label={key}={value}" for key, value in sorted((entry.get("labels") or {}).items())]
+        create += [f"--opt={key}={value}" for key, value in sorted((entry.get("options") or {}).items())]
+        if entry.get("containers"):
+            lines.append(f"# genutzt von: {', '.join(entry['containers'])}")
+        lines.extend(f"# dazu aus sqlite/: {path}" for path in entry.get("sqlite", []))
+        call = " ".join(["wiederherstellen", shell_word(name), digest, *map(shell_word, create)])
+        lines.append(f"volume_{number}() {{ {call}; }}")
+    return "\n".join([*lines, "", *restore_selection(names, "volume")])
+
+
 def find_previous_backup(cfg: dict[str, Any], remote_home: str) -> str | None:
     command = (
         f"find {shlex.quote(remote_home)} -mindepth 2 -maxdepth 2 -type f -name .backup-ok "
@@ -2275,6 +2821,7 @@ def excluded_below(source: str, excluded_paths: list[str]) -> list[str]:
 def rsync_source(
     cfg: dict[str, Any], source: str, destination: str, previous: str | None, attempts: int,
     excluded: list[str] | None = None, below: list[str] | None = None, anywhere: list[str] | None = None,
+    replaced: list[str] | None = None,
 ) -> None:
     ssh_transport = shlex.join(["/usr/bin/ssh", *ssh_options(cfg)])
     # --delete-excluded keeps current/ equal to what the policy backs up, so a
@@ -2290,13 +2837,76 @@ def rsync_source(
     args.extend(f"--exclude=/{path}/" for path in excluded or [])
     args.extend(f"--exclude=/{pattern}" for pattern in below or [])
     args.extend(f"--exclude={pattern}" for pattern in anywhere or [])
-    args.extend([source.rstrip("/") + "/", f"{cfg['backup']['ssh_target']}:{destination.rstrip('/')}/"])
-    retry(f"rsync {source}", attempts, lambda: run(args))
+    with exclude_list([rsync_literal(f"/{path}") for path in excluded_below(source, replaced or [])]) as list_file:
+        if list_file:
+            args.append(f"--exclude-from={list_file}")
+        args.extend([source.rstrip("/") + "/", f"{cfg['backup']['ssh_target']}:{destination.rstrip('/')}/"])
+        retry(f"rsync {source}", attempts, lambda: run(args))
+
+
+def rsync_literal(path: str) -> str:
+    """Return a pattern that matches only this path; rsync knows the backslash only next to a wildcard."""
+    return re.sub(r"([\\*?\[])", r"\\\1", path) if any(char in path for char in "*?[") else path
+
+
+@contextmanager
+def exclude_list(lines: list[str]) -> Iterator[str | None]:
+    """Hold exact paths to leave out in a file; as arguments, many could outgrow the command line."""
+    if not lines:
+        yield None
+        return
+    handle, name = tempfile.mkstemp(prefix="raven-exclude-", suffix=".txt")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", errors="surrogateescape") as output:
+            output.writelines(f"{line}\n" for line in lines)
+        yield name
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def stream_tar(
+    cfg: dict[str, Any], source: str, destination: str, *, attempts: int, excluded: list[str],
+    below: list[str], anywhere: list[str], replaced: list[str],
+) -> int:
+    """Pack one folder into a checked tar.zst on the target and return its size there.
+
+    ``replaced`` are the absolute paths of files that another artefact of the
+    run already holds in a better form, such as a dumped SQLite database.
+    """
+    parent = str(Path(source).parent)
+    leaf = Path(source).name
+    # GNU tar exits with 1 when a file changed or vanished while it was read.
+    # The archive is complete and readable, and a live system such as a database
+    # directory does that on every run, so retrying cannot help; only exit 2 and
+    # above are real errors.
+    exclude_args = tar_exclude_args(leaf, excluded, below, anywhere)
+    # tar writes every member name to the index file while it packs, so the
+    # portal can show the archive's contents without decompressing it. C.UTF-8
+    # makes names come out the way the portal lists them.
+    handle, index_file = tempfile.mkstemp(prefix="raven-archive-index-", suffix=".txt")
+    os.close(handle)
+    try:
+        with exclude_list([f"{leaf}/{path}" for path in excluded_below(source, replaced)]) as list_file:
+            exact_args = ["--anchored", "--no-wildcards", f"--exclude-from={list_file}"] if list_file else []
+            stream_compressed(
+                cfg,
+                ["/usr/bin/env", "LC_ALL=C.UTF-8",
+                 "/usr/bin/tar", "--acls", "--xattrs", "--numeric-owner", *exact_args, *exclude_args,
+                 "-v", f"--index-file={index_file}", "-C", parent, "-cf", "-", leaf],
+                destination,
+                attempts=attempts,
+                tolerated_exit_codes=frozenset({1}),
+            )
+        stored_bytes = remote_file_size(cfg, destination)
+        upload_archive_index(cfg, index_file, destination, stored_bytes)
+        return stored_bytes
+    finally:
+        Path(index_file).unlink(missing_ok=True)
 
 
 def backup_filesystems(
     cfg: dict[str, Any], remote_home: str, run_dir: str, previous_run: str | None,
-    excluded_paths: list[str] | None = None,
+    excluded_paths: list[str] | None = None, replaced: list[str] | None = None,
 ) -> dict[str, Any]:
     backup = cfg["backup"]
     attempts = int(backup.get("rsync_attempts", 3))
@@ -2320,38 +2930,16 @@ def backup_filesystems(
             destination = f"{remote_home}/current/{name}"
             LOG.info("Current-Sync %s -> %s", source, destination)
             ssh(cfg, f"umask 077; mkdir -p {shlex.quote(destination)}", timeout=60)
-            rsync_source(cfg, source, destination, None, attempts, excluded, below, anywhere)
+            rsync_source(cfg, source, destination, None, attempts, excluded, below, anywhere, replaced)
             size_proc = ssh(cfg, f"du -sb -- {shlex.quote(destination)}", capture=True, timeout=600)
             stored_bytes = int(size_proc.stdout.split()[0])
         else:
             destination = f"{run_dir}/filesystem/{name}.tar.zst"
-            parent = str(Path(source).parent)
-            leaf = Path(source).name
             LOG.info("Persistentes Tar.Zstd %s -> %s", source, destination)
-            # GNU tar exits with 1 when a file changed or vanished while it was
-            # read. The archive is complete and readable, and a live system such
-            # as a database directory does that on every run, so retrying cannot
-            # help; only exit 2 and above are real errors.
-            exclude_args = tar_exclude_args(leaf, excluded, below, anywhere)
-            # tar writes every member name to the index file while it packs, so
-            # the portal can show the archive's contents without decompressing
-            # it. C.UTF-8 makes names come out the way the portal lists them.
-            handle, index_file = tempfile.mkstemp(prefix="raven-archive-index-", suffix=".txt")
-            os.close(handle)
-            try:
-                stream_compressed(
-                    cfg,
-                    ["/usr/bin/env", "LC_ALL=C.UTF-8",
-                     "/usr/bin/tar", "--acls", "--xattrs", "--numeric-owner", *exclude_args,
-                     "-v", f"--index-file={index_file}", "-C", parent, "-cf", "-", leaf],
-                    destination,
-                    attempts=attempts,
-                    tolerated_exit_codes=frozenset({1}),
-                )
-                stored_bytes = remote_file_size(cfg, destination)
-                upload_archive_index(cfg, index_file, destination, stored_bytes)
-            finally:
-                Path(index_file).unlink(missing_ok=True)
+            stored_bytes = stream_tar(
+                cfg, source, destination, attempts=attempts, excluded=excluded, below=below, anywhere=anywhere,
+                replaced=replaced or [],
+            )
         report["sources"][source] = {
             "target_name": name,
             "mode": mode,
@@ -2489,28 +3077,43 @@ def describe_skipped_postgres(skipped: list[dict[str, str]]) -> str:
 
 def notify_degraded(
     cfg: dict[str, Any], run_id: str, skipped: list[dict[str, str]],
-    mariadb_skipped: list[dict[str, str]] | None = None,
+    mariadb_skipped: list[dict[str, str]] | None = None, sqlite_failed: list[dict[str, str]] | None = None,
+    volumes_failed: list[dict[str, str]] | None = None,
 ) -> None:
-    """Warn by mail that a finished backup left database servers out."""
-    entries = [("PostgreSQL", item) for item in skipped] + [("MariaDB", item) for item in mariadb_skipped or []]
+    """Warn by mail that a finished backup left something out, naming each object and the cause."""
+    servers = [("PostgreSQL", item) for item in skipped] + [("MariaDB", item) for item in mariadb_skipped or []]
+    files = [("SQLite", item) for item in sqlite_failed or []]
+    volumes = [("Docker-Volume", item) for item in volumes_failed or []]
+    entries = servers + files + volumes
     if not entries or not notifications_enabled(cfg, "failure"):
         return
-    engines = sorted({engine for engine, _item in entries}, reverse=True)
+    explanations = []
+    if servers:
+        explanations.append("Einzelne Datenbankserver waren nicht erreichbar und sind nicht enthalten.")
+    if files:
+        explanations.append(
+            "Einzelne SQLite-Datenbanken liessen sich nicht dumpen; enthalten ist nur ihre Rohkopie, "
+            "die inkonsistent sein kann."
+        )
+    if volumes:
+        explanations.append("Einzelne Docker-Volumes sind nicht enthalten.")
+    engines = sorted({engine for engine, _item in servers}, reverse=True)
+    title = "Backup mit Warnungen" if files or volumes else f"Backup ohne {' und '.join(engines)}-Instanzen"
     try:
         send_mail(
             cfg,
             f"[Backup-WARNUNG] {socket.getfqdn()} {run_id}",
-            f"Backup ohne {' und '.join(engines)}-Instanzen",
-            "Das Backup ist abgeschlossen, einzelne Datenbankserver waren aber nicht erreichbar "
-            "und sind darin nicht enthalten.\n"
+            title,
+            "Das Backup ist abgeschlossen. " + " ".join(explanations) + "\n"
             f"Quelle: {socket.getfqdn()}\nBackup-ID: {run_id}\n"
             + "\n".join(f"{engine} {item['instance']}: {item['reason']}" for engine, item in entries),
             success=False,
             report_rows=[("Status", "Mit Warnung abgeschlossen"), ("Backup-ID", run_id)]
-            + [(f"Nicht gesichert: {engine} {item['instance']}", item["reason"]) for engine, item in entries],
+            + [(f"{'Nur Rohkopie' if engine == 'SQLite' else 'Nicht gesichert'}: {engine} {item['instance']}",
+                item["reason"]) for engine, item in entries],
         )
     except Exception:
-        LOG.exception("Warnmail ueber ausgelassene Datenbankserver konnte nicht gesendet werden")
+        LOG.exception("Warnmail ueber ausgelassene Objekte konnte nicht gesendet werden")
 
 
 def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, Any]:
@@ -2565,11 +3168,15 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
     pg_report["skipped_instances"] = preflight_result["postgresql_skipped"]
     CURRENT_PHASE = "crontab"
     crontab_report = backup_crontab(cfg, run_dir)
+    data_directories = dumped_data_directories(cfg, preflight_result["postgresql_instances"])
+    volume_plan = preflight_result["docker_volumes"]
+    CURRENT_PHASE = "sqlite"
+    sqlite_report = backup_sqlite(cfg, run_dir, sqlite_roots(cfg, data_directories, volume_plan))
+    replaced = sqlite_live_files(sqlite_report)
     CURRENT_PHASE = "filesystem"
-    fs_report = backup_filesystems(
-        cfg, remote_home, run_dir, previous,
-        dumped_data_directories(cfg, preflight_result["postgresql_instances"]),
-    )
+    fs_report = backup_filesystems(cfg, remote_home, run_dir, previous, data_directories, replaced)
+    CURRENT_PHASE = "volumes"
+    volume_report = backup_docker_volumes(cfg, run_dir, volume_plan, replaced)
     CURRENT_PHASE = "finalize"
     size_proc = ssh(cfg, f"du -sb -- {shlex.quote(run_dir)}", capture=True, timeout=1800)
     run_bytes = int(size_proc.stdout.split()[0])
@@ -2632,6 +3239,21 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
             "compressed_bytes": crontab_report["compressed_bytes"],
             "entry_count": crontab_report["entry_count"],
         },
+        "sqlite_data": {
+            "label": "SQLite-Datenbanken",
+            "kind": "sqlite-data",
+            "enabled": sqlite_report["enabled"],
+            "compressed_bytes": sqlite_report["compressed_bytes"],
+            "file_count": sqlite_report["database_count"],
+        },
+        "docker_volumes": {
+            "label": "Docker-Volumes",
+            "kind": "docker-volumes",
+            "enabled": volume_report["enabled"],
+            "logical_bytes": volume_report["logical_bytes"],
+            "stored_bytes": volume_report["stored_bytes"],
+            "file_count": volume_report["volume_count"],
+        },
     })
     report = {
         "status": "ok",
@@ -2644,7 +3266,8 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
         "logical_run_bytes": run_bytes,
         "protected_logical_bytes": sum(
             int(item["logical_bytes"]) for item in fs_report["sources"].values()
-        ) + int(db_report["estimated_bytes"]) + int(pg_report["estimated_bytes"]),
+        ) + int(db_report["estimated_bytes"]) + int(pg_report["estimated_bytes"])
+        + int(volume_report["logical_bytes"]),
         "previous_successful_backup": previous,
         "content_hashes": run_content_hashes(run_dir),
         "run_content_sha256": run_content_fingerprint(run_dir),
@@ -2657,6 +3280,8 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
         "mariadb": db_report,
         "postgresql": pg_report,
         "crontab": crontab_report,
+        "sqlite": sqlite_report,
+        "docker_volumes": volume_report,
         "filesystem": fs_report,
         "classifications": classifications,
     }
@@ -2666,7 +3291,8 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
     append_remote_log(cfg, f"{run_dir}/backup.log", report)
     write_remote_json(cfg, f"{run_dir}/.backup-ok", report)
     record_successful_backup(cfg, report)
-    post_status(cfg, "success", report)
+    # The list of databases can outgrow the portal's request limit; the manifest keeps it.
+    post_status(cfg, "success", {**report, "sqlite": without_details(sqlite_report, "files")})
     LOG.info(
         "BACKUP OK: run=%s duration=%.3fs volume=%s",
         run_id,
@@ -2674,7 +3300,10 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
         format_size(run_bytes),
     )
 
-    notify_degraded(cfg, run_id, pg_report["skipped_instances"], db_report["skipped_instances"])
+    notify_degraded(
+        cfg, run_id, pg_report["skipped_instances"], db_report["skipped_instances"],
+        sqlite_report["failed"], volume_report["failed"],
+    )
     notify_success = notifications_enabled(cfg, "success") or force_success_mail
     if notify_success:
         users_size = classifications["mariadb_users"]["compressed_bytes"]
@@ -2734,6 +3363,16 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
                  else "crontab nicht installiert" if crontab_report["enabled"]
                  else "durch Policy deaktiviert"),
             ),
+            (
+                "SQLite",
+                (f"{sqlite_report['database_count']} Datenbanken, {format_size(sqlite_report['compressed_bytes'])} "
+                 "komprimiert" if sqlite_report["enabled"] else "durch Policy deaktiviert"),
+            ),
+            (
+                "Docker-Volumes",
+                (f"{volume_report['volume_count']} Volumes, {format_size(volume_report['stored_bytes'])} gespeichert"
+                 if volume_report["enabled"] else "durch Policy deaktiviert"),
+            ),
             ("Vorheriges Backup", previous or "keines"),
         ])
         if db_report.get("instances"):
@@ -2746,6 +3385,10 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
             rows.append(("MariaDB nicht gesichert", describe_skipped_postgres(db_report["skipped_instances"])))
         if pg_report["skipped_instances"]:
             rows.append(("PostgreSQL nicht gesichert", describe_skipped_postgres(pg_report["skipped_instances"])))
+        if sqlite_report["failed"]:
+            rows.append(("SQLite nur als Rohkopie", describe_skipped_postgres(sqlite_report["failed"])))
+        if volume_report["failed"]:
+            rows.append(("Docker-Volumes nicht gesichert", describe_skipped_postgres(volume_report["failed"])))
         try:
             send_mail(
                 cfg,
@@ -2758,6 +3401,19 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
         except Exception:
             LOG.exception("Erfolgsmail konnte nicht gesendet werden")
     return report
+
+
+def warning_summary(report: dict[str, Any]) -> str:
+    """Name what a finished run could not save as planned, for the run list of the portal."""
+    parts = [
+        f"{len(items)} {label}" for label, section, key in (
+            ("PostgreSQL-Server nicht gesichert", "postgresql", "skipped_instances"),
+            ("MariaDB-Server nicht gesichert", "mariadb", "skipped_instances"),
+            ("SQLite-Datenbanken nur als Rohkopie", "sqlite", "failed"),
+            ("Docker-Volumes nicht gesichert", "docker_volumes", "failed"),
+        ) if (items := report.get(section, {}).get(key))
+    ]
+    return "; Warnung: " + ", ".join(parts) if parts else ""
 
 
 def main() -> int:
@@ -2837,7 +3493,8 @@ def main() -> int:
                 CURRENT_COMMAND_ID,
                 "success",
                 run_id=str(report["run_id"]),
-                message=f"Backup erfolgreich, Volumen {format_size(int(report['logical_run_bytes']))}",
+                message=f"Backup erfolgreich, Volumen {format_size(int(report['logical_run_bytes']))}"
+                + warning_summary(report),
             )
             return 0
         due, reason = backup_due(cfg, None)

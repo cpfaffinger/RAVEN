@@ -1123,6 +1123,33 @@ class PolicyUpdateTests(AgentTestCase):
         self.admin.submit(f"/policies/{self.policy_id}", **self.FORM, crontab_enabled="on")
         self.assertEqual(self.row(query, self.policy_id)["crontab_enabled"], 1)
 
+    def test_sqlite_and_volumes_are_off_until_a_policy_asks_for_them(self):
+        query = "SELECT sqlite_enabled,docker_volumes_enabled FROM backup_policies WHERE id=?"
+
+        def stored(policy_id):
+            return tuple(self.row(query, policy_id).values())
+
+        self.assertEqual(stored(self.policy_id), (0, 0))
+        self.admin.submit(f"/policies/{self.policy_id}", **self.FORM, sqlite_enabled="on", docker_volumes_enabled="on")
+        self.assertEqual(stored(self.policy_id), (1, 1))
+        with closing(core.db()) as connection:
+            payload = workers.policy_payload(connection, self.policy_id)
+        self.assertEqual((payload["sqlite_enabled"], payload["docker_volumes_enabled"]), (True, True))
+        body = self.poll(config_version=1).json()
+        config = core.tomllib.loads(base64.b64decode(body["config_update"]["content_b64"]).decode("utf-8"))
+        self.assertTrue(config["backup"]["sqlite_enabled"] and config["backup"]["docker_volumes_enabled"])
+        response = self.admin.submit(f"/policies/{self.policy_id}/duplicate", name="Assigned Kopie")
+        self.assertEqual(stored(int(response.headers["location"].split("/")[2].split("?")[0])), (1, 1))
+        self.admin.submit(f"/policies/{self.policy_id}", **self.FORM)
+        self.assertEqual(stored(self.policy_id), (0, 0))
+
+    def test_the_paths_tab_knows_exclusions_of_docker_volumes(self):
+        self.admin.submit(f"/policies/{self.policy_id}/exclusions", pattern="/var/lib/docker/volumes/models")
+        path = f"/policies/{self.policy_id}?tab=paths"
+        self.assertIn("keinen Ordner dieser Policy", self.admin.get(path).text)
+        self.admin.submit(f"/policies/{self.policy_id}", **self.FORM, docker_volumes_enabled="on")
+        self.assertIn("<code>/var/lib/docker/volumes/models</code></td><td>Docker-Volumes</td>", self.admin.get(path).text)
+
     def test_adding_a_path_bumps_its_assigned_clients(self):
         response = self.admin.submit(
             f"/policies/{self.policy_id}/paths", source_path="/srv/data", target_name="data", mode="tar"

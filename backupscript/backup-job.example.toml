@@ -12,6 +12,10 @@ mariadb_available = true
 mariadb_enabled = true
 mariadb_databases_enabled = true
 mariadb_users_enabled = true
+# Beide sind aus, wenn sie fehlen.
+sqlite_enabled = true
+docker_volumes_enabled = true
+exclude_patterns = ["/var/lib/docker/volumes/modelle"]
 min_remote_free_bytes = 21474836480
 database_split_threshold_bytes = 2147483648
 stream_attempts = 2

@@ -313,6 +313,23 @@ class PollTests(AgentTestCase):
         self.assertEqual(marker["classifications"]["root_crontab"]["kind"], "crontab")
         self.assertTrue(any("crontab -u root -l" in pipeline for pipeline in self.host.pipelines))
 
+    @unittest.skipUnless(os.name == "posix", "the agent runs on POSIX")
+    def test_a_damaged_database_ends_in_a_finished_run_with_a_warning(self):
+        self.cfg["backup"]["sqlite_enabled"] = True
+        self.cfg["backup"]["docker_volumes_enabled"] = True
+        broken = self.source / "broken.db"
+        broken.write_bytes(b"SQLite format 3\x00" + b"\xa5" * 4080)
+        self.portal.poll_answer = backup_command()
+        with mock.patch.object(backup_job, "docker_volume_list", return_value=([], None)):
+            self.assertEqual(self.run_main("--poll"), 0)
+        marker = json.loads(self.host.written[self.host.markers()[0]])
+        self.assertEqual(marker["sqlite"]["failed"][0]["instance"], str(broken))
+        self.assertTrue(marker["docker_volumes"]["enabled"])
+        self.assertIn("1 SQLite-Datenbanken nur als Rohkopie", self.portal.commands()[-1]["message"])
+        self.assertNotIn("files", self.portal.bodies(STATUS_URL)[-1]["payload"]["sqlite"])
+        self.assertIn(str(broken), self.send_mail.call_args.args[3])
+        self.assertFalse(any("--exclude-from" in pipeline for pipeline in self.host.pipelines))
+
     def test_not_due_without_force_posts_skipped(self):
         self.remember_recent_success()
         self.portal.poll_answer = backup_command()

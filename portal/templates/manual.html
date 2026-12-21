@@ -84,7 +84,7 @@ python3 /root/backup --config /root/backup-job.toml --force</code></pre>
 
     <section id="data" class="panel doc-section">
       <p class="eyebrow">06</p><h2>Backup-Inhalte und Format</h2>
-      <table class="doc-table"><thead><tr><th>Klassifizierung</th><th>Inhalt</th><th>Methode</th></tr></thead><tbody><tr><td><code>filesystem_&lt;zielname&gt;</code></td><td>In der Policy definierter lokaler Ordner</td><td><code>sync</code> oder <code>tar.zst</code></td></tr><tr><td><code>mariadb_users</code></td><td>Benutzer und Rechte</td><td>Komprimierte CREATE USER- und GRANT-Anweisungen als <code>.sql.zst</code></td></tr><tr><td><code>mariadb_schemas</code></td><td>Schema jeder Anwendungsdatenbank</td><td>Komprimierter Dump ohne Daten als <code>.sql.zst</code>, ohne <code>CREATE DATABASE</code> und <code>USE</code></td></tr><tr><td><code>mariadb_data</code></td><td>Daten je Datenbank</td><td><code>mariadb-dump | zstd | ssh</code></td></tr></tbody></table>
+      <table class="doc-table"><thead><tr><th>Klassifizierung</th><th>Inhalt</th><th>Methode</th></tr></thead><tbody><tr><td><code>filesystem_&lt;zielname&gt;</code></td><td>In der Policy definierter lokaler Ordner</td><td><code>sync</code> oder <code>tar.zst</code></td></tr><tr><td><code>mariadb_users</code></td><td>Benutzer und Rechte</td><td>Komprimierte CREATE USER- und GRANT-Anweisungen als <code>.sql.zst</code></td></tr><tr><td><code>mariadb_schemas</code></td><td>Schema jeder Anwendungsdatenbank</td><td>Komprimierter Dump ohne Daten als <code>.sql.zst</code>, ohne <code>CREATE DATABASE</code> und <code>USE</code></td></tr><tr><td><code>mariadb_data</code></td><td>Daten je Datenbank</td><td><code>mariadb-dump | zstd | ssh</code></td></tr><tr><td><code>sqlite_data</code></td><td>Jede SQLite-Datenbank in den Ordnern und Volumes</td><td>Online-Backup mit <code>quick_check</code>, als <code>.zst</code>; ersetzt die Live-Datei im Archiv</td></tr><tr><td><code>docker_volumes</code></td><td>Jedes nicht ausgeschlossene Docker-Volume</td><td><code>tar.zst</code> je Volume</td></tr></tbody></table>
       <p>Systemdatenbanken wie <code>information_schema</code>, <code>performance_schema</code>, <code>mysql</code> und <code>sys</code> werden nicht als normale Anwendungsdatenbanken exportiert. Benutzer und Grants werden separat und nur bei aktivierter Benutzeroption gesichert. Große Datenbanken wechseln ab der konfigurierten Schwelle auf einen Tabellen-Fallback.</p>
       <h3>Zielstruktur</h3>
       <pre><code>/home/backup_&lt;slug&gt;/
@@ -95,6 +95,8 @@ python3 /root/backup --config /root/backup-job.toml --force</code></pre>
     ├── filesystem/&lt;zielname&gt;.tar.zst
     ├── filesystem/&lt;zielname&gt;.tar.zst.index.zst
     ├── postgresql/&lt;instanz&gt;/{globals.sql.zst,databases/,config/,restore.sh}
+    ├── sqlite/{&lt;pfad der datenbank&gt;.zst,restore.sh}
+    ├── volumes/{&lt;name&gt;.tar.zst,restore.sh}
     ├── backup.log
     ├── manifest.json
     └── .backup-ok</code></pre>
@@ -174,6 +176,11 @@ PSQL="docker exec -i &lt;container&gt; psql -U postgres" sh restore.sh app      
 PSQL="docker exec -i -e PGPORT=33026 &lt;container&gt; psql -U postgres" sh restore.sh   # Ziel auf anderem Port</code></pre>
       <p>Jeder Socket <code>.s.PGSQL.&lt;port&gt;</code> ist ein eigener Server; der Agent übergibt den Port als <code>PGPORT</code> und fragt einen Container ohne Socket über TCP <code>127.0.0.1</code> mit dem Passwort aus dem Container. Ein zweiter Server bekommt den Port im Instanznamen (<code>local_5433</code>); <code>manifest.json</code> nennt unter <code>connection</code>, wie die Quelle erreicht wurde.</p>
       <p>Die Meldung von <code>pg_dump</code> über zirkuläre Fremdschlüssel (<code>hypertable</code>, <code>chunk</code>, <code>continuous_agg</code>) ist bei TimescaleDB normal und für einen vollständigen Dump unkritisch; das Log führt sie als Info.</p>
+      <h3>Docker-Volumes und SQLite</h3><ol><li>Den ganzen Lauf samt <code>volumes/</code> und <code>sqlite/</code> auf den Zielhost kopieren und die Container anhalten, die die Daten nutzen.</li><li>Zuerst Ordner und Volumes, dann SQLite: Eine gedumpte Datenbank fehlt im Archiv ihres Ordners oder Volumes.</li><li>Beide <code>restore.sh</code> laufen als root, prüfen jede Datei gegen ihre SHA-256-Prüfsumme und stellen Besitzer und Rechte wieder her. Vorhandenes ersetzen sie nie; alte Dateien samt <code>-wal</code>, <code>-shm</code> und <code>-journal</code> vorher beiseitelegen.</li><li>Ohne Eingriff proben: mit <code>ZIEL=/tmp/probe</code> landet alles unter diesem Ordner.</li></ol>
+      <pre><code>ZIEL=/tmp/probe sh volumes/restore.sh            # alle Volumes nach /tmp/probe/&lt;name&gt;/_data
+ZIEL=docker sh volumes/restore.sh app_data       # in das Docker-Volume, legt es bei Bedarf an
+ZIEL=/tmp/probe sh sqlite/restore.sh             # alle Datenbanken unterhalb von /tmp/probe
+ZIEL=/ sh sqlite/restore.sh /etc/app/data.db     # eine Datenbank an ihren Ort</code></pre>
       <h3>Root-Crontab</h3><ol><li>Unter <code>system/root-crontab.txt.zst</code> liegt die Ausgabe von <code>crontab -l</code> des Benutzers root; fehlt die Datei, hatte der Host keine Crontab.</li><li>Prüfen und als Crontab von root einspielen.</li></ol>
       <pre><code>zstd -dc system/root-crontab.txt.zst
 zstd -dc system/root-crontab.txt.zst | crontab -u root -</code></pre>

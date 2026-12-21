@@ -11,6 +11,8 @@ RAVEN verbindet ein TLS-geschütztes Verwaltungsportal mit einem schlanken Pytho
 - je Policy einstellbar, bei welchen Backup-Ereignissen eine Mail entsteht, und je Checker-Lauf, bei welchen Prüfergebnissen
 - MariaDB-Dumps lokal und automatisch erkannter MariaDB-/MySQL-Container einschließlich optionaler Benutzer und Rechte
 - PostgreSQL-Dumps lokaler Cluster und automatisch erkannter Docker-Container einschließlich Rollen, auf jedem Port und Socket
+- geprüfte Online-Dumps aller SQLite-Datenbanken in den gesicherten Ordnern und Volumes
+- Docker-Volumes als eigene Archive; neue Volumes sind ohne Zutun dabei
 - zentrales Scheduling mit zufälligem Startversatz, Laufstatus, Protokolle, Rotation und Speicherwarnungen
 - Erkennung unveränderter Sicherungen über SHA-256-Prüfsummen statt über die Byte-Größe
 - Backup Explorer für Verzeichnisse, Zstandard-Archive und einzelne Downloads
@@ -367,6 +369,41 @@ Läuft der Zielserver nicht auf Port 5432 am Standard-Socket, Port und gegebenen
 ```sh
 PSQL="docker exec -i -e PGPORT=33026 <container> psql -U postgres" sh restore.sh
 PSQL="runuser -u postgres -- psql -p 5433" sh restore.sh          # zweiter lokaler Cluster
+```
+
+## SQLite
+
+Eine SQLite-Datei, die im Betrieb kopiert wird, kann unbrauchbar sein. Mit der Policy-Option **SQLite-Datenbanken** sucht der Agent deshalb in allen Ordnern der Policy und in den gesicherten Docker-Volumes nach Datenbanken und dumpt jede über SQLites Online-Backup-API. Für bestehende Policies ist die Option aus.
+
+- Erkannt wird am Dateikopf (`SQLite format 3`), nicht an der Endung. Leere Dateien sind keine Datenbank und kein Fehler. Ausschlüsse der Policy gelten auch hier; Datenverzeichnisse gedumpter PostgreSQL-Server werden nicht durchsucht.
+- Der Dump enthält auch, was nur im WAL steht. Schreiber laufen im WAL-Modus weiter. Bleibt eine Datenbank gesperrt, gibt der Agent nach zwei Minuten auf.
+- Jeder Dump durchläuft `PRAGMA quick_check`, bevor er als `sqlite/<pfad>.zst` abgelegt wird. Bis dahin liegt er neben der Zustandsdatei unter `/var/lib/raven-backup`, das so viel freien Platz braucht wie die größte Datenbank plus 256 MB.
+- Nur nach gelungenem Dump fehlen die Live-Datei und ihre `-wal`, `-shm` und `-journal` im Archiv des Ordners. Sonst bleibt dort die Rohkopie, und mit „Mail bei Fehler“ nennt eine Warnmail Datei und Ursache. Der Lauf selbst gilt als erfolgreich.
+
+## Docker-Volumes
+
+Mit der Policy-Option **Docker-Volumes** wird jedes Volume des Hosts als `volumes/<name>.tar.zst` gesichert, mit numerischen Besitzern, Rechten, ACLs und erweiterten Attributen. Für bestehende Policies ist auch sie aus. Ein neues Volume ist beim nächsten Lauf dabei. Ausgelassen werden nur
+
+- Volumes, die die Policy ausschließt: `/var/lib/docker/volumes/<name>` oder ein Namensmuster wie `*_cache`; ein tieferer Pfad wie `/var/lib/docker/volumes/<name>/_data/tmp` nimmt nur diesen Teil aus
+- Datenverzeichnisse, die ein PostgreSQL- oder MariaDB-Dump desselben Laufs abdeckt; ist der Server nicht erreichbar, kommt das Volume als Rohkopie mit
+- leere Volumes und solche, die ohnehin unter einem Ordner der Policy liegen
+
+Log und Manifest (`docker_volumes.volumes`) nennen für jedes Volume Status und Grund. Was sich nicht sichern lässt – fremder Treiber, nicht eingehängtes Netzlaufwerk, Lesefehler, Docker antwortet nicht –, steht zusätzlich in der Warnmail. Hosts ohne Docker bleiben unberührt.
+
+Ändert sich eine Datei, während `tar` sie liest (Exit-Code 1), ist das eine Warnung im Log. Ab Exit-Code 2 gilt das Archiv als fehlgeschlagen. Jedes Archiv und jeder Dump wird auf dem Ziel mit `zstd -t` zurückgelesen, bevor er seinen endgültigen Namen bekommt.
+
+### SQLite und Volumes wiederherstellen
+
+Neben den Dateien liegt je ein `restore.sh`. Beide prüfen jede Datei gegen ihre SHA-256-Prüfsumme, stellen Besitzer und Rechte her und ersetzen nie etwas Vorhandenes. Sie brauchen root, `zstd` und GNU `tar`. Zuerst Ordner und Volumes, dann SQLite, denn gedumpte Datenbanken fehlen in den Archiven.
+
+```sh
+# Probe, ohne Live-Daten zu berühren
+ZIEL=/tmp/probe sh volumes/restore.sh             # nach /tmp/probe/<volume>/_data
+ZIEL=/tmp/probe sh sqlite/restore.sh              # nach /tmp/probe/<pfad der quelle>
+
+# Ernstfall: Container anhalten, alte Dateien samt -wal, -shm und -journal beiseitelegen
+ZIEL=docker sh volumes/restore.sh app_data        # legt das Volume bei Bedarf mit seinen Labels an
+ZIEL=/ sh sqlite/restore.sh /etc/app/data.db /var/lib/docker/volumes/app_data/_data/app.db
 ```
 
 ## Lokale MariaDB

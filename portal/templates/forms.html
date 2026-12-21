@@ -30,11 +30,13 @@
     <label>Mindestens behaltene Stände<small>Unabhängig vom Alter</small><input type="number" name="minimum_snapshots_to_keep" min="1" max="100" value="{{ policy.minimum_snapshots_to_keep }}" required></label>
   </div>
 </div></div>
-<div class="setting"><div><h2>Datenbanken und System</h2><p class="muted">Der Agent findet MariaDB, lokale PostgreSQL-Cluster und PostgreSQL-Container selbst. Server ohne sie bleiben unberührt.</p></div><div class="setting-body options">
+<div class="setting"><div><h2>Datenbanken und System</h2><p class="muted">Der Agent findet MariaDB, PostgreSQL, SQLite-Dateien und Docker-Volumes selbst. Server ohne sie bleiben unberührt.</p></div><div class="setting-body options">
   {{ option('mariadb_databases_enabled', 'MariaDB-Datenbanken', policy.mariadb_databases_enabled, 'Schemas, Trigger, Routinen, Events und Nutzdaten, lokal und in MariaDB-/MySQL-Containern') }}
   {{ option('mariadb_users_enabled', 'MariaDB-Benutzer und Rechte', policy.mariadb_users_enabled, 'CREATE USER- und GRANT-Anweisungen') }}
   {{ option('postgresql_databases_enabled', 'PostgreSQL-Datenbanken', policy.postgresql_databases_enabled, 'Konsistenter pg_dump jeder Datenbank, je Instanz getrennt') }}
   {{ option('postgresql_roles_enabled', 'PostgreSQL-Rollen und Rechte', policy.postgresql_roles_enabled, 'Rollen, Mitgliedschaften und Tablespaces') }}
+  {{ option('sqlite_enabled', 'SQLite-Datenbanken', policy.sqlite_enabled, 'Geprüfter Online-Dump jeder SQLite-Datei in den Ordnern und Volumes, statt der Live-Datei im Archiv') }}
+  {{ option('docker_volumes_enabled', 'Docker-Volumes', policy.docker_volumes_enabled, 'Jedes Volume als eigenes Archiv, auch neue; Ausnahmen über die Ausschlüsse') }}
   {{ option('crontab_enabled', 'Crontab von root', policy.crontab_enabled, 'Ausgabe von crontab -l') }}
 </div></div>
 <div class="setting"><div><h2>Mail</h2><p class="muted">Empfänger sind die Portal-Benutzer mit aktivierter Mailoption. Ohne SMTP versendet der Agent nichts.</p></div><div class="setting-body options">
