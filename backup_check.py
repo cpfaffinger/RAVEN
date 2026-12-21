@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
@@ -231,6 +231,29 @@ def remove_snapshot(snapshot: Path, user_home: Path, *, dry_run: bool, timeout: 
     if not dry_run:
         shutil.rmtree(resolved)
     return logical_bytes
+
+
+def cleanup_due(cfg: dict[str, Any], state: dict[str, Any]) -> bool:
+    """Tell whether the daily retention is open: its hour has begun since the last one.
+
+    The hour only marks the earliest time. A checker that runs less than hourly,
+    or whose start drifts past the hour, makes up for it with its next run;
+    otherwise old runs would stay and fill the target.
+    """
+    now = local_now()
+    run_hour = int(cfg.get("cleanup", {}).get("run_hour", 23))
+    try:
+        last = datetime.fromisoformat(str(state.get("last_cleanup_at")))
+    except ValueError:
+        if now.hour == run_hour:
+            return True
+        # Nothing is known yet: start counting here instead of deleting at any hour.
+        state["last_cleanup_at"] = now.isoformat()
+        return False
+    slot = now.replace(hour=run_hour, minute=0, second=0, microsecond=0)
+    if slot > now:
+        slot -= timedelta(days=1)
+    return last < slot
 
 
 def cleanup_backups(
@@ -924,9 +947,11 @@ def main() -> int:
         except Exception as exc:
             results.append(Result("BACKUP_TARGET_STORAGE", "ERROR", "storage", None, None, str(exc)))
         try:
-            cleanup_result = cleanup_backups(cfg, dry_run=args.dry_run)
-            if cleanup_result:
-                results.append(cleanup_result)
+            if args.dry_run or cleanup_due(cfg, state):
+                cleanup_result = cleanup_backups(cfg, dry_run=args.dry_run, ignore_run_hour=True)
+                if cleanup_result:
+                    results.append(cleanup_result)
+                    state["last_cleanup_at"] = local_now().isoformat()
         except Exception as exc:
             results.append(Result("BACKUP_TARGET_CLEANUP", "ERROR", "cleanup", None, None, str(exc)))
         if not results:

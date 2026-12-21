@@ -359,6 +359,56 @@ class NotificationTests(MainTestCase):
         self.send_mail.assert_not_called()
 
 
+class CleanupHourTests(MainTestCase):
+    """The retention runs once a day from its hour on, however rarely the checker runs."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["cleanup"] = {
+            "enabled": True, "run_hour": 23, "snapshot_retention_days": 7, "minimum_snapshots_to_keep": 1,
+        }
+        self.now = self.at(15, 12)
+        self.marked_run(self.home(), 1)
+        self.cleanup = self.start(mock.patch.object(
+            backup_check, "cleanup_backups", side_effect=lambda *_args, **_kwargs: backup_check.Result(
+                "BACKUP_TARGET_CLEANUP", "OK", "cleanup", None, 0, "aufgeraeumt")))
+
+    @staticmethod
+    def at(day, hour, minute=0):
+        return NOW.replace(day=day, hour=hour, minute=minute, second=5)
+
+    def cleaned_at(self, *moments):
+        cleaned = []
+        for moment in moments:
+            self.now = moment
+            self.cleanup.reset_mock()
+            self.check()
+            if self.cleanup.called:
+                cleaned.append(moment)
+        return cleaned
+
+    def test_an_hourly_checker_cleans_up_in_the_hour(self):
+        moments = [self.at(15, hour) for hour in range(12, 24)] + [self.at(16, hour) for hour in range(24)]
+        self.assertEqual(self.cleaned_at(*moments), [self.at(15, 23), self.at(16, 23)])
+
+    def test_a_short_interval_cleans_up_once(self):
+        moments = [self.at(15, 23, minute) for minute in range(0, 60, 5)]
+        self.assertEqual(self.cleaned_at(*moments), [self.at(15, 23)])
+
+    def test_a_missed_hour_is_made_up_for(self):
+        moments = (self.at(15, 23), self.at(16, 22, 59), self.at(17, 0), self.at(17, 1))
+        self.assertEqual(self.cleaned_at(*moments), [self.at(15, 23), self.at(17, 0)])
+
+    def test_a_checker_that_never_runs_in_the_hour_still_cleans_up(self):
+        moments = [self.at(day, 8) for day in range(15, 19)]
+        self.assertEqual(self.cleaned_at(*moments), moments[1:])
+
+    def test_a_dry_run_shows_the_cleanup_and_does_not_count(self):
+        self.check("--dry-run")
+        self.assertTrue(self.cleanup.call_args.kwargs["dry_run"])
+        self.assertEqual(self.cleaned_at(self.at(15, 23)), [self.at(15, 23)])
+
+
 class MirrorFileTests(MainTestCase):
     def setUp(self):
         super().setUp()

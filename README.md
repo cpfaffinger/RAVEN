@@ -109,7 +109,7 @@ Der Assistent installiert und validiert zuerst sämtliche System- und Python-Abh
 | Checker-Intervall | Abstand zentraler Backupprüfungen | `60` Minuten |
 | Freispeichergrenze | Alarm, wenn der freie Anteil darunter fällt | `15` Prozent |
 | Aufbewahrung | Initiale Policy-Retention für vollständige persistente Backup-Stände | `7` Tage |
-| Cleanup-Stunde | Lokale Stunde für die tägliche Rotation | `23` Uhr |
+| Cleanup-Stunde | Lokale Stunde, ab der die tägliche Rotation läuft; war der Checker in dieser Stunde nicht aktiv, holt sein nächster Lauf sie nach | `23` Uhr |
 | Bestandsimport | Import vorhandener `backup_*`-Systemkonten | aktiviert |
 | TLS-Modus | Cloudflare-DNS-Automatik, manueller DNS-Fallback, HTTP-01 oder vorhandene Zertifikatsdateien | `letsencrypt-dns-cloudflare` |
 
