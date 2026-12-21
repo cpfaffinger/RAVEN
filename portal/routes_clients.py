@@ -19,7 +19,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from core import (
     HOME_ROOT, HOST_RE, USERNAME_RE, application_settings, client_already_deployed, db,
     decrypt_deployment_token, encrypt_deployment_token, format_size, now_iso, now_ts,
-    system_account_exists, token_hash,
+    open_ssh_directory, system_account_exists, token_hash,
 )
 from auth import audit, require_user, verify_csrf
 from rendering import checker_results, policy_mail_summary, render
@@ -68,12 +68,9 @@ def provision_system_user(username: str, home: Path) -> None:
             text=True,
         )
     account = pwd.getpwnam(username)
-    ssh_dir = home / ".ssh"
-    ssh_dir.mkdir(mode=0o700, exist_ok=True)
     os.chown(home, account.pw_uid, account.pw_gid)
-    os.chown(ssh_dir, account.pw_uid, account.pw_gid)
     os.chmod(home, 0o700)
-    os.chmod(ssh_dir, 0o700)
+    os.close(open_ssh_directory(account))
 
 
 @router.post("/clients/new", response_class=HTMLResponse)
@@ -180,6 +177,8 @@ def client_detail(request: Request, client_id: int):
     try:
         agent_payload = json.loads(client["last_payload"] or "{}")
     except (TypeError, json.JSONDecodeError):
+        agent_payload = {}
+    if not isinstance(agent_payload, dict):
         agent_payload = {}
     # Older agents reported no command, so their log is found through the run it belongs to.
     log_by_command = {item["command_id"]: item["id"] for item in run_logs if item["command_id"]}

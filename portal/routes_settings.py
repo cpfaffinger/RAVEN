@@ -383,6 +383,14 @@ def users_page(request: Request):
     )
 
 
+def accepted_password(password: str) -> str:
+    """Return the hash of a new password, or tell why it is refused."""
+    try:
+        return hash_password(password)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.post("/users", response_class=HTMLResponse)
 def user_create(
     request: Request,
@@ -405,8 +413,8 @@ def user_create(
         raise HTTPException(400, str(exc)) from exc
     if receive_notifications and not email:
         raise HTTPException(400, "Fuer Mailbenachrichtigungen ist eine E-Mail-Adresse erforderlich")
+    encoded = accepted_password(password)
     try:
-        encoded = hash_password(password)
         with db() as connection:
             connection.execute(
                 "INSERT INTO users(username,display_name,password_hash,role,email,receive_notifications,created_at) "
@@ -498,7 +506,7 @@ def user_toggle(request: Request, user_id: int, csrf_token: str = Form(...)):
 def user_password(request: Request, user_id: int, password: str = Form(...), csrf_token: str = Form(...)):
     actor = require_user(request, admin=True)
     verify_csrf(actor, csrf_token)
-    encoded = hash_password(password)
+    encoded = accepted_password(password)
     with db() as connection:
         target = connection.execute("SELECT username FROM users WHERE id=?", (user_id,)).fetchone()
         if not target:

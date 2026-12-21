@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import time
 from urllib.parse import quote
@@ -41,7 +42,7 @@ def login(request: Request, username: str = Form(...), password: str = Form(...)
     with db() as connection:
         user = connection.execute("SELECT * FROM users WHERE username=? AND active=1", (username.strip(),)).fetchone()
     if not user or not verify_password(password, user["password_hash"]):
-        LOGIN_FAILURES[ip].append(time.time())
+        LOGIN_FAILURES.setdefault(ip, []).append(time.time())
         audit(request, "login.failed", username)
         time.sleep(0.4)
         return render(request, "login.html", {"error": "Benutzername oder Passwort ist falsch."}, 401)
@@ -102,9 +103,9 @@ async def login_passkey(request: Request):
             stored_sign_count=int(stored["sign_count"]),
         )
     except passkeys.WebAuthnError as exc:
-        LOGIN_FAILURES[ip].append(time.time())
+        LOGIN_FAILURES.setdefault(ip, []).append(time.time())
         audit(request, "login.passkey_failed", stored["username"] if stored else credential_id[:64], str(exc))
-        time.sleep(0.4)
+        await asyncio.sleep(0.4)
         return JSONResponse({"error": f"Anmeldung mit Passkey fehlgeschlagen: {exc}"}, status_code=401)
     LOGIN_FAILURES.pop(ip, None)
     with db() as connection:

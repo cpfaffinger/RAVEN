@@ -21,7 +21,7 @@ from fastapi.routing import APIRoute  # noqa: E402
 from portal_harness import (  # noqa: E402
     AGENT_SCRIPT, PORTAL_MODULES, WORKER_THREADS, PortalTestCase, hours_ago, hours_ahead, portal_app as app,
     portal_auth as auth, portal_core as core, portal_routes_dashboard as routes_dashboard,
-    portal_workers as workers,
+    portal_routes_agent_api as agent_api, portal_workers as workers,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -417,6 +417,15 @@ class SessionTests(PortalTestCase):
         self.assertEqual(response.status_code, 429)
         self.assertEqual(self.count("sessions"), 0)
 
+    def test_a_failed_passkey_does_not_hold_up_the_portal(self):
+        # The route is asynchronous: a blocking sleep would stop every other request.
+        self.patch(time, "sleep", side_effect=AssertionError("blocks the event loop"))
+        client = self.client()
+        flow = client.post("/login/passkey/options").json()["flow"]
+        response = client.post("/login/passkey", json={"flow": flow, "id": "unknown"})
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(len(auth.LOGIN_FAILURES["testclient"]), 1)
+
     def test_a_disabled_user_cannot_log_in(self):
         self.patch(time, "sleep")
         self.execute("UPDATE users SET active=0 WHERE username='operator'")
@@ -441,6 +450,145 @@ class SessionTests(PortalTestCase):
         client = self.session("viewer")
         self.assertEqual(client.post("/logout", data={"csrf_token": "wrong"}).status_code, 403)
         self.assertEqual(client.get("/").status_code, 200)
+
+
+class UserFormTests(PortalTestCase):
+    def test_a_short_password_is_refused_with_a_reason(self):
+        admin = self.session("admin")
+        target = self.add_user("operator", "viewer")
+        for path, form in (
+            ("/users", {"username": "newcomer", "display_name": "New", "role": "viewer"}),
+            (f"/users/{target}/password", {}),
+        ):
+            with self.subTest(path):
+                response = admin.submit(path, password="kurz", **form)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("mindestens 12 Zeichen", response.text)
+        self.assertEqual(self.count("users", "username='newcomer'"), 0)
+        self.assertEqual(self.row("SELECT password_hash FROM users WHERE id=?", target)["password_hash"], "!")
+
+
+class ActivityFeedTests(PortalTestCase):
+    def test_the_feed_shows_local_time(self):
+        moment = datetime(2026, 7, 1, 21, 30, tzinfo=timezone.utc)
+        self.insert("audit_log", action="logout", target="x", details="", created_at=moment.isoformat())
+        entry = routes_dashboard.activity_feed("admin")[0]
+        self.assertEqual(entry["when"], moment.astimezone().strftime("%d.%m. %H:%M"))
+
+    def test_every_audited_action_has_a_label(self):
+        sources = Path(core.__file__).parent.glob("*.py")
+        actions = {
+            action for source in sources
+            for action in re.findall(r'audit\(\s*(?:request|None),\s*"([a-z_.]+)"', source.read_text(encoding="utf-8"))
+        }
+        self.assertGreater(len(actions), 30)
+        self.assertEqual(actions - set(routes_dashboard.AUDIT_LABELS), set())
+
+    def test_a_refused_passkey_counts_as_a_failure(self):
+        self.insert("audit_log", action="login.passkey_failed", target="x", details="", created_at=core.now_iso())
+        self.assertEqual(routes_dashboard.activity_feed("admin")[0]["status"], "failure")
+
+
+class AuthorizedKeyTests(unittest.TestCase):
+    """The home belongs to the backup account, so root must not follow what lies in it."""
+
+    OLD = "restrict ssh-ed25519 AAAAold raven-client:7"
+    NEW = "restrict ssh-ed25519 AAAAnew raven-client:7"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.account = SimpleNamespace(pw_dir=str(self.home), pw_uid=os.getuid(), pw_gid=os.getgid())
+        self.keys = self.home / ".ssh" / "authorized_keys"
+
+    def install(self):
+        core.install_authorized_key(self.account, self.NEW, "raven-client:7")
+
+    def test_the_key_is_written_for_the_account_alone(self):
+        self.install()
+        self.assertEqual(self.keys.read_text(), self.NEW + "\n")
+        self.assertEqual(self.keys.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.keys.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_only_the_key_of_the_client_is_replaced(self):
+        self.keys.parent.mkdir()
+        self.keys.write_text(f"ssh-ed25519 AAAAother jemand\n{self.OLD}\n")
+        self.install()
+        self.assertEqual(self.keys.read_text().splitlines(), ["ssh-ed25519 AAAAother jemand", self.NEW])
+        self.assertEqual([path.name for path in self.keys.parent.iterdir()], ["authorized_keys"])
+
+    def test_a_linked_key_file_is_refused_and_its_target_left_alone(self):
+        victim = self.root / "root-keys"
+        victim.write_text("victim\n")
+        victim.chmod(0o644)
+        self.keys.parent.mkdir()
+        self.keys.symlink_to(victim)
+        with self.assertRaises(RuntimeError):
+            self.install()
+        self.assertEqual(victim.read_text(), "victim\n")
+        self.assertEqual(victim.stat().st_mode & 0o777, 0o644)
+
+    def test_a_linked_ssh_directory_is_refused(self):
+        victim = self.root / "root-ssh"
+        victim.mkdir(mode=0o755)
+        (self.home / ".ssh").symlink_to(victim)
+        with self.assertRaises(RuntimeError):
+            self.install()
+        self.assertEqual(list(victim.iterdir()), [])
+        self.assertEqual(victim.stat().st_mode & 0o777, 0o755)
+
+    def test_a_pipe_in_place_of_the_key_file_is_refused(self):
+        self.keys.parent.mkdir()
+        os.mkfifo(self.keys)
+        with self.assertRaises(RuntimeError):
+            self.install()
+
+
+class OnboardingTests(PortalTestCase):
+    KEY = "ssh-ed25519 " + base64.b64encode(b"k" * 51).decode()
+
+    def setUp(self):
+        super().setUp()
+        self.agent = self.add_client("alpha", agent_token_hash=None)
+        self.home = self.scratch / "home"
+        self.home.mkdir()
+        account = SimpleNamespace(pw_dir=str(self.home), pw_uid=os.getuid(), pw_gid=os.getgid())
+        self.patch(agent_api.pwd, "getpwnam", return_value=account)
+        host_key = self.scratch / "host.pub"
+        host_key.write_text("ssh-ed25519 AAAAhost root@target\n")
+        self.patch(agent_api, "Path", side_effect=lambda path: host_key if "ssh_host_" in str(path) else Path(path))
+        self.insert(
+            "deployment_tokens", token_hash=core.token_hash("deploy"), client_id=self.agent.id,
+            expires_at=core.now_ts() + 600, created_at=core.now_iso(),
+        )
+
+    def register(self):
+        return self.client().post(
+            "/api/onboard/register", headers=bearer("deploy"),
+            json={"public_key": self.KEY, "source_hostname": "alpha.test", "has_mariadb": False},
+        )
+
+    def test_a_source_registers_its_key_once(self):
+        response = self.register()
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            (self.home / ".ssh" / "authorized_keys").read_text(),
+            f"restrict {self.KEY} raven-client:{self.agent.id}\n",
+        )
+        self.assertEqual(self.register().status_code, 401)
+
+    def test_a_linked_key_file_stops_the_registration(self):
+        victim = self.scratch / "victim"
+        victim.write_text("victim\n")
+        (self.home / ".ssh").mkdir()
+        (self.home / ".ssh" / "authorized_keys").symlink_to(victim)
+        self.assertEqual(self.register().status_code, 409)
+        self.assertEqual(victim.read_text(), "victim\n")
+        row = self.row("SELECT agent_token_hash FROM clients WHERE id=?", self.agent.id)
+        self.assertIsNone(row["agent_token_hash"])
 
 
 class AgentTestCase(PortalTestCase):
@@ -715,6 +863,37 @@ class AgentStatusTests(AgentTestCase):
     def test_a_body_that_is_no_json_is_refused(self):
         response = self.http.post("/api/agent/status", content=b"nonsense", headers=self.agent.headers)
         self.assertEqual(response.status_code, 400)
+
+    def test_a_payload_that_is_no_object_is_refused(self):
+        # The overview reads fields from every stored payload.
+        for payload in (["x"], "x", 5):
+            with self.subTest(payload):
+                response = self.http.post(
+                    "/api/agent/status", json={"event": "success", "payload": payload}, headers=self.agent.headers
+                )
+                self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.count("status_events"), 0)
+        self.assertEqual(self.session("admin").get("/").status_code, 200)
+
+    def test_a_body_that_is_no_object_is_refused_everywhere(self):
+        command_id = self.add_command(self.agent.id, status="running")
+        for path in ("status", "logs", f"commands/{command_id}"):
+            with self.subTest(path):
+                response = self.http.post(f"/api/agent/{path}", json=["x"], headers=self.agent.headers)
+                self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.http.post("/api/agent/poll", json=["x"], headers=self.agent.headers).status_code, 200)
+
+    def test_an_older_payload_that_is_no_object_does_not_break_the_pages(self):
+        self.insert(
+            "status_events", client_id=self.agent.id, event="success", payload='["x"]', created_at=core.now_iso()
+        )
+        self.execute("UPDATE clients SET last_event='success',last_payload='[1]' WHERE id=?", self.agent.id)
+        admin = self.session("admin")
+        for path in ("/", f"/clients/{self.agent.id}"):
+            self.assertEqual(admin.get(path).status_code, 200, path)
+
+    def test_a_run_id_that_is_no_text_does_not_break_the_report(self):
+        self.assertEqual(self.report("success", run_id={"a": 1}).status_code, 200)
 
     def test_started_opens_the_command_and_the_client(self):
         command_id = self.add_command(self.agent.id, status="claimed")

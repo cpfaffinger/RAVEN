@@ -97,6 +97,73 @@ def decrypt_deployment_token(value: str) -> str:
         raise RuntimeError("Deployment-Token kann nicht entschluesselt werden") from exc
 
 
+def open_ssh_directory(account: Any) -> int:
+    """Open ~/.ssh of a backup account, creating it if needed, and return its descriptor.
+
+    The home belongs to the account, and whoever holds a source server can log
+    in as it. A link placed there must not lead the root portal to another
+    file, so nothing below the home is reached through a path.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        home = os.open(account.pw_dir, flags)
+        try:
+            try:
+                os.mkdir(".ssh", 0o700, dir_fd=home)
+            except FileExistsError:
+                pass
+            directory = os.open(".ssh", flags, dir_fd=home)
+        finally:
+            os.close(home)
+    except OSError as exc:
+        raise RuntimeError(f"unsicheres SSH-Verzeichnis in {account.pw_dir}: {exc.strerror}") from exc
+    try:
+        os.fchown(directory, account.pw_uid, account.pw_gid)
+        os.fchmod(directory, 0o700)
+    except OSError:
+        os.close(directory)
+        raise
+    return directory
+
+
+def install_authorized_key(account: Any, line: str, marker: str) -> None:
+    """Put one key into the account's authorized_keys, replacing the line with the same marker."""
+    directory = open_ssh_directory(account)
+    try:
+        lines: list[str] = []
+        try:
+            current = os.open(
+                "authorized_keys", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory
+            )
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise RuntimeError(f"unsichere authorized_keys in {account.pw_dir}: {exc.strerror}") from exc
+        else:
+            with os.fdopen(current, encoding="utf-8", errors="surrogateescape") as handle:
+                details = os.fstat(handle.fileno())
+                if not statlib.S_ISREG(details.st_mode) or details.st_uid != account.pw_uid:
+                    raise RuntimeError(f"unsichere authorized_keys in {account.pw_dir}: fremde oder keine Datei")
+                lines = [item for item in handle.read().splitlines() if marker not in item.split()]
+        temporary = f".authorized_keys.{secrets.token_hex(8)}"
+        descriptor = os.open(
+            temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8", errors="surrogateescape") as handle:
+                handle.write("\n".join([*lines, line]) + "\n")
+                handle.flush()
+                os.fchown(handle.fileno(), account.pw_uid, account.pw_gid)
+                os.fchmod(handle.fileno(), 0o600)
+                os.fsync(handle.fileno())
+            os.rename(temporary, "authorized_keys", src_dir_fd=directory, dst_dir_fd=directory)
+        except BaseException:
+            os.unlink(temporary, dir_fd=directory)
+            raise
+    finally:
+        os.close(directory)
+
+
 def hash_password(password: str) -> str:
     if len(password) < 12:
         raise ValueError("Passwort muss mindestens 12 Zeichen lang sein")

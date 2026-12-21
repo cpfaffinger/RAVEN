@@ -36,6 +36,7 @@ AUDIT_LABELS = {
     "mirror.create": "Spiegelziel angelegt",
     "mirror.delete": "Spiegelziel entfernt",
     "mirror.host_key": "Hostschlüssel gepinnt",
+    "mirror.measure": "Speichermessung des Spiegelziels angefordert",
     "mirror.trigger": "Replikation angefordert",
     "mirror.update": "Spiegelziel geändert",
     "snapshot.account_create": "Snapshot-Profil angelegt",
@@ -69,6 +70,8 @@ AUDIT_LABELS = {
     "policy.create": "Policy angelegt",
     "policy.delete": "Policy gelöscht",
     "policy.duplicate": "Policy dupliziert",
+    "policy.exclusion_add": "Ausschluss ergänzt",
+    "policy.exclusion_delete": "Ausschluss entfernt",
     "policy.path_add": "Pfadregel ergänzt",
     "policy.path_delete": "Pfadregel entfernt",
     "policy.set_default": "Standard-Policy geändert",
@@ -81,7 +84,7 @@ AUDIT_LABELS = {
     "user.password_reset": "Passwort zurückgesetzt",
     "user.toggle": "Benutzer aktiviert oder deaktiviert",
 }
-FAILING_AUDIT_ACTIONS = {"login.failed", "login.rate_limited"}
+FAILING_AUDIT_ACTIONS = {"login.failed", "login.passkey_failed", "login.rate_limited"}
 
 
 def backup_event_entry(row: sqlite3.Row) -> dict[str, Any]:
@@ -89,6 +92,8 @@ def backup_event_entry(row: sqlite3.Row) -> dict[str, Any]:
     try:
         payload = json.loads(row["payload"] or "{}")
     except (TypeError, json.JSONDecodeError):
+        payload = {}
+    if not isinstance(payload, dict):
         payload = {}
     facts: list[str] = []
     if row["event"] == "success":
@@ -225,7 +230,7 @@ def activity_feed(kind: str = "all", limit: int = ACTIVITY_LIMIT) -> list[dict[s
     entries = [entry for entry in entries if entry["at"]]
     entries.sort(key=lambda entry: entry["at"], reverse=True)
     for entry in entries[:limit]:
-        entry["when"] = entry["at"].strftime("%d.%m. %H:%M")
+        entry["when"] = entry["at"].astimezone().strftime("%d.%m. %H:%M")
     return entries[:limit]
 
 
@@ -361,6 +366,8 @@ def server_view(client: dict[str, Any], result: dict[str, Any], script_digest: s
     try:
         payload = json.loads(client.get("last_payload") or "{}")
     except (TypeError, json.JSONDecodeError):
+        payload = {}
+    if not isinstance(payload, dict):
         payload = {}
     status = result.get("status") or ("RUNNING" if client["last_event"] == "started" else client["last_event"])
     css, label = STATE_VIEWS.get(str(status or "").upper(), ("unknown", "Noch nicht geprüft"))

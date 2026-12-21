@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-import os
 import pwd
 import re
 import secrets
@@ -18,7 +17,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from core import (
     CONFIG, HOST_RE, LOG, PUBLIC_KEY_RE, agent_script_asset, application_settings,
-    client_already_deployed, db, now_iso, now_ts, parsed_timestamp, smtp_configuration, token_hash,
+    client_already_deployed, db, install_authorized_key, now_iso, now_ts, parsed_timestamp, smtp_configuration, token_hash,
 )
 from auth import audit
 from workers import client_schedule_state, close_dead_run, policy_payload
@@ -37,6 +36,17 @@ def agent_script_update(reported_sha256: str) -> dict[str, Any] | None:
     if not reported_sha256 or reported_sha256 == digest:
         return None
     return {"sha256": digest, "content_b64": base64.b64encode(content).decode("ascii")}
+
+
+async def agent_json(request: Request) -> dict[str, Any]:
+    """Return the JSON object an agent sent; anything else is refused."""
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON")
+    if not isinstance(data, dict):
+        raise HTTPException(400, "JSON object expected")
+    return data
 
 
 def bearer(request: Request) -> str:
@@ -129,28 +139,19 @@ def build_agent_config(client: sqlite3.Row, source_hostname: str, has_mariadb: b
 async def onboard_register(request: Request):
     raw = bearer(request)
     token, client = deployment_for_token(raw)
-    try:
-        payload = await request.json()
-    except Exception:
-        raise HTTPException(400, "Invalid JSON")
+    payload = await agent_json(request)
     public_key = validate_public_key(str(payload.get("public_key", "")))
     source_hostname = str(payload.get("source_hostname", "")).strip()
     if not HOST_RE.fullmatch(source_hostname):
         raise HTTPException(400, "Invalid source hostname")
     has_mariadb = bool(payload.get("has_mariadb", False))
     settings = application_settings()
-    account = pwd.getpwnam(client["username"])
-    home = Path(account.pw_dir)
-    ssh_dir = home / ".ssh"
-    ssh_dir.mkdir(mode=0o700, exist_ok=True)
-    authorized = ssh_dir / "authorized_keys"
-    lines = authorized.read_text(encoding="utf-8").splitlines() if authorized.exists() else []
     marker = f"raven-client:{client['id']}"
-    lines = [line for line in lines if marker not in line]
-    lines.append(f"restrict {public_key} {marker}")
-    authorized.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.chown(authorized, account.pw_uid, account.pw_gid)
-    os.chmod(authorized, 0o600)
+    try:
+        install_authorized_key(pwd.getpwnam(client["username"]), f"restrict {public_key} {marker}", marker)
+    except RuntimeError as exc:
+        LOG.error("SSH-Schluessel fuer %s nicht hinterlegt: %s", client["slug"], exc)
+        raise HTTPException(409, "SSH key file of the target account is unsafe") from exc
     agent_token = secrets.token_urlsafe(32)
     script_sha256, backup_script = agent_script_asset()
     with db() as connection:
@@ -199,8 +200,8 @@ async def agent_poll(request: Request):
     raw_agent_token = bearer(request)
     client = authenticated_agent(request)
     try:
-        data = await request.json()
-    except Exception:
+        data = await agent_json(request)
+    except HTTPException:
         data = {}
     reported_hostname = str(data.get("hostname", "")).strip()
     if reported_hostname and client["source_hostname"] and reported_hostname != client["source_hostname"]:
@@ -302,10 +303,7 @@ def slot_already_covered(connection: sqlite3.Connection, command: sqlite3.Row) -
 @router.post("/api/agent/commands/{command_id}")
 async def agent_command_state(request: Request, command_id: int):
     client = authenticated_agent(request)
-    try:
-        data = await request.json()
-    except Exception:
-        raise HTTPException(400, "Invalid JSON")
+    data = await agent_json(request)
     status = str(data.get("status", ""))
     if status not in {"running", "success", "failure", "skipped"}:
         raise HTTPException(400, "Invalid command status")
@@ -341,17 +339,16 @@ async def agent_command_state(request: Request, command_id: int):
 @router.post("/api/agent/status")
 async def agent_status(request: Request):
     client = authenticated_agent(request)
-    try:
-        data = await request.json()
-    except Exception:
-        raise HTTPException(400, "Invalid JSON")
+    data = await agent_json(request)
     event = str(data.get("event", ""))
     if event not in {"heartbeat", "started", "success", "failure"}:
         raise HTTPException(400, "Invalid event")
     payload = data.get("payload", {})
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "Invalid payload")
     serialized = json.dumps(payload, ensure_ascii=False)[:500_000]
-    run_id = payload.get("run_id") if isinstance(payload, dict) else None
-    command_id = payload.get("command_id") if isinstance(payload, dict) else None
+    run_id = str(payload.get("run_id") or "")[:64] or None
+    command_id = payload.get("command_id")
     try:
         command_id = int(command_id) if command_id is not None else None
     except (TypeError, ValueError):
@@ -396,10 +393,7 @@ def redact_agent_log(value: str) -> str:
 @router.post("/api/agent/logs")
 async def agent_log_upload(request: Request):
     client = authenticated_agent(request)
-    try:
-        data = await request.json()
-    except Exception:
-        raise HTTPException(400, "Invalid JSON")
+    data = await agent_json(request)
     upload_id = str(data.get("upload_id", "")).strip()
     status = str(data.get("status", "")).strip()
     source_hostname = str(data.get("source_hostname", "")).strip()
