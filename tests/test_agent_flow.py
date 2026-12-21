@@ -188,6 +188,8 @@ class AgentTestCase(unittest.TestCase):
 
         self.start(mock.patch.object(backup_job, "load_config", side_effect=lambda _: self.cfg))
         self.start(mock.patch.object(backup_job, "acquire_local_lock", return_value=mock.Mock()))
+        # The machine running the tests may have a server of its own, as GitHub's runners do.
+        self.start(mock.patch.object(backup_job, "local_mariadb_server", return_value=None))
         self.start(mock.patch.object(backup_job.subprocess, "run", self.host.subprocess_run))
         self.start(mock.patch.object(backup_job, "run_pipeline", self.host.run_pipeline))
         self.start(mock.patch.object(backup_job.urllib.request, "urlopen", self.portal.urlopen))
