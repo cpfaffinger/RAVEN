@@ -351,6 +351,7 @@ def run(
     capture: bool = False,
     timeout: float | None = None,
     check: bool = True,
+    tolerated_exit_codes: frozenset[int] = frozenset(),
 ) -> subprocess.CompletedProcess[str]:
     LOG.debug("run: %s", shlex.join(args))
     proc = subprocess.run(
@@ -361,7 +362,9 @@ def run(
         timeout=timeout,
         check=False,
     )
-    if check and proc.returncode != 0:
+    if proc.returncode in tolerated_exit_codes:
+        LOG.info("%s endete mit Status %d (toleriert)", args[0], proc.returncode)
+    elif check and proc.returncode != 0:
         stderr = (proc.stderr or "").strip() if capture else ""
         error = RuntimeError(
             f"Befehl fehlgeschlagen ({proc.returncode}): {shlex.join(args)}{': ' + stderr if stderr else ''}"
@@ -614,11 +617,9 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
     source_estimated_bytes = 0
     for item in configured_backup_paths(cfg):
         source = item["source_path"]
-        proc = run(["/usr/bin/du", "-sb", "--", source], capture=True, timeout=900)
-        source_estimated_bytes += int(proc.stdout.split()[0])
+        source_estimated_bytes += source_bytes(source)
         for path in excluded_below(source, excluded_paths):
-            skipped = run(["/usr/bin/du", "-sb", "--", f"{source}/{path}"], capture=True, timeout=900)
-            source_estimated_bytes -= int(skipped.stdout.split()[0])
+            source_estimated_bytes -= folder_bytes(f"{source}/{path}")
     volumes = plan_docker_volumes(
         cfg, excluded_paths + mariadb_data_directories(cfg, mariadb_containers),
     ) if bool(backup.get("docker_volumes_enabled", False)) else []
@@ -1255,7 +1256,7 @@ def dump_database_data(
 def dump_database_by_table(
     cfg: dict[str, Any], db: str, db_dir: str, attempts: int, instance: dict[str, Any] | None = None,
 ) -> tuple[int, int]:
-    rows = mariadb_query("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'", database=db, instance=instance)
+    rows = mariadb_query("SHOW FULL TABLES WHERE Table_type IN ('BASE TABLE','SYSTEM VERSIONED')", database=db, instance=instance)
     table_count = 0
     compressed_bytes = 0
     for row in rows:
@@ -2616,6 +2617,20 @@ def folder_bytes(path: str) -> int:
     return int(fields[0]) if fields else 0
 
 
+def source_bytes(source: str) -> int:
+    """Return the size of a backup source.
+
+    du ends with 1 as soon as one file vanishes while it reads, which a live
+    system does all the time, but still prints the total. Only a missing total
+    is an error, as for a source that does not exist.
+    """
+    proc = run(["/usr/bin/du", "-sb", "--", source], capture=True, timeout=900, check=False)
+    fields = proc.stdout.split()
+    if not fields:
+        raise RuntimeError(f"Groesse der Backupquelle {source} nicht ermittelt: {proc.stderr.strip()[-300:]}")
+    return int(fields[0])
+
+
 def mariadb_data_directories(cfg: dict[str, Any], instances: list[dict[str, Any]]) -> list[str]:
     """Return the host paths of the data directories that the MariaDB dumps cover."""
     if not mariadb_policy_flags(cfg["backup"])[0]:
@@ -2818,6 +2833,11 @@ def excluded_below(source: str, excluded_paths: list[str]) -> list[str]:
     return sorted(relative)
 
 
+# Files vanished between listing and transfer. The rest arrived, and a retry
+# would meet the next ones: tar's exit 1 is accepted for the same reason.
+RSYNC_VANISHED = frozenset({24})
+
+
 def rsync_source(
     cfg: dict[str, Any], source: str, destination: str, previous: str | None, attempts: int,
     excluded: list[str] | None = None, below: list[str] | None = None, anywhere: list[str] | None = None,
@@ -2841,7 +2861,7 @@ def rsync_source(
         if list_file:
             args.append(f"--exclude-from={list_file}")
         args.extend([source.rstrip("/") + "/", f"{cfg['backup']['ssh_target']}:{destination.rstrip('/')}/"])
-        retry(f"rsync {source}", attempts, lambda: run(args))
+        retry(f"rsync {source}", attempts, lambda: run(args, tolerated_exit_codes=RSYNC_VANISHED))
 
 
 def rsync_literal(path: str) -> str:
@@ -2918,8 +2938,7 @@ def backup_filesystems(
         mode = item["mode"]
         if not Path(source).is_dir():
             raise RuntimeError(f"Backupquelle fehlt oder ist kein Ordner: {source}")
-        logical_proc = run(["/usr/bin/du", "-sb", "--", source], capture=True, timeout=900)
-        logical_bytes = int(logical_proc.stdout.split()[0])
+        logical_bytes = source_bytes(source)
         excluded = excluded_below(source, excluded_paths or [])
         for path in excluded:
             LOG.info("%s/%s ausgelassen: Datenverzeichnis ist durch den PostgreSQL-Dump gesichert", source, path)

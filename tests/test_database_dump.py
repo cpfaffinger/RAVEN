@@ -55,6 +55,49 @@ class DumpCommandTests(unittest.TestCase):
             self.assertNotIn("--databases", producer)
             self.assertEqual(producer[-2:], ["shop", table])
 
+    def test_table_fallback_asks_for_system_versioned_tables_too(self):
+        # SHOW FULL TABLES still calls them BASE TABLE, information_schema does not (MDEV-22049).
+        # Once MariaDB aligns the two, their rows must not go missing without a word.
+        with mock.patch.object(backup_job, "mariadb_query", return_value=[]) as query:
+            backup_job.dump_database_by_table({}, "shop", "/run/db/shop", 2)
+        statement = query.call_args.args[0]
+        self.assertIn("'BASE TABLE'", statement)
+        self.assertIn("'SYSTEM VERSIONED'", statement)
+        self.assertNotIn("VIEW", statement)
+
+
+class LiveSourceTests(unittest.TestCase):
+    """Files that vanish while a live folder is read are normal and must not end the run."""
+
+    def tool(self, returncode, stdout="", stderr=""):
+        return mock.patch.object(
+            backup_job.subprocess, "run",
+            side_effect=lambda args, **_kwargs: backup_job.subprocess.CompletedProcess(args, returncode, stdout, stderr),
+        )
+
+    def test_a_vanished_file_does_not_spoil_the_size(self):
+        with self.tool(1, "4096\t/home\n", "/usr/bin/du: cannot access '/home/x': No such file or directory"):
+            self.assertEqual(backup_job.source_bytes("/home"), 4096)
+
+    def test_a_missing_source_is_still_an_error(self):
+        with self.tool(1, "", "/usr/bin/du: cannot access '/srv': No such file or directory"):
+            with self.assertRaisesRegex(RuntimeError, "/srv"):
+                backup_job.source_bytes("/srv")
+
+    def rsync(self):
+        cfg = {"backup": {"ssh_target": "target"}}
+        backup_job.rsync_source(cfg, "/home", "/target/home", None, 1)
+
+    def test_rsync_accepts_vanished_files(self):
+        with self.tool(24) as called:
+            self.rsync()
+        self.assertEqual(called.call_count, 1)
+
+    def test_rsync_still_fails_on_real_errors(self):
+        for code in (12, 23, 255):
+            with self.subTest(code), self.tool(code), self.assertRaises(RuntimeError):
+                self.rsync()
+
 
 if __name__ == "__main__":
     unittest.main()
