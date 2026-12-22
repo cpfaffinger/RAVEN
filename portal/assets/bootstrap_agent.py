@@ -156,6 +156,30 @@ def ensure_backup_dependencies():
     print("Backup-Abhängigkeiten geprüft: Debian/Ubuntu, bash, rsync, OpenSSH, tar und zstd sind bereit.", flush=True)
 
 
+def read_root_crontab():
+    """Return root's crontab, empty when there is none.
+
+    Any other failure ends the setup: the crontab is replaced as a whole later,
+    so taking an unreadable one as empty would delete every job of the host.
+    """
+    listing = subprocess.run(["crontab", "-l"], text=True, errors="surrogateescape", capture_output=True)
+    if listing.returncode == 0:
+        return listing.stdout
+    message = (listing.stderr or "").strip()
+    if listing.returncode == 1 and "no crontab" in message.lower():
+        return ""
+    fail(f"Crontab von root ist nicht lesbar und bleibt unverändert (Status {listing.returncode}): {message[:300]}")
+
+
+def without_client_block(text, client_slug):
+    """Remove the managed block of one client; "web" must not match "web2"."""
+    for marker_name in ("RAVEN", "PULSEONE"):
+        begin = re.escape(f"# BEGIN {marker_name} BACKUP {client_slug}")
+        end = re.escape(f"# END {marker_name} BACKUP {client_slug}")
+        text = re.sub(rf"^{begin}\n.*?^{end}$\n?", "", text, flags=re.S | re.M)
+    return text
+
+
 def retire_ssh_identity(key_path):
     """Move an existing key pair aside so a fresh one can be generated.
 
@@ -266,6 +290,9 @@ ensure_backup_dependencies()
 if "--dependencies-only" in sys.argv:
     raise SystemExit(0)
 
+# An unreadable crontab has to show before the one-time token is spent.
+read_root_crontab()
+
 ssh_dir = pathlib.Path("/root/.ssh")
 ssh_dir.mkdir(mode=0o700, exist_ok=True)
 rotate_ssh_key = bool(globals().get("ROTATE_SSH_KEY", False))
@@ -309,34 +336,26 @@ config_path.write_bytes(base64.b64decode(result["backup_config_b64"]))
 os.chmod(config_path, 0o600)
 
 config_file = ssh_dir / "config"
-existing = config_file.read_text(encoding="utf-8") if config_file.exists() else ""
+existing = config_file.read_text(encoding="utf-8", errors="surrogateescape") if config_file.exists() else ""
 begin = f"# BEGIN RAVEN BACKUP {CLIENT_SLUG}"
 end = f"# END RAVEN BACKUP {CLIENT_SLUG}"
 block = begin + "\n" + result["ssh_config"].rstrip() + "\n" + end
-for marker_name in ("RAVEN", "PULSEONE"):
-    old_begin = f"# BEGIN {marker_name} BACKUP {CLIENT_SLUG}"
-    old_end = f"# END {marker_name} BACKUP {CLIENT_SLUG}"
-    pattern = re.compile(re.escape(old_begin) + r".*?" + re.escape(old_end), re.S)
-    existing = pattern.sub("", existing).rstrip()
-config_file.write_text((existing + "\n\n" + block + "\n").lstrip(), encoding="utf-8")
+existing = without_client_block(existing, CLIENT_SLUG).rstrip()
+config_file.write_text(
+    (existing + "\n\n" + block + "\n").lstrip(), encoding="utf-8", errors="surrogateescape"
+)
 os.chmod(config_file, 0o600)
 
 known_hosts = ssh_dir / "known_hosts"
-known = known_hosts.read_text(encoding="utf-8") if known_hosts.exists() else ""
+known = known_hosts.read_text(encoding="utf-8", errors="surrogateescape") if known_hosts.exists() else ""
 if result["known_hosts_line"] not in known.splitlines():
     with known_hosts.open("a", encoding="utf-8") as handle:
         handle.write(result["known_hosts_line"] + "\n")
 os.chmod(known_hosts, 0o600)
 
-cron = subprocess.run(["crontab", "-l"], text=True, capture_output=True)
-cron_text = cron.stdout if cron.returncode == 0 else ""
+cron_text = without_client_block(read_root_crontab(), CLIENT_SLUG).rstrip()
 cron_begin = f"# BEGIN RAVEN BACKUP {CLIENT_SLUG}"
 cron_end = f"# END RAVEN BACKUP {CLIENT_SLUG}"
-for marker_name in ("RAVEN", "PULSEONE"):
-    old_begin = f"# BEGIN {marker_name} BACKUP {CLIENT_SLUG}"
-    old_end = f"# END {marker_name} BACKUP {CLIENT_SLUG}"
-    cron_pattern = re.compile(re.escape(old_begin) + r".*?" + re.escape(old_end) + r"\n?", re.S)
-    cron_text = cron_pattern.sub("", cron_text).rstrip()
 # Remove only historical versions of this exact backup job. Other root cron jobs
 # remain untouched. This also avoids a duplicate schedule when onboarding an
 # already managed source server.
@@ -347,7 +366,9 @@ for cron_line in cron_text.splitlines():
     cron_lines.append(cron_line)
 cron_text = "\n".join(cron_lines).rstrip()
 cron_block = cron_begin + "\n" + result["cron_line"] + "\n" + cron_end
-subprocess.run(["crontab", "-"], input=cron_text + "\n\n" + cron_block + "\n", text=True, check=True)
+subprocess.run(
+    ["crontab", "-"], input=cron_text + "\n\n" + cron_block + "\n", text=True, errors="surrogateescape", check=True
+)
 
 subprocess.run(["/usr/bin/python3", str(backup_path), "--config", str(config_path), "--preflight-only"], check=True)
 subprocess.run(["/usr/bin/python3", str(backup_path), "--config", str(config_path), "--check-status"], check=True)

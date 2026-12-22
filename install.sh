@@ -946,6 +946,7 @@ install_application() {
     install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/routes_mirrors.py" "$APP_DIR/routes_mirrors.py"
     install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/routes_snapshots.py" "$APP_DIR/routes_snapshots.py"
     install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/routes_explorer.py" "$APP_DIR/routes_explorer.py"
+    install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/archive_index.py" "$APP_DIR/archive_index.py"
     install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/routes_policies.py" "$APP_DIR/routes_policies.py"
     install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/routes_clients.py" "$APP_DIR/routes_clients.py"
     install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/routes_agent_api.py" "$APP_DIR/routes_agent_api.py"
