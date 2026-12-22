@@ -747,9 +747,12 @@ def evaluate(cfg: dict[str, Any], previous_state: dict[str, Any] | None = None) 
 
 def load_state(path: Path) -> dict[str, Any]:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = None
+    if not isinstance(state, dict) or not isinstance(state.get("users", {}), dict):
         return {"users": {}}
+    return state
 
 
 def save_state(path: Path, state: dict[str, Any]) -> None:

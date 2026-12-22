@@ -164,6 +164,23 @@ def install_authorized_key(account: Any, line: str, marker: str) -> None:
         os.close(directory)
 
 
+def json_object(body: bytes) -> dict[str, Any]:
+    """Parse a request body that has to be a JSON object; ValueError otherwise.
+
+    Python writes the bytes of a file name that is no UTF-8 as lone surrogates.
+    SQLite and every response refuse those, so they become question marks.
+    """
+    try:
+        data = json.loads(body)
+        if b"\\ud" in body.lower():
+            data = json.loads(json.dumps(data, ensure_ascii=False).encode("utf-8", "replace"))
+    except RecursionError as exc:
+        raise ValueError("JSON ist zu tief verschachtelt") from exc
+    if not isinstance(data, dict):
+        raise ValueError("JSON-Objekt erwartet")
+    return data
+
+
 def hash_password(password: str) -> str:
     if len(password) < 12:
         raise ValueError("Passwort muss mindestens 12 Zeichen lang sein")

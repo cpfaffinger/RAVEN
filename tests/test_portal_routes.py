@@ -342,6 +342,22 @@ class CsrfTests(PortalTestCase):
         self.assertEqual(self.count("backup_commands", "client_id=?", self.agent.id), 1)
 
 
+class CsrfTokenTests(PortalTestCase):
+    def test_a_token_with_special_characters_is_refused_not_an_error(self):
+        admin = self.session("admin")
+        self.assertEqual(admin.post("/logout", data={"csrf_token": "ü"}).status_code, 403)
+        response = admin.post("/account/passkeys/options", headers={"X-CSRF-Token": "ü".encode("latin-1")})
+        self.assertEqual(response.status_code, 403)
+
+    def test_a_passkey_id_with_half_a_character_is_refused_not_an_error(self):
+        self.patch(auth.time, "sleep")
+        client = self.client()
+        flow = client.post("/login/passkey/options").json()["flow"]
+        body = json.dumps({"flow": flow, "id": "\udcfc"})
+        response = client.post("/login/passkey", content=body, headers={"Content-Type": "application/json"})
+        self.assertEqual(response.status_code, 401)
+
+
 class SessionTests(PortalTestCase):
     PASSWORD = "correct horse battery"
 
@@ -892,6 +908,21 @@ class AgentStatusTests(AgentTestCase):
         for path in ("/", f"/clients/{self.agent.id}"):
             self.assertEqual(admin.get(path).status_code, 200, path)
 
+    def test_a_file_name_that_is_no_utf8_does_not_lose_the_report(self):
+        # The agent names such files with half characters, which SQLite refuses.
+        name = "/srv/k\udcfcche.db"
+        body = json.dumps({"event": "success", "payload": {"sqlite": [name], "note": "ä 😀"}})
+        response = self.http.post("/api/agent/status", content=body, headers=self.agent.headers)
+        self.assertEqual(response.status_code, 200)
+        payload = json.loads(self.client_row()["last_payload"])
+        self.assertEqual((payload["sqlite"], payload["note"]), (["/srv/k?che.db"], "ä 😀"))
+        self.assertIsNotNone(self.client_row()["last_success_at"])
+        response = self.http.post("/api/agent/logs", headers=self.agent.headers, content=json.dumps({
+            "upload_id": "a" * 32, "status": "success", "source_hostname": self.client_row()["source_hostname"],
+            "log_text": name, "report": {"file": name},
+        }))
+        self.assertEqual(response.status_code, 200, response.text)
+
     def test_a_run_id_that_is_no_text_does_not_break_the_report(self):
         self.assertEqual(self.report("success", run_id={"a": 1}).status_code, 200)
 
@@ -1261,6 +1292,17 @@ class EnqueueDueSchedulesTests(AgentTestCase):
         self.freeze(slot + timedelta(minutes=jitter + 1))
         workers.enqueue_due_schedules()
         self.assertEqual(self.commands_in("queued", host), 1)
+
+    def test_an_inactive_policy_does_not_stop_the_other_hosts(self):
+        self.freeze(datetime(2026, 7, 10, 23, 0, tzinfo=timezone.utc))
+        active = self.add_policy("Aktiv")
+        inactive = self.add_policy("Inaktiv")
+        self.execute("UPDATE backup_policies SET active=0 WHERE id=?", inactive)
+        self.execute("UPDATE clients SET policy_id=? WHERE id=?", inactive, self.agent.id)
+        other = self.add_client("beta", policy_id=active)
+        workers.enqueue_due_schedules()
+        self.assertEqual(self.commands_in("queued", self.agent), 0)
+        self.assertEqual(self.commands_in("queued", other), 1)
 
     def test_the_night_the_clocks_go_back_gets_one_backup(self):
         self.patch(workers.backup_schedule, "system_zone", return_value=ZoneInfo("Europe/Vienna"))

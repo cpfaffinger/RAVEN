@@ -194,6 +194,12 @@ def enqueue_due_schedules() -> None:
             ).fetchone()
             if active or client["last_event"] == "started":
                 continue
+            try:
+                policy = policy_payload(connection, client["policy_id"])
+            except RuntimeError as exc:
+                # One host without a usable policy must not keep the others from starting.
+                LOG.error("Kein geplantes Backup fuer %s: %s", client["slug"], exc)
+                continue
             connection.execute(
                 "INSERT OR IGNORE INTO backup_commands(client_id,reason,status,due_at,schedule_key,"
                 "policy_snapshot,requested_at) VALUES(?, 'schedule', 'queued', ?, ?, ?, ?)",
@@ -201,7 +207,7 @@ def enqueue_due_schedules() -> None:
                     client["id"],
                     current_slot.isoformat(),
                     schedule_key,
-                    json.dumps(policy_payload(connection, client["policy_id"]), ensure_ascii=False),
+                    json.dumps(policy, ensure_ascii=False),
                     now_iso(),
                 ),
             )

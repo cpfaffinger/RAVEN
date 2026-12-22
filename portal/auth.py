@@ -13,7 +13,7 @@ from fastapi import HTTPException, Request
 
 import webauthn as passkeys
 
-from core import CONFIG, application_settings, db, now_iso, now_ts, token_hash
+from core import CONFIG, application_settings, db, json_object, now_iso, now_ts, token_hash
 
 
 LOGIN_FAILURES: dict[str, list[float]] = {}
@@ -60,7 +60,7 @@ def require_user(request: Request, admin: bool = False) -> sqlite3.Row:
 
 
 def verify_csrf(user: sqlite3.Row, supplied: str) -> None:
-    if not supplied or not hmac.compare_digest(user["csrf_token"], supplied):
+    if not supplied or not hmac.compare_digest(user["csrf_token"].encode(), supplied.encode("utf-8", "replace")):
         raise HTTPException(status_code=403, detail="Ungueltiges CSRF-Token")
 
 
@@ -123,12 +123,9 @@ def passkey_user_handle(connection: sqlite3.Connection, user: sqlite3.Row) -> st
 
 async def json_body(request: Request) -> dict[str, Any]:
     try:
-        data = await request.json()
-    except Exception:
-        raise HTTPException(400, "Ungueltiges JSON")
-    if not isinstance(data, dict):
-        raise HTTPException(400, "Ungueltiges JSON")
-    return data
+        return json_object(await request.body())
+    except ValueError as exc:
+        raise HTTPException(400, "Ungueltiges JSON") from exc
 
 
 def verify_csrf_header(request: Request, user: sqlite3.Row) -> None:

@@ -17,7 +17,7 @@ import json
 import struct
 from typing import Any
 
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 
@@ -146,6 +146,15 @@ def parse_authenticator_data(data: bytes) -> dict[str, Any]:
 
 def cose_public_key(key: dict[Any, Any]) -> tuple[int, Any]:
     """Turn a COSE key into its algorithm and a cryptography public key."""
+    try:
+        return _cose_public_key(key)
+    except WebAuthnError:
+        raise
+    except (ValueError, UnsupportedAlgorithm) as exc:  # numbers that form no key
+        raise WebAuthnError("Schluessel des Passkeys ist ungueltig") from exc
+
+
+def _cose_public_key(key: dict[Any, Any]) -> tuple[int, Any]:
     kty, alg = key.get(1), key.get(3)
     if alg == ALG_ES256 and kty == 2 and key.get(-1) == 1:
         x, y = key.get(-2), key.get(-3)

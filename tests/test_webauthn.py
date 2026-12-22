@@ -105,6 +105,14 @@ class RegistrationTests(unittest.TestCase):
             with self.assertRaises(webauthn.WebAuthnError):
                 self.register(attestation_object=cbor({"fmt": "none", "attStmt": {}, "authData": data}))
 
+    def test_rejects_keys_no_authenticator_can_have(self):
+        for cose in (
+            {1: 2, 3: -7, -1: 1, -2: b"\x01" * 32, -3: b"\x01" * 32},  # not on the curve
+            {1: 3, 3: -257, -1: b"\xff" * 256, -2: b"\x02"},  # even exponent
+        ):
+            with self.subTest(cose[1]), self.assertRaises(webauthn.WebAuthnError):
+                webauthn.cose_public_key(cose)
+
     def test_rejects_truncated_data(self):
         with self.assertRaises(webauthn.WebAuthnError):
             self.register(attestation_object=cbor({"fmt": "none", "attStmt": {}, "authData": b"\x00" * 20}))

@@ -17,7 +17,8 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from core import (
     CONFIG, HOST_RE, LOG, PUBLIC_KEY_RE, agent_script_asset, application_settings,
-    client_already_deployed, db, install_authorized_key, now_iso, now_ts, parsed_timestamp, smtp_configuration, token_hash,
+    client_already_deployed, db, install_authorized_key, json_object, now_iso, now_ts, parsed_timestamp,
+    smtp_configuration, token_hash,
 )
 from auth import audit
 from workers import client_schedule_state, close_dead_run, policy_payload
@@ -41,12 +42,9 @@ def agent_script_update(reported_sha256: str) -> dict[str, Any] | None:
 async def agent_json(request: Request) -> dict[str, Any]:
     """Return the JSON object an agent sent; anything else is refused."""
     try:
-        data = await request.json()
-    except Exception:
-        raise HTTPException(400, "Invalid JSON")
-    if not isinstance(data, dict):
-        raise HTTPException(400, "JSON object expected")
-    return data
+        return json_object(await request.body())
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid JSON") from exc
 
 
 def bearer(request: Request) -> str:

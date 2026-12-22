@@ -409,6 +409,18 @@ class CleanupHourTests(MainTestCase):
         self.assertEqual(self.cleaned_at(self.at(15, 23)), [self.at(15, 23)])
 
 
+class StateFileTests(unittest.TestCase):
+    def test_an_unusable_state_starts_over(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            for text in ("", "[]", "null", "{", '{"users": []}', b"\xff\xfe"):
+                with self.subTest(text):
+                    path.write_bytes(text if isinstance(text, bytes) else text.encode())
+                    self.assertEqual(backup_check.load_state(path), {"users": {}})
+            path.write_text("{}")
+            self.assertEqual(backup_check.load_state(path).get("users", {}), {})
+
+
 class MirrorFileTests(MainTestCase):
     def setUp(self):
         super().setUp()
