@@ -9,7 +9,7 @@
   <div class="explorer-list explorer-head"><span>{{ column('name', 'Name') }}</span><span>{{ column('type', 'Typ') }}</span><span>{{ column('size', 'Größe') }}</span><span>{{ column('modified', 'Geändert') }}</span><span>{{ column('created', 'Erstellt') }}</span><span></span></div>
   {% for entry in entries %}<div class="explorer-list">
     <span class="explorer-name">{% if entry.is_dir %}<span class="file-icon folder">{{ icon('folder') }}</span><a href="/clients/{{ client.id }}/explorer?path={{ entry.path|urlencode }}">{{ entry.name }}</a>{% elif entry.is_archive %}<span class="file-icon archive">{{ icon('archive') }}</span><a href="/clients/{{ client.id }}/explorer/archive?path={{ entry.path|urlencode }}">{{ entry.name }}</a>{% else %}<span class="file-icon">{{ icon('file') }}</span>{{ entry.name }}{% endif %}</span>
-    <span>{{ 'Ordner' if entry.is_dir else ('Archiv' if entry.is_archive else ('Symlink' if entry.is_link else 'Datei')) }}</span><span>{{ entry.size }}</span><span>{{ entry.modified|stamp }}</span><span>{{ entry.created|stamp }}</span>
+    <span>{{ entry.kind }}</span><span>{{ entry.size }}</span><span>{{ entry.modified|stamp }}</span><span>{{ entry.created|stamp }}</span>
     <span>{% if entry.is_file %}<a class="icon-button" title="Herunterladen" aria-label="{{ entry.name }} herunterladen" href="/clients/{{ client.id }}/explorer/download?path={{ entry.path|urlencode }}">{{ icon('download') }}</a>{% endif %}</span>
   </div>{% else %}<p class="empty">Dieses Verzeichnis ist leer.</p>{% endfor %}
 </section>

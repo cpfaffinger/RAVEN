@@ -24,6 +24,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -184,10 +185,13 @@ def prune(now: float | None = None) -> None:
 
 
 def read_members(path: Path, archive_fd: int) -> tuple[list[str], bool]:
+    # A file, not a pipe: nobody reads the messages before the listing ends, and
+    # tar would wait for that as soon as the pipe is full.
+    messages = tempfile.TemporaryFile()
     process = subprocess.Popen(
         list_command(path, f"/proc/self/fd/{archive_fd}"),
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=messages,
         text=True,
         errors="surrogateescape",
         bufsize=1,
@@ -210,13 +214,13 @@ def read_members(path: Path, archive_fd: int) -> tuple[list[str], bool]:
                 truncated = True
                 process.terminate()
                 break
-        stderr = process.stderr.read() if process.stderr else ""
         return_code = process.wait()
         if timed_out.is_set():
             hours = BUILD_TIMEOUT_SECONDS // 3600
             raise RuntimeError(f"Das Lesen des Archivs hat das Zeitlimit von {hours} Stunden überschritten")
         if return_code != 0 and not truncated:
-            LOG.warning("Archivliste fehlgeschlagen: %s: %s", path, stderr[-1000:])
+            messages.seek(max(0, messages.seek(0, os.SEEK_END) - 1000))
+            LOG.warning("Archivliste fehlgeschlagen: %s: %s", path, messages.read().decode("utf-8", "replace"))
             raise RuntimeError("Das Archiv konnte nicht gelesen werden")
         return members, truncated
     finally:
@@ -224,6 +228,7 @@ def read_members(path: Path, archive_fd: int) -> tuple[list[str], bool]:
         if process.poll() is None:
             process.kill()
             process.wait()
+        messages.close()
 
 
 def read_delivered(path: Path, index_fd: int, info: os.stat_result) -> tuple[list[str], bool] | None:

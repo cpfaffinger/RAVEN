@@ -10,12 +10,11 @@ import subprocess
 import time
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Generator
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
-from starlette.background import BackgroundTask
 
 import archive_index
 from core import HOME_ROOT, LOG, db, format_size
@@ -94,7 +93,10 @@ def secure_open_regular(client: sqlite3.Row, relative: str) -> tuple[int, os.sta
             )
             os.close(directory_fd)
             directory_fd = next_fd
-        file_fd = os.open(parts[-1], os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=directory_fd)
+        # Without O_NONBLOCK a pipe put in place of the file would hold the request forever.
+        file_fd = os.open(
+            parts[-1], os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd
+        )
         info = os.fstat(file_fd)
         if not statlib.S_ISREG(info.st_mode):
             os.close(file_fd)
@@ -230,7 +232,10 @@ def birth_times(directory_fd: int, names: list[str]) -> dict[str, int]:
             )
         except (OSError, subprocess.SubprocessError):
             return result
-        for name, line in zip(chunk, process.stdout.splitlines()):
+        lines = process.stdout.splitlines()
+        if len(lines) != len(chunk):
+            continue  # an entry vanished; the rest can no longer be told apart
+        for name, line in zip(chunk, lines):
             try:
                 created = int(line.strip())
             except ValueError:
@@ -295,13 +300,18 @@ def explorer_directory(
         is_link = statlib.S_ISLNK(info.st_mode)
         is_dir = statlib.S_ISDIR(info.st_mode)
         is_file = statlib.S_ISREG(info.st_mode)
+        kind = "Ordner" if is_dir else "Symlink" if is_link else "Archiv" if is_file and is_archive(Path(name)) else "Datei"
+        shown = name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+        if shown != name:
+            is_dir = is_file = False  # no link can carry a name that is no UTF-8
+            name = shown
         entry_relative = "/".join(filter(None, (relative, name)))
         entries.append({
             "name": name,
             "path": entry_relative,
             "is_dir": is_dir,
             "is_file": is_file,
-            "is_link": is_link,
+            "kind": kind,
             "is_archive": is_file and is_archive(Path(name)),
             "size": format_size(info.st_size) if is_file else "–",
             "modified": datetime.fromtimestamp(info.st_mtime).astimezone().strftime("%Y-%m-%d %H:%M:%S"),
@@ -330,11 +340,11 @@ def explorer_download(request: Request, client_id: int, path: str):
         audit(request, "backup.download", client["slug"], relative, user_id=user["id"])
         media_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
         disposition = f"attachment; filename*=UTF-8''{quote(file_path.name, safe='')}"
-        return StreamingResponse(
-            stream_open_file(file_fd),
+        return DescriptorResponse(
+            file_fd,
+            stream_open_file(file_fd, info.st_size),
             media_type=media_type,
             headers={"Content-Disposition": disposition, "Content-Length": str(info.st_size)},
-            background=BackgroundTask(close_fd, file_fd),
         )
     except Exception:
         os.close(file_fd)
@@ -454,8 +464,10 @@ def stream_archive_member(path: Path, member: str, archive_fd: int):
             process.wait()
 
 
-def stream_open_file(file_fd: int):
-    while chunk := os.read(file_fd, 1024 * 1024):
+def stream_open_file(file_fd: int, length: int):
+    """Read up to the announced length; a file still being written may be longer by now."""
+    while length > 0 and (chunk := os.read(file_fd, min(length, 1024 * 1024))):
+        length -= len(chunk)
         yield chunk
 
 
@@ -464,6 +476,26 @@ def close_fd(file_fd: int) -> None:
         os.close(file_fd)
     except OSError:
         pass
+
+
+class DescriptorResponse(StreamingResponse):
+    """Stream from an open descriptor and close it however the transfer ends.
+
+    A background task does not run when the client leaves or reading fails, so
+    every aborted download would keep its file, and possibly a tar, open.
+    """
+
+    def __init__(self, descriptor: int, chunks: Generator[bytes, None, None], **kwargs: Any) -> None:
+        super().__init__(chunks, **kwargs)
+        self.descriptor = descriptor
+        self.chunks = chunks
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.chunks.close()
+            close_fd(self.descriptor)
 
 
 @router.get("/clients/{client_id}/explorer/archive/download")
@@ -488,11 +520,11 @@ def explorer_archive_download(request: Request, client_id: int, path: str, membe
         filename = PurePosixPath(normalized_member).name or "backup-file"
         media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
         disposition = f"attachment; filename*=UTF-8''{quote(filename, safe='')}"
-        return StreamingResponse(
+        return DescriptorResponse(
+            archive_fd,
             stream_archive_member(archive_path, normalized_member, archive_fd),
             media_type=media_type,
             headers={"Content-Disposition": disposition},
-            background=BackgroundTask(close_fd, archive_fd),
         )
     except Exception:
         os.close(archive_fd)

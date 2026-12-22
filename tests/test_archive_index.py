@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 import unittest
+import unittest.mock
 
 from portal_harness import PortalTestCase, portal_archive_index as archive_index, portal_core as core
 
@@ -125,6 +126,17 @@ class ArchiveIndexTests(PortalTestCase):
         self.assertEqual(len(tar.calls), 2)
         self.assertIn("passwd", self.admin.get(self.url + "&prefix=etc").text)
         self.assertEqual(second.status_code, 200)
+
+    def test_a_flood_of_warnings_does_not_block_the_listing(self):
+        # tar stops as soon as nobody reads its messages, 64 KiB later.
+        script = "head -c 300000 /dev/zero | tr '\\0' w >&2; echo etc/hosts"
+        self.patch(archive_index, "list_command", return_value=["/bin/sh", "-c", script])
+        limit = unittest.mock.patch.object(archive_index, "BUILD_TIMEOUT_SECONDS", 5)
+        limit.start()
+        self.addCleanup(limit.stop)
+        self.subprocess_popen.side_effect = REAL_POPEN
+        with open(self.archive, "rb") as handle:
+            self.assertEqual(archive_index.read_members(self.archive, handle.fileno()), (["etc/hosts"], False))
 
     def test_visitors_during_a_build_share_it(self):
         gate = threading.Event()
