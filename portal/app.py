@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 import sys
 import threading
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -322,16 +321,6 @@ def processes_page(request: Request):
     for policy in policies:
         policy["blocked_count"] = blocked_by_policy.get(int(policy["id"]), 0)
         policy["latest_cleanup"] = latest_cleanup_by_policy.get(int(policy["id"]))
-    online = 0
-    cutoff = datetime.now(timezone.utc) - timedelta(minutes=3)
-    for client in clients:
-        try:
-            polled = datetime.fromisoformat(str(client["last_poll_at"]).replace("Z", "+00:00"))
-            if polled.tzinfo is None:
-                polled = polled.replace(tzinfo=timezone.utc)
-            online += polled >= cutoff
-        except (TypeError, ValueError):
-            pass
     return render(
         request,
         "processes.html",
@@ -344,7 +333,7 @@ def processes_page(request: Request):
             "cleanup_busy": cleanup_busy,
             "cloudflare_tests": cloudflare_tests,
             "acme_job": read_acme_state("job.json"),
-            "online_agents": online,
+            "online_agents": sum(routes_dashboard.agent_online(client) for client in clients),
             "agent_count": len(clients),
             "generated_at": now_iso(),
             "message": request.query_params.get("message", ""),

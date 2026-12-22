@@ -136,6 +136,32 @@ class OverviewTests(PortalTestCase):
         self.assertIn("Fehler: Detail bravo", page)
         self.assertIn("Offline seit 2 Std.", page)
 
+    def test_an_agent_that_backs_up_is_not_offline(self):
+        # The agent holds its run lock and does not poll before the run has ended.
+        alpha = self.server("alpha", online=False, last_event="started", last_event_at=hours_ago(2))
+        page = self.admin.get("/").text
+        self.assertIn("Sichert gerade", page)
+        self.assertNotIn("Offline seit", page)
+        self.assertIn("Alle Backups sind aktuell, alle Agenten sind online.", page)
+        self.assertEqual(self.order("?show=attention"), [])
+        page = self.admin.get(f"/clients/{alpha.id}").text
+        self.assertIn('<span class="status running">Sichert gerade</span>', page)
+        self.assertIn("Backup läuft seit ", page)
+        self.assertNotIn("Offline seit", page)
+
+    def test_a_silent_agent_is_offline_once_its_run_has_ended(self):
+        for event in ("success", "failure", "heartbeat"):
+            with self.subTest(event):
+                client = self.server(f"host-{event}", online=False, last_event=event, last_event_at=hours_ago(2))
+                self.assertIn("Offline seit 2 Std.", self.admin.get(f"/clients/{client.id}").text)
+
+    def test_the_processes_page_counts_a_running_agent_as_online(self):
+        self.server("alpha")
+        self.server("bravo", online=False, last_event="started", last_event_at=hours_ago(2))
+        self.server("charlie", online=False)
+        self.add_client("delta")
+        self.assertIn("<strong>2 von 4</strong>", self.admin.get("/processes").text)
+
     def test_a_missing_account_counts_as_an_error(self):
         alpha = self.server("alpha")
         self.missing_accounts.add("backup_alpha")

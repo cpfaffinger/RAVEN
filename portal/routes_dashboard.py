@@ -234,11 +234,32 @@ def activity_feed(kind: str = "all", limit: int = ACTIVITY_LIMIT) -> list[dict[s
     return entries[:limit]
 
 
+# The agent polls every minute; two missed polls are no reason for alarm yet.
+AGENT_SILENCE_SECONDS = 180
+
+
 def agent_script_digest() -> str:
     try:
         return agent_script_asset()[0]
     except OSError:
         return ""
+
+
+def agent_backing_up(client: dict[str, Any]) -> bool:
+    """Tell whether the agent reported a run that has not ended yet.
+
+    The agent polls only while it holds its run lock, so it is silent for as long
+    as a backup takes. A run that died is closed by the next poll, or by the
+    scheduler when no poll comes any more.
+    """
+    return client.get("last_event") == "started"
+
+
+def agent_online(client: dict[str, Any]) -> bool:
+    if agent_backing_up(client):
+        return True
+    last_poll = parsed_timestamp(client.get("last_poll_at"))
+    return bool(last_poll) and (datetime.now().astimezone() - last_poll).total_seconds() <= AGENT_SILENCE_SECONDS
 
 
 def agent_state(client: dict[str, Any], current_script_digest: str) -> dict[str, Any]:
@@ -252,8 +273,13 @@ def agent_state(client: dict[str, Any], current_script_digest: str) -> dict[str,
             "state": "unconverted", "label": "Nicht umgerüstet", "rank": 0,
             "hint": "Noch kein Agent onboarded; Curl-Deployment ausstehend",
         }
-    last_poll = parsed_timestamp(client.get("last_poll_at"))
-    if not last_poll or (datetime.now().astimezone() - last_poll).total_seconds() > 180:
+    if agent_backing_up(client):
+        return {
+            "state": "running", "label": "Sichert gerade", "rank": 4,
+            "hint": f"Backup läuft seit {format_stamp(client.get('last_event_at'))}",
+        }
+    if not agent_online(client):
+        last_poll = parsed_timestamp(client.get("last_poll_at"))
         return {
             "state": "offline", "rank": 1,
             "label": f"Offline {age_text(hours_since(client['last_poll_at'])).replace('vor', 'seit')}"
