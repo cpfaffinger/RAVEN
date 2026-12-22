@@ -51,6 +51,10 @@ class CrontabBackupTests(unittest.TestCase):
             {"enabled": True, "available": True, "present": True, "entry_count": 2, "compressed_bytes": 42},
         )
 
+    def test_a_comment_that_is_no_utf8_does_not_fail_the_run(self):
+        proc = backup_job.run([sys.executable, "-c", "import os; os.write(1, b'# t\\xe4glich')"], capture=True)
+        self.assertEqual(proc.stdout, "# t\ufffdglich")
+
     def test_disabled_policy_does_not_touch_cron(self):
         report, recorded, run = self.backup(enabled=False)
         run.assert_not_called()

@@ -358,6 +358,8 @@ def run(
         args,
         input=input_text,
         text=True,
+        # One odd byte, say in a crontab comment, must not end the backup.
+        errors="replace",
         capture_output=capture,
         timeout=timeout,
         check=False,
@@ -692,7 +694,7 @@ def post_status(cfg: dict[str, Any], event: str, payload: dict[str, Any]) -> boo
     enriched_payload = dict(payload)
     if CURRENT_COMMAND_ID is not None:
         enriched_payload.setdefault("command_id", CURRENT_COMMAND_ID)
-    body = json.dumps({"event": event, "payload": enriched_payload}, ensure_ascii=False).encode("utf-8")
+    body = json.dumps({"event": event, "payload": enriched_payload}, ensure_ascii=False).encode("utf-8", "replace")
     request = urllib.request.Request(
         endpoint,
         data=body,
@@ -716,7 +718,7 @@ def status_api_post(cfg: dict[str, Any], endpoint: str, payload: dict[str, Any])
         raise RuntimeError("Portal-Endpoint oder Agent-Token fehlt")
     request = urllib.request.Request(
         endpoint,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8", "replace"),
         method="POST",
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
     )

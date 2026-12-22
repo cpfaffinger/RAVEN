@@ -84,6 +84,16 @@ class LiveSourceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "/srv"):
                 backup_job.source_bytes("/srv")
 
+    def test_a_name_that_is_no_utf8_does_not_stop_the_report(self):
+        cfg = {"status": {"enabled": True, "endpoint": "https://portal.test/status", "token": "t"}}
+        with mock.patch.object(backup_job.urllib.request, "urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value.status = 200
+            urlopen.return_value.__enter__.return_value.read.return_value = b"{}"
+            self.assertTrue(backup_job.post_status(cfg, "success", {"file": "k\udcfcche"}))
+            self.assertIn(b"k?che", urlopen.call_args.args[0].data)
+            backup_job.status_api_post(cfg, "https://portal.test/logs", {"file": "k\udcfcche"})
+            self.assertIn(b"k?che", urlopen.call_args.args[0].data)
+
     def rsync(self):
         cfg = {"backup": {"ssh_target": "target"}}
         backup_job.rsync_source(cfg, "/home", "/target/home", None, 1)
