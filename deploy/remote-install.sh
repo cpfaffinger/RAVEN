@@ -27,7 +27,9 @@ queries = [
     "SELECT COUNT(*) FROM mirror_runs WHERE status='running'",
     "SELECT COUNT(*) FROM checker_runs WHERE status='running'",
     "SELECT COUNT(*) FROM policy_cleanup_runs WHERE status='running'",
-    "SELECT COUNT(*) FROM backup_commands WHERE status IN ('claimed','running')",
+    # A backup started on the host itself has no command, only the start its agent reported.
+    "SELECT COUNT(*) FROM clients c WHERE c.last_event='started' OR EXISTS "
+    "(SELECT 1 FROM backup_commands b WHERE b.client_id=c.id AND b.status IN ('claimed','running'))",
 ]
 # The table only arrives with the release that brings the snapshots.
 if "snapshot_runs" in tables:
