@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -83,7 +84,10 @@ LATEST_DROPPED_FLAGS = {
 }
 LATEST_RSYNC_FLAGS = ["--delete-after", "--delay-updates"]
 RUN_NAME_PATTERN = re.compile(r"^[0-9]{8,20}$")
-ACCOUNT_NAME_PATTERN = re.compile(r"^[a-z_][a-z0-9_.-]{0,63}$")
+# The portal creates lower case names only, but imports every Linux account.
+ACCOUNT_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+# The agent names its runs down to the millisecond; shorter dates are older layouts.
+AGENT_RUN_PATTERN = re.compile(r"^[0-9]{17}$")
 # Sync-mode sources live outside the run directories and always hold the
 # newest state, so they belong to the latest stand of a host.
 SYNC_DIRECTORY = "current"
@@ -185,26 +189,74 @@ def scope_filters(account_prefix: str) -> list[str]:
     return [f"--filter=+ /{account_prefix}*/", "--filter=- /*"]
 
 
+def is_home(path: Path) -> bool:
+    """Tell a home from a file; one that refuses to be opened, such as a dead mount, is there all the same."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return True
+
+
+def account_homes(home_root: Path, account_prefix: str) -> list[Path]:
+    """Return the home of every backup account, sorted by name."""
+    if not ACCOUNT_PREFIX_PATTERN.fullmatch(account_prefix):
+        raise ValueError("Benutzerpraefix ist fuer die Auswahl der Ordner ungueltig")
+    return [
+        home for home in sorted(home_root.iterdir())
+        if home.name.startswith(account_prefix) and ACCOUNT_NAME_PATTERN.fullmatch(home.name) and is_home(home)
+    ]
+
+
+def newest_complete_run(home: Path, marker: str = ".backup-ok") -> str | None:
+    """Name the newest run the agent finished; run names are timestamps, so it sorts last."""
+    return max((
+        run.name for run in home.iterdir()
+        if RUN_NAME_PATTERN.fullmatch(run.name) and run.is_dir() and (run / marker).is_file()
+    ), default=None)
+
+
+def holds_backups(home: Path) -> bool:
+    """Tell whether a home offers anything a mirror should follow.
+
+    A new account only has hidden files, and its first run creates its folder
+    and current/ hours before it is complete. If it fails, the cleanup leaves
+    current/ alone behind. Everything else counts: older layouts never wrote a
+    marker.
+    """
+    others = {
+        entry.name for entry in home.iterdir()
+        if not entry.name.startswith(".") and not AGENT_RUN_PATTERN.fullmatch(entry.name)
+    }
+    return bool(others - {SYNC_DIRECTORY, "lost+found"}) or newest_complete_run(home) is not None
+
+
+def kept_filters(accounts: Iterable[str]) -> list[str]:
+    """Leave the copy of these accounts on the mirror as it is.
+
+    The exclude rule alone would do, but --delete-excluded takes its effect on
+    the mirror away; the protect rule holds even then.
+    """
+    rules: list[str] = []
+    for account in accounts:
+        if not ACCOUNT_NAME_PATTERN.fullmatch(account):
+            raise ValueError(f"Kontoname {account} ist ungueltig")
+        rules.extend([f"--filter=P /{account}/", f"--filter=- /{account}/"])
+    return rules
+
+
 def latest_runs(home_root: Path, account_prefix: str, marker: str = ".backup-ok") -> dict[str, str | None]:
     """Return the newest complete run directory of every backup account.
 
-    Run names are timestamps, so the newest one sorts last. A run counts only
-    once the agent wrote its marker; an account without any complete run maps
-    to None, so the mirror keeps whatever it already holds for it.
+    A run counts only once the agent wrote its marker; an account without any
+    complete run, or whose home cannot be read, maps to None, so the mirror
+    keeps whatever it already holds for it.
     """
-    if not ACCOUNT_PREFIX_PATTERN.fullmatch(account_prefix):
-        raise ValueError("Benutzerpraefix ist fuer die Auswahl der Ordner ungueltig")
     selection: dict[str, str | None] = {}
-    for account in sorted(home_root.iterdir()):
-        if not account.name.startswith(account_prefix) or not account.is_dir():
-            continue
-        if not ACCOUNT_NAME_PATTERN.fullmatch(account.name):
-            continue
-        complete = [
-            run.name for run in account.iterdir()
-            if RUN_NAME_PATTERN.fullmatch(run.name) and run.is_dir() and (run / marker).is_file()
-        ]
-        selection[account.name] = max(complete) if complete else None
+    for account in account_homes(home_root, account_prefix):
+        try:
+            selection[account.name] = newest_complete_run(account, marker)
+        except OSError:
+            selection[account.name] = None
     return selection
 
 
@@ -221,7 +273,7 @@ def latest_filters(selection: dict[str, str | None]) -> list[str]:
         if not ACCOUNT_NAME_PATTERN.fullmatch(account):
             raise ValueError(f"Kontoname {account} ist ungueltig")
         if run is None:
-            rules.append(f"--filter=- /{account}/")
+            rules.extend(kept_filters([account]))
             continue
         if not RUN_NAME_PATTERN.fullmatch(run):
             raise ValueError(f"Laufname {run} ist ungueltig")
@@ -307,15 +359,17 @@ def rsync_command(
     port: int,
     account_prefix: str,
     selection: dict[str, str | None] | None = None,
+    kept: Iterable[str] = (),
 ) -> list[str]:
     """Build the replication command for one mirror target.
 
     The scope rules come after the operator's options so their own rules keep
     precedence for anything inside an account. A selection of latest runs comes
     first instead: its rules only decide the two top levels, so the operator's
-    rules still apply to everything inside a run.
+    rules still apply to everything inside a run. The accounts in kept stay on
+    the mirror as they are; a selection names its own by mapping them to None.
     """
-    selected = []
+    selected = kept_filters(kept)
     if selection is not None:
         options = latest_options(options)
         selected = latest_filters(selection)
@@ -459,20 +513,26 @@ def foreign_entries_command(remote_path: str, account_prefix: str) -> str:
     )
 
 
-def retention_command(remote_path: str, retention_days: int) -> str:
+def retention_command(remote_path: str, retention_days: int, kept: Iterable[str] = ()) -> str:
     """Return a remote command that removes run directories beyond the retention.
 
     Only directories that look exactly like a backup run of one target account
-    are considered, so nothing else on the mirror can be touched.
+    are considered, so nothing else on the mirror can be touched. The accounts
+    in kept have no backup on this host any more and are passed over.
     """
     if retention_days < 1:
         raise ValueError("Aufbewahrung muss mindestens einen Tag betragen")
     if not ABSOLUTE_PATH_PATTERN.fullmatch(remote_path):
         raise ValueError("Zielpfad ist fuer die Bereinigung nicht sicher genug")
-    base = shlex.quote(remote_path.rstrip("/"))
+    base = remote_path.rstrip("/")
+    passed_over = ""
+    for account in kept:
+        if not ACCOUNT_NAME_PATTERN.fullmatch(account):
+            raise ValueError(f"Kontoname {account} ist ungueltig")
+        passed_over += f"! -path {shlex.quote(f'{base}/{account}/*')} "
     return (
-        f"find {base} -mindepth 2 -maxdepth 2 -type d -regextype posix-extended "
-        f"-regex {shlex.quote(RUN_DIRECTORY_PATTERN)} -mtime +{int(retention_days)} "
+        f"find {shlex.quote(base)} -mindepth 2 -maxdepth 2 -type d -regextype posix-extended "
+        f"-regex {shlex.quote(RUN_DIRECTORY_PATTERN)} {passed_over}-mtime +{int(retention_days)} "
         "-print -exec rm -rf -- {} +"
     )
 

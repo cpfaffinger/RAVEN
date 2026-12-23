@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,7 @@ from snapshot_providers import PROVIDERS
 from core import (
     CHECKER_CONFIG_PATH, CHECKER_CONFIG_SECTION, CHECKER_SCRIPT, CONFIG, HOME_ROOT, LOG,
     application_settings, checker_cleanup_configuration, db, decrypt_deployment_token, format_size,
-    now_iso, parsed_timestamp, smtp_configuration,
+    now_iso, parsed_timestamp, smtp_configuration, system_account_exists,
 )
 
 
@@ -838,6 +839,58 @@ def finish_mirror_run(
         )
 
 
+def shortened(names: Collection[str], limit: int = 5) -> str:
+    """List some names for a one-line message and count the rest."""
+    more = len(names) - limit
+    return ", ".join(sorted(names)[:limit]) + (f" und {more} weitere" if more > 0 else "")
+
+
+def mirror_source(account_prefix: str) -> tuple[dict[str, str], str]:
+    """Check what this host has to offer before a mirror follows it.
+
+    To rsync a home that is missing looks like a deleted one, and the mirror may
+    hold its only copy. Returns the accounts whose copy has to stay as it is,
+    each with the reason, and the reason not to replicate at all. Only an
+    account that is gone here and from the portal too is given up on the mirror.
+    """
+    homes = mirror_module.account_homes(HOME_ROOT, account_prefix)
+    with db() as connection:
+        # The newest run each server reported as complete, if it ever did.
+        reported = {
+            str(row["username"]): str(row["run_id"] or "") for row in connection.execute(
+                "SELECT c.username,(SELECT e.run_id FROM status_events e WHERE e.client_id=c.id "
+                "AND e.event='success' AND e.run_id IS NOT NULL ORDER BY e.id DESC LIMIT 1) AS run_id FROM clients c"
+            ) if str(row["username"]).startswith(account_prefix)
+        }
+    if not homes:
+        return {}, f"Unter {HOME_ROOT} liegt kein Konto mit dem Präfix {account_prefix}, " + (
+            "vermutlich ist das Dateisystem nicht eingehängt" if reported
+            else "im Portal ist auch kein solcher Server registriert"
+        )
+    missing = sorted(name for name in reported if not mirror_module.is_home(HOME_ROOT / name))
+    # A Linux account without its home hints at a disk that is not there. Without
+    # the account the server was taken down or this host was set up again.
+    lost = [name for name in missing if system_account_exists(name)]
+    if lost:
+        return {}, f"Home-Verzeichnis fehlt unter {HOME_ROOT}: {shortened(lost)}"
+    kept = {name: "Home-Verzeichnis und Linux-Konto fehlen" for name in missing}
+    for home in homes:
+        run_id = reported.get(home.name, "")
+        try:
+            newest = mirror_module.newest_complete_run(home)
+            if home.is_symlink():
+                kept[home.name] = "Home-Verzeichnis ist ein Link, dem rsync nicht folgt"
+            elif newest is None and not mirror_module.holds_backups(home):
+                kept[home.name] = "kein vollständiger Lauf"
+            elif mirror_module.AGENT_RUN_PATTERN.fullmatch(run_id) and (newest or "") < run_id:
+                # An old state, such as one below the mount point of /home.
+                kept[home.name] = f"der zuletzt gemeldete Lauf {run_id} fehlt im Home-Verzeichnis"
+        except OSError as exc:
+            # The source server can cause this, so it must not stop the others.
+            kept[home.name] = f"Home-Verzeichnis nicht lesbar ({exc.strerror})"
+    return dict(sorted(kept.items())), ""
+
+
 def execute_mirror_run(run: sqlite3.Row) -> None:
     """Replicate the newest runs or the whole backup store to one mirror."""
     run_id = int(run["id"])
@@ -897,13 +950,27 @@ def execute_mirror_run(run: sqlite3.Row) -> None:
             LOG.error("Spiegelreplikation %s: %s", target["name"], summary)
             return
         account_prefix = str(application_settings()["username_prefix"])
+        kept, problem = mirror_source(account_prefix)
+        if problem:
+            summary = f"{problem}; Replikation nicht gestartet, der Spiegel bleibt unverändert"
+            finish_mirror_run(
+                run_id, target_id, "failure", exit_code=None, summary=summary, output="\n\n".join(sections),
+            )
+            LOG.error("Spiegelreplikation %s: %s", target["name"], summary)
+            return
         latest = str(target["strategy"]) == "latest"
         selection = mirror_module.latest_runs(HOME_ROOT, account_prefix) if latest else None
+        if selection is None and kept:
+            sections.append("Nicht abgeglichen:\n" + "\n".join(
+                f"{account}: {reason}, Spiegel bleibt unverändert" for account, reason in kept.items()
+            ))
         if selection is not None:
+            selection.update({account: None for account in kept})
             sections.append(
                 "Neuester Stand je Host:\n" + "\n".join(
-                    f"{account}: {run or 'kein vollständiger Lauf, Spiegel bleibt unverändert'}"
-                    for account, run in selection.items()
+                    f"{account}: "
+                    + (run or f"{kept.get(account, 'kein vollständiger Lauf')}, Spiegel bleibt unverändert")
+                    for account, run in sorted(selection.items())
                 )
             )
             seed = subprocess.run(
@@ -933,7 +1000,7 @@ def execute_mirror_run(run: sqlite3.Row) -> None:
             source_path=str(HOME_ROOT), username=str(target["username"]), host=str(target["host"]),
             remote_path=str(target["remote_path"]), options=options,
             key_path=str(key_path), known_hosts_path=str(known_hosts_path),
-            port=int(target["ssh_port"]), account_prefix=account_prefix, selection=selection,
+            port=int(target["ssh_port"]), account_prefix=account_prefix, selection=selection, kept=kept,
         )
         LOG.info("Spiegelreplikation %s gestartet: %s", target["name"], target["host"])
         publish_progress(sections + ["rsync laeuft ..."])
@@ -954,7 +1021,7 @@ def execute_mirror_run(run: sqlite3.Row) -> None:
                 mirror_module.ssh_command(
                     username=str(target["username"]), host=str(target["host"]),
                     remote_command=mirror_module.retention_command(
-                        str(target["remote_path"]), int(target["retention_days"])
+                        str(target["remote_path"]), int(target["retention_days"]), kept
                     ),
                     key_path=str(key_path), known_hosts_path=str(known_hosts_path),
                     port=int(target["ssh_port"]),
@@ -998,6 +1065,8 @@ def execute_mirror_run(run: sqlite3.Row) -> None:
             if acceptable
             else f"rsync endete mit Status {return_code}"
         )
+        if acceptable and kept:
+            summary += f"; nicht abgeglichen: {shortened(kept)}"
         if over_quota:
             # The provider may throttle or suspend a box beyond its quota, so
             # this alarms like a failed run even though the data arrived.

@@ -1,3 +1,6 @@
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -183,6 +186,94 @@ class RetentionTests(unittest.TestCase):
             mirror.retention_command("/srv/raven", 0)
         with self.assertRaises(ValueError):
             mirror.retention_command("/srv/../etc; rm -rf /", 8)
+        with self.assertRaises(ValueError):
+            mirror.retention_command("/srv/raven", 8, ["backup_web/../.."])
+
+    def test_prune_passes_over_the_accounts_to_keep(self):
+        with tempfile.TemporaryDirectory() as root:
+            for account in ("backup_web", "backup_gone"):
+                run = Path(root, account, "20261001020000000")
+                run.mkdir(parents=True)
+                os.utime(run, (1, 1))
+            subprocess.run(
+                ["/bin/sh", "-c", mirror.retention_command(root, 8, ["backup_gone"])], check=True, capture_output=True
+            )
+            self.assertEqual([path.parent.name for path in Path(root).glob("*/*")], ["backup_gone"])
+
+
+class HoldsBackupsTests(unittest.TestCase):
+    def holds(self, *entries, complete=()):
+        with tempfile.TemporaryDirectory() as root:
+            for entry in (*entries, *complete):
+                Path(root, entry).mkdir(parents=True)
+            for run in complete:
+                Path(root, run, ".backup-ok").touch()
+            return mirror.holds_backups(Path(root))
+
+    def test_a_home_whose_first_run_is_not_finished_holds_none(self):
+        self.assertFalse(self.holds())
+        self.assertFalse(self.holds(".ssh", ".cache"))
+        self.assertFalse(self.holds(".ssh", "20261223020000000"))
+        self.assertFalse(self.holds("20261223020000000", "current"))
+
+    def test_what_a_failed_first_run_leaves_behind_is_none(self):
+        # The cleanup removes the unfinished run after two days, but never current/.
+        self.assertFalse(self.holds(".ssh", "current"))
+        self.assertFalse(self.holds("lost+found"))
+
+    def test_a_complete_run_counts(self):
+        self.assertTrue(self.holds("20261223020000000", complete=["20261222020000000"]))
+
+    def test_older_layouts_without_a_marker_count(self):
+        for layout in ("current_copy", "rsync_copy_web", "20261222", "202612220200"):
+            with self.subTest(layout):
+                self.assertTrue(self.holds(".ssh", layout))
+
+
+@unittest.skipUnless(shutil.which("rsync"), "needs rsync")
+class KeptAccountTests(unittest.TestCase):
+    """Run the real rsync against a local folder: only it decides what a filter rule protects."""
+
+    def replicate(self, options, *, selection=None, kept=()):
+        """Mirror one account with data and one that is empty over a mirror that holds three."""
+        with tempfile.TemporaryDirectory() as root:
+            home, target = Path(root, "home"), Path(root, "mirror")
+            (home / "backup_web" / "20261222020000000").mkdir(parents=True)
+            (home / "backup_new" / ".ssh").mkdir(parents=True)
+            for account in ("backup_web", "backup_new", "backup_gone"):
+                (target / account / "20261221020000000").mkdir(parents=True)
+            command = mirror.rsync_command(
+                source_path=str(home), username="raven", host="mirror.example.com", remote_path="/srv/raven",
+                options=options, key_path="/run/key", known_hosts_path="/run/known", port=22,
+                account_prefix="backup_", selection=selection, kept=kept,
+            )
+            transport = command.index("-e")
+            subprocess.run(
+                [*command[:transport], *command[transport + 2:-1], f"{target}/"], check=True, capture_output=True
+            )
+            return sorted(str(path.relative_to(target)) for path in target.glob("*/*"))
+
+    def test_the_copy_of_a_kept_account_survives_every_strategy(self):
+        expected = ["backup_gone/20261221020000000", "backup_new/20261221020000000", "backup_web/20261222020000000"]
+        selection = {"backup_web": "20261222020000000", "backup_new": None, "backup_gone": None}
+        for options in (["-a", "--delete"], ["-a", "--delete", "--delete-excluded"]):
+            with self.subTest(strategy="full", options=options):
+                self.assertEqual(self.replicate(options, kept=["backup_gone", "backup_new"]), expected)
+            with self.subTest(strategy="latest", options=options):
+                self.assertEqual(self.replicate(options, selection=selection), expected)
+
+    def test_the_operators_rules_cannot_overrule_it(self):
+        kept = self.replicate(["-a", "--delete", "--filter=R /backup_*/"], kept=["backup_gone", "backup_new"])
+        self.assertIn("backup_gone/20261221020000000", kept)
+
+    def test_an_account_nobody_asks_to_keep_is_removed_as_before(self):
+        self.assertEqual(self.replicate(["-a", "--delete"], kept=["backup_new"]), [
+            "backup_new/20261221020000000", "backup_web/20261222020000000",
+        ])
+
+    def test_a_name_that_could_escape_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.replicate(["-a", "--delete"], kept=["backup_web/.."])
 
 
 class LatestStrategyTests(unittest.TestCase):
@@ -213,6 +304,7 @@ class LatestStrategyTests(unittest.TestCase):
     def test_filters_keep_one_run_and_leave_incomplete_accounts_alone(self):
         rules = mirror.latest_filters({"backup_web": "20261028020101906", "backup_new": None})
         self.assertEqual(rules, [
+            "--filter=P /backup_new/",
             "--filter=- /backup_new/",
             "--filter=+ /backup_web/",
             "--filter=+ /backup_web/20261028020101906/",
@@ -222,6 +314,7 @@ class LatestStrategyTests(unittest.TestCase):
         ])
 
     def test_filters_refuse_names_that_could_escape(self):
+        self.assertIn("--filter=+ /backup_DC01/", mirror.latest_filters({"backup_DC01": "20261028020101906"}))
         for selection in ({"backup_web/..": "20261028020101906"}, {"backup_web": "../etc"},
                           {"backup web": "20261028020101906"}):
             with self.assertRaises(ValueError):

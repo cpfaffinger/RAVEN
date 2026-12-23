@@ -1,8 +1,10 @@
+import shutil
 import subprocess
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -391,6 +393,178 @@ class RefusedRunTests(MirrorRunTestCase):
         workers.execute_mirror_run(run)
         self.streaming.assert_not_called()
         self.assertEqual(self.count("mirror_runs"), 0)
+
+
+class MissingSourceTests(MirrorRunTestCase):
+    """To rsync a home that is missing looks like a deleted one, and the mirror may hold its only copy."""
+
+    def setUp(self):
+        super().setUp()
+        self.linux_accounts = {"backup_alpha", "backup_beta"}
+        self.patch(core.pwd, "getpwnam", side_effect=self.linux_account)
+        self.add_client("alpha")
+        self.add_client("beta")
+        self.targets = 0
+
+    def linux_account(self, name):
+        if name not in self.linux_accounts:
+            raise KeyError(name)
+        return SimpleNamespace(pw_dir=str(core.HOME_ROOT / name))
+
+    def replicate_as(self, strategy, **columns):
+        self.targets += 1
+        return self.replicate(name=f"box{self.targets}", strategy=strategy, **columns)
+
+    def remove_home(self, account):
+        shutil.rmtree(core.HOME_ROOT / account)
+
+    def assert_refused(self, strategy, *, naming):
+        run, target = self.replicate_as(strategy, next_run_at=hours_ahead(216))
+        self.streaming.assert_not_called()
+        self.assertEqual(self.remote.ran("seed()"), [])
+        self.assertEqual(run["status"], "failure")
+        self.assertIn(naming, run["summary"])
+        self.assertIn("Spiegel bleibt unverändert", run["summary"])
+        self.assertEqual(target["last_status"], "failure")
+
+    def assert_kept(self, account, *, reason):
+        for strategy in ("latest", "full"):
+            with self.subTest(strategy):
+                run, _target = self.replicate_as(strategy)
+                self.assertEqual(run["status"], "success")
+                self.assertIn(f"--filter=P /{account}/", self.streaming.call_args.args[0])
+                self.assertRegex(run["output"], f"{account}: .*{reason}.*, Spiegel bleibt unverändert")
+                self.assertIn(f"nicht abgeglichen: {account}", run["summary"])
+
+    def report_success(self, slug, run_id):
+        client = self.row("SELECT id FROM clients WHERE slug=?", slug)["id"]
+        self.insert("status_events", client_id=client, event="success", run_id=run_id, payload="{}",
+                    created_at=core.now_iso())
+
+    def test_a_first_run_that_is_not_finished_does_not_give_up_the_copy(self):
+        self.remove_home("backup_beta")
+        self.add_backup_run("backup_beta", "20261223020000000", complete=False)
+        self.assert_kept("backup_beta", reason="kein vollständiger Lauf")
+
+    def test_a_home_behind_the_last_reported_run_keeps_the_newer_copy(self):
+        # Old data below the mount point of /home, or a restore that is still going on.
+        self.report_success("alpha", "20261029020000000")
+        self.report_success("alpha", "20261222020000000")
+        self.assert_kept("backup_alpha", reason="20261222020000000")
+
+    def test_a_home_with_the_last_reported_run_is_replicated(self):
+        self.add_backup_run("backup_alpha", "20261222020000000", complete=True)
+        self.report_success("alpha", "20261222020000000")
+        for strategy in ("latest", "full"):
+            self.replicate_as(strategy)
+            self.assertNotIn("--filter=P /backup_alpha/", self.streaming.call_args.args[0])
+
+    def test_an_entry_that_cannot_be_read_costs_only_its_own_account(self):
+        # A link to an overlong name makes is_dir() raise, and every source may create one.
+        (core.HOME_ROOT / "backup_beta" / "20261223").symlink_to("a" * 300)
+        self.assert_kept("backup_beta", reason="nicht lesbar")
+        self.assertNotIn("--filter=P /backup_alpha/", self.streaming.call_args.args[0])
+
+    def test_a_home_that_cannot_be_opened_costs_only_its_own_account(self):
+        beta = core.HOME_ROOT / "backup_beta"
+        real_is_dir, real_iterdir = Path.is_dir, Path.iterdir
+
+        def refuse(real):
+            def call(path, *args, **kwargs):
+                if path == beta:
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real(path, *args, **kwargs)
+            return call
+
+        self.patch(Path, "is_dir", new=refuse(real_is_dir))
+        self.patch(Path, "iterdir", new=refuse(real_iterdir))
+        self.assert_kept("backup_beta", reason="nicht lesbar")
+        self.assertNotIn("--filter=P /backup_alpha/", self.streaming.call_args.args[0])
+
+    def test_a_home_that_is_a_link_keeps_its_copy(self):
+        elsewhere = self.scratch / "disk2"
+        (core.HOME_ROOT / "backup_alpha").rename(elsewhere)
+        (core.HOME_ROOT / "backup_alpha").symlink_to(elsewhere)
+        self.addCleanup((core.HOME_ROOT / "backup_alpha").unlink)
+        self.assert_kept("backup_alpha", reason="Link")
+
+    def test_a_name_with_capital_letters_does_not_stop_the_others(self):
+        self.add_client("DC01")
+        self.assert_kept("backup_DC01", reason="fehlen")
+
+    def test_accounts_with_capital_letters_alone_are_accounts_too(self):
+        self.execute("DELETE FROM clients")
+        self.remove_home("backup_alpha")
+        self.remove_home("backup_beta")
+        self.add_backup_run("backup_DC01", "20261222020000000", complete=True)
+        self.assertEqual(self.replicate_as("full")[0]["status"], "success")
+
+    def test_the_mount_is_only_suspected_if_servers_are_registered(self):
+        self.execute("DELETE FROM clients")
+        self.remove_home("backup_alpha")
+        self.remove_home("backup_beta")
+        run, _target = self.replicate_as("latest")
+        self.assertIn("Präfix backup_", run["summary"])
+        self.assertNotIn("eingehängt", run["summary"])
+
+    def test_a_home_root_without_any_account_is_not_replicated(self):
+        # /home on its own disk that is not mounted: an empty folder.
+        self.remove_home("backup_alpha")
+        self.remove_home("backup_beta")
+        for strategy in ("latest", "full"):
+            with self.subTest(strategy):
+                self.assert_refused(strategy, naming="eingehängt")
+
+    def test_it_is_not_replicated_without_a_registered_server_either(self):
+        self.execute("DELETE FROM clients")
+        self.remove_home("backup_alpha")
+        self.remove_home("backup_beta")
+        self.assert_refused("full", naming="backup_")
+
+    def test_a_missing_home_of_an_existing_linux_account_stops_the_run(self):
+        self.remove_home("backup_beta")
+        for strategy in ("latest", "full"):
+            with self.subTest(strategy):
+                self.assert_refused(strategy, naming="backup_beta")
+
+    def test_the_checker_alarms_about_a_refused_run(self):
+        self.remove_home("backup_beta")
+        self.replicate_as("latest")
+        states = workers.checker_mirror_states()["mirrors"]
+        self.assertEqual(states[0]["last_status"], "failure")
+        self.assertIn("backup_beta", states[0]["last_message"])
+
+    def test_a_server_without_home_and_linux_account_keeps_its_copy(self):
+        # A target server that was set up again gets its accounts back one by one.
+        self.remove_home("backup_beta")
+        self.linux_accounts.discard("backup_beta")
+        self.assert_kept("backup_beta", reason="fehlen")
+        self.assertNotIn("--filter=P /backup_alpha/", self.streaming.call_args.args[0])
+
+    def test_a_home_without_any_backup_keeps_its_copy(self):
+        self.remove_home("backup_beta")
+        (core.HOME_ROOT / "backup_beta" / ".ssh").mkdir(parents=True)
+        self.assert_kept("backup_beta", reason="kein vollständiger Lauf")
+
+    def test_the_retention_of_the_mirror_passes_over_a_kept_account(self):
+        self.remove_home("backup_beta")
+        self.linux_accounts.discard("backup_beta")
+        self.replicate_as("full", retention_days=30)
+        prune = self.remote.ran("-mtime")[0]
+        self.assertIn("backup_beta", prune)
+        self.assertNotIn("backup_alpha", prune)
+
+    def test_a_server_removed_from_the_portal_leaves_the_mirror_as_before(self):
+        self.remove_home("backup_beta")
+        self.execute("DELETE FROM clients WHERE slug='beta'")
+        run, _target = self.replicate_as("full")
+        self.assertEqual(run["status"], "success")
+        self.assertNotIn("--filter=P /backup_beta/", self.streaming.call_args.args[0])
+
+    def test_an_account_outside_the_configured_prefix_is_not_missed(self):
+        self.linux_accounts.add("legacy_web")
+        self.add_client("web", username="legacy_web")
+        self.assertEqual(self.replicate_as("full")[0]["status"], "success")
 
 
 class FailedRunTests(MirrorRunTestCase):

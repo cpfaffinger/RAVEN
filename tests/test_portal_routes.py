@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1683,6 +1684,39 @@ class StartupTests(MirrorScheduleTestCase):
     def test_startup_leaves_the_credential_directory_to_the_harness(self):
         self.start_and_stop()
         self.discard_credentials.assert_called_once_with()
+
+
+class RemoveServerTests(PortalTestCase):
+    # Whether a mirror really deletes depends on its strategy and options.
+    HINT = "kann der nächste Spiegellauf auch die Kopie auf den Spiegelservern löschen"
+
+    def setUp(self):
+        super().setUp()
+        self.admin = self.session("admin")
+        self.server = self.add_client("web")
+
+    def page(self):
+        return self.admin.get(f"/clients/{self.server.id}?tab=settings").text
+
+    def remove(self):
+        response = self.admin.submit(f"/clients/{self.server.id}/delete")
+        self.assertEqual(response.status_code, 303)
+        return unquote(response.headers["location"])
+
+    def test_the_last_copy_on_a_mirror_is_not_given_up_without_a_word(self):
+        self.add_mirror_target()
+        self.assertIn(self.HINT, self.page())
+        self.assertIn(self.HINT, self.remove())
+
+    def test_there_is_no_hint_while_the_home_is_still_there(self):
+        self.add_mirror_target()
+        (core.HOME_ROOT / "backup_web").mkdir()
+        self.assertNotIn(self.HINT, self.page())
+        self.assertNotIn(self.HINT, self.remove())
+
+    def test_there_is_no_hint_without_a_mirror(self):
+        self.assertNotIn(self.HINT, self.page())
+        self.assertNotIn(self.HINT, self.remove())
 
 
 class CheckerMirrorStateTests(PortalTestCase):

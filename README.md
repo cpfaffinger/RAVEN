@@ -250,6 +250,19 @@ Je Ziel wird eine **Strategie** gewählt:
 
 Beim **neuesten Stand** sucht RAVEN zu Beginn jedes Laufs je Zielkonto den neuesten vollständigen Lauf. Ein Lauf, der gerade noch geschrieben wird, zählt nicht. Fehlt ein Lauf auf dem Spiegel noch, legt RAVEN dort zuerst eine Hardlink-Kopie des vorherigen Stands unter dem neuen Namen an, ohne dessen Erfolgsmarker. Gegen diese Basis überträgt rsync nur, was sich geändert hat. Unveränderte Dumps und Archive gehen also nicht noch einmal über die Leitung, und die Kopie belegt keinen zusätzlichen Platz. Das Löschen des alten Stands und das Einsetzen der neuen Dateien geschieht erst am Ende des Transfers (`--delete-after --delay-updates`). Bricht ein Lauf ab, bleibt der vorherige Stand vollständig erhalten. Hat ein Konto noch gar keinen vollständigen Lauf, bleibt sein Ordner auf dem Spiegel unverändert.
 
+**Schutz vor fehlenden Quelldaten:** Für rsync sieht ein nicht eingehängtes `/home` aus wie ein gelöschter Bestand. Vor jedem Transfer prüft RAVEN deshalb, ob die Konten da sind, und startet in zwei Fällen gar nicht erst: wenn im Home-Root kein einziges Zielkonto liegt oder wenn das Home eines registrierten Servers fehlt, dessen Linux-Konto noch besteht. Der Lauf endet als Fehler und der Checker meldet ihn, der Spiegel bleibt unverändert.
+
+In vier weiteren Fällen laufen die übrigen Konten weiter, nur die Kopie des betroffenen Kontos bleibt samt älteren Ständen auf dem Spiegel, wie sie ist:
+
+- Home und Linux-Konto fehlen, der Server steht aber noch im Portal, etwa nach dem Neuaufbau des Zielservers.
+- Das Home enthält noch keinen vollständigen Lauf oder lässt sich nicht lesen.
+- Der zuletzt als erfolgreich gemeldete Lauf fehlt im Home und es gibt keinen neueren, etwa weil unter dem Mountpunkt noch ein alter Stand liegt. Wurde dieser Lauf absichtlich gelöscht, gleicht RAVEN das Konto erst nach dem nächsten erfolgreichen Backup wieder ab.
+- Das Home ist ein symbolischer Link; ihm folgt rsync nicht. Für eine andere Platte deshalb einen Mount verwenden.
+
+Die Abschlussmeldung des Laufs nennt diese Konten unter „nicht abgeglichen“, das Protokoll den Grund. Erst wenn der Server aus dem Portal entfernt ist und sein Home fehlt, kann der nächste Lauf auch seine Kopie löschen; mit Schutzregel für die Laufordner oder ohne `--delete` bleibt sie liegen.
+
+Eine laufende Rücksicherung erkennt RAVEN nicht: rsync legt den Erfolgsmarker eines Laufs an, bevor dessen Daten zurück sind. **Vor einer Rücksicherung vom Spiegel und nach einem Neuaufbau des Zielservers deshalb alle Spiegel pausieren**, bis die Homes vollständig und die Server wieder angelegt sind.
+
 Schlägt ein Lauf fehl oder wird er durch einen Portal-Neustart unterbrochen, versucht RAVEN es nach 12 Stunden erneut, statt bis zum nächsten regulären Termin zu warten. Der Checker meldet einen solchen Lauf wie ein überfälliges Backup, siehe [Benachrichtigungen](#benachrichtigungen).
 
 Bei dieser Strategie setzt RAVEN den Zeitpunkt der Löschung selbst. Aus den rsync-Optionen entfallen dafür `--delete*` und `--inplace`. Schutzregeln für Laufordner und die Aufbewahrung wirken hier nicht.
