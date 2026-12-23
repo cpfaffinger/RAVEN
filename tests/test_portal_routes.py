@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1901,6 +1902,53 @@ class CheckerMirrorStateTests(PortalTestCase):
         self.assertEqual(results["MIRROR_healthy"].status, "OK")
         self.assertEqual(results["MIRROR_broken"].status, "ERROR")
         self.assertIn("rsync endete mit Status 10", results["MIRROR_broken"].detail)
+
+
+class MissingHomeAlarmTests(PortalTestCase):
+    """From the registered server through the real checker process to the page somebody looks at."""
+
+    REAL_PROCESS = {"run": subprocess.run, "Popen": subprocess.Popen}
+
+    def setUp(self):
+        super().setUp()
+        self.subprocess_run.side_effect = self.REAL_PROCESS["run"]
+        self.subprocess_popen.side_effect = self.REAL_PROCESS["Popen"]
+        config = self.scratch / "backup-check.toml"
+        config.write_text(
+            f"[monitor]\nhome_root = {json.dumps(str(core.HOME_ROOT))}\nssh_activity_for_mirrors = false\n"
+            f"[smtp]\n[alerts]\nstate_file = {json.dumps(str(core.CHECKER_STATE))}\n"
+            f"[storage]\npath = {json.dumps(str(self.scratch))}\nminimum_free_percent = 0\n",
+            encoding="utf-8",
+        )
+        self.patch(workers, "CHECKER_SCRIPT", new=Path(backup_check.__file__).resolve())
+        self.patch(workers, "CHECKER_CONFIG_PATH", new=config)
+        self.addCleanup(core.CHECKER_STATE.unlink, missing_ok=True)
+        self.execute("UPDATE checker_settings SET mail_on_problem=0,mail_on_recovery=0")
+        self.server = self.add_client("web")
+
+    def check(self):
+        workers.enqueue_checker_run("normal")
+        workers.execute_checker_run(workers.claim_checker_run())
+        return self.row("SELECT * FROM checker_runs ORDER BY id DESC LIMIT 1")
+
+    def test_a_registered_server_without_its_home_shows_as_an_error(self):
+        run = self.check()
+        self.assertEqual((run["status"], run["exit_code"]), ("problems", 1), run["output"])
+        # The daily cleanup joins in during its hour, so only the problems are counted.
+        self.assertIn(" 1 problems", run["summary"])
+        # Without its Linux account the overview shows an error anyway.
+        self.patch(routes_dashboard, "system_account_exists", return_value=True)
+        browser = self.session()
+        self.assertIn(f"Home-Verzeichnis {core.HOME_ROOT / 'backup_web'}", browser.get(f"/clients/{self.server.id}").text)
+        self.assertIn("1 Server mit Fehler", browser.get("/").text)
+
+    def test_a_removed_server_leaves_no_alarm_behind(self):
+        self.check()
+        self.execute("DELETE FROM clients")
+        run = self.check()
+        self.assertEqual((run["status"], run["exit_code"]), ("success", 0), run["output"])
+        self.assertEqual(set(json.loads(core.CHECKER_STATE.read_text(encoding="utf-8"))["users"]),
+                         {"BACKUP_TARGET_STORAGE"})
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import inspect
 import io
 import json
@@ -795,6 +796,210 @@ class HostileHomeTests(MainTestCase):
         self.assertIn("backup_evil", result.detail)
         self.assertEqual(sorted(self.evil.iterdir()), before)
         self.assertFalse(expired.exists())
+
+
+class MissingHomeTests(CheckerTestCase):
+    """The portal hands over its servers. One whose home is gone must alarm instead of dropping out of the check."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["smtp"] = {"enabled": True, "from_address": "raven@target.test", "to": ["admin@target.test"]}
+        self.cfg["storage"] = {"enabled": True, "path": str(self.temp), "minimum_free_percent": 0}
+        self.accounts = {"backup_web", "backup_gone"}
+        self.home_dirs = {}
+        self.getpwnam.side_effect = self.linux_account
+        self.send_mail = self.start(mock.patch.object(backup_check, "send_mail"))
+        self.start(mock.patch.object(backup_check, "CONFIG_DISPLAY", backup_check.CONFIG_DISPLAY))
+        self.marked_run(self.home(), 2)
+
+    def linux_account(self, name):
+        if name not in self.accounts:
+            raise KeyError(name)
+        return types.SimpleNamespace(
+            pw_dir=self.home_dirs.get(name, str(self.home_root / name)), pw_uid=os.getuid()
+        )
+
+    def check(self, *registered, direct=False, flags=()):
+        """Run the checker for the registered servers of the portal, or directly from a shell."""
+        config = self.temp / "backup-check.toml"
+        # Plain values read the same in JSON and in TOML.
+        config.write_text("".join(
+            f"[{section}]\n" + "".join(f"{key} = {json.dumps(value)}\n" for key, value in values.items())
+            for section, values in self.cfg.items()
+        ), encoding="utf-8")
+        argv = ["backup_check.py", "--config", str(config), *flags]
+        if not direct:
+            schedule = self.temp / "schedule.json"
+            schedule.write_text(json.dumps(dict.fromkeys(registered, 36.0)), encoding="utf-8")
+            argv += ["--schedule-json-file", str(schedule)]
+        output = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(output):
+            code = backup_check.main()
+        self.output = output.getvalue()
+        return code
+
+    def state(self):
+        users = json.loads(self.state_path.read_text(encoding="utf-8"))["users"]
+        return {user: entry["status"] for user, entry in users.items()}
+
+    def detail(self, user):
+        return json.loads(self.state_path.read_text(encoding="utf-8"))["users"][user]["result"]["detail"]
+
+    def mails(self):
+        sent = [(call.args[1], call.args[2]) for call in self.send_mail.call_args_list]
+        self.send_mail.reset_mock()
+        return sent
+
+    def test_one_missing_home_alarms_and_leaves_the_others_alone(self):
+        self.assertEqual(self.check("backup_web", "backup_gone"), 1)
+        self.assertEqual(
+            self.state(), {"backup_web": "OK", "backup_gone": "ERROR", "BACKUP_TARGET_STORAGE": "OK"}
+        )
+        self.assertIn("check complete: 3 checks, 1 problems", self.output)
+        self.assertIn(f"{self.home_root / 'backup_gone'} fehlt", self.detail("backup_gone"))
+        self.assertNotIn("eingehaengt", self.detail("backup_gone"))
+        [(subject, body)] = self.mails()
+        self.assertIn("[Backup-ALARM] 1 ", subject)
+        self.assertIn("[ERROR] backup_gone", body)
+
+    def test_a_home_that_disappears_does_not_take_its_alarm_along(self):
+        overdue = self.marked_run(self.home("backup_gone"), 40)
+        self.check("backup_web", "backup_gone")
+        self.assertEqual(self.state()["backup_gone"], "STALE")
+        self.mails()
+        overdue.parent.rename(self.temp / "elsewhere")
+        self.now += timedelta(hours=1)
+        self.assertEqual(self.check("backup_web", "backup_gone"), 1)
+        self.assertEqual(self.state()["backup_gone"], "ERROR")
+        self.assertIn("[ERROR] backup_gone", self.mails()[0][1])
+        # It is reminded of like every other problem and gives the all-clear once it is back.
+        self.now += timedelta(hours=1)
+        self.assertEqual(self.check("backup_web", "backup_gone"), 1)
+        self.assertEqual(self.mails(), [])
+        (self.temp / "elsewhere").rename(self.home_root / "backup_gone")
+        self.marked_run(self.home("backup_gone"), 1)
+        self.assertEqual(self.check("backup_web", "backup_gone"), 0)
+        [(subject, body)] = self.mails()
+        self.assertIn("wieder aktuell", subject)
+        self.assertIn("[OK] backup_gone", body)
+
+    def test_without_any_home_every_server_alarms_in_one_mail(self):
+        for label, prepare in {
+            "not mounted": lambda: shutil.rmtree(self.home_root / "backup_web"),
+            "no mount point": self.home_root.rmdir,
+            "host set up again, so no accounts either": self.accounts.clear,
+        }.items():
+            with self.subTest(label):
+                prepare()
+                self.state_path.unlink(missing_ok=True)
+                self.assertEqual(self.check("backup_web", "backup_gone"), 1)
+                self.assertEqual(
+                    self.state(), {"backup_web": "ERROR", "backup_gone": "ERROR", "BACKUP_TARGET_STORAGE": "OK"}
+                )
+                self.assertIn("nicht eingehaengt", self.detail("backup_web"))
+                [(subject, _body)] = self.mails()
+                self.assertIn("[Backup-ALARM] 2 ", subject)
+
+    def test_a_home_root_that_cannot_be_read_alarms_for_every_server(self):
+        # A broken disk refuses to be listed; the versions of Python differ in whether glob() tells.
+        def refuse(real, answer=None):
+            def call(path, *args, **kwargs):
+                if path == self.home_root or self.home_root in path.parents:
+                    if answer is not None:
+                        return iter(answer)
+                    raise OSError(errno.EIO, "Input/output error", str(path))
+                return real(path, *args, **kwargs)
+            return call
+
+        for label, answer in {"glob tells": None, "glob is silent": []}.items():
+            with self.subTest(label):
+                self.state_path.unlink(missing_ok=True)
+                with (
+                    mock.patch.object(Path, "glob", refuse(Path.glob, answer)),
+                    mock.patch.object(Path, "stat", refuse(Path.stat)),
+                    mock.patch.object(Path, "is_dir", refuse(Path.is_dir)),
+                ):
+                    self.assertEqual(self.check("backup_web", "backup_gone"), 1)
+                self.assertEqual((self.state()["backup_web"], self.state()["backup_gone"]), ("ERROR", "ERROR"))
+                self.assertIn("Input/output error", self.detail("backup_web"))
+                self.assertEqual(len(self.mails()), 1)
+
+    def test_a_server_without_home_and_account_points_to_the_portal(self):
+        self.accounts.discard("backup_gone")
+        self.assertEqual(self.check("backup_web", "backup_gone"), 1)
+        self.assertEqual(self.state()["backup_gone"], "ERROR")
+        self.assertIn("backup_gone fehlt, der Systembenutzer auch", self.detail("backup_gone"))
+        self.assertIn("nur falls der Server stillgelegt ist", self.detail("backup_gone"))
+        self.assertNotIn("eingehaengt", self.detail("backup_gone"))
+
+    def test_a_home_moved_elsewhere_is_named_as_such(self):
+        # Neither a missing file system nor a retired server: somebody moved the account.
+        self.home_dirs["backup_gone"] = "/srv/backup_gone"
+        self.assertEqual(self.check("backup_web", "backup_gone"), 1)
+        self.assertEqual(self.state()["backup_gone"], "ERROR")
+        self.assertIn("Home des Systembenutzers ist /srv/backup_gone", self.detail("backup_gone"))
+        self.assertNotIn("stillgelegt", self.detail("backup_gone"))
+
+    def test_a_file_in_place_of_the_home_is_no_home(self):
+        (self.home_root / "backup_gone").write_text("", encoding="utf-8")
+        self.assertEqual(self.check("backup_web", "backup_gone"), 1)
+        self.assertIn("fehlt", self.detail("backup_gone"))
+
+    def test_a_server_removed_from_the_portal_is_not_missed(self):
+        self.check("backup_web", "backup_gone")
+        self.mails()
+        self.assertEqual(self.check("backup_web"), 0)
+        self.assertNotIn("backup_gone", self.state())
+        self.assertEqual(self.mails(), [])
+
+    def test_a_deadline_in_the_configuration_makes_no_server(self):
+        self.cfg["monitor.max_age_hours_by_user"] = {"backup_retired": 192}
+        self.assertEqual(self.check("backup_web"), 0)
+        self.assertNotIn("backup_retired", self.state())
+
+    def test_an_ignored_server_may_be_missing(self):
+        self.cfg["monitor"]["ignore"] = ["backup_gone"]
+        self.assertEqual(self.check("backup_web", "backup_gone"), 0)
+        self.assertNotIn("backup_gone", self.state())
+
+    def test_a_server_the_pattern_does_not_cover_is_checked_too(self):
+        # The prefix for new accounts is a setting of the portal, the pattern stands in the configuration file.
+        self.accounts.add("store_shop")
+        self.marked_run(self.home("store_shop"), 40)
+        self.assertEqual(self.check("backup_web", "store_shop"), 1)
+        self.assertEqual(self.state()["store_shop"], "STALE")
+        # It also tells a file system that is there from one that is not mounted.
+        shutil.rmtree(self.home_root / "backup_web")
+        self.assertEqual(self.check("backup_web", "store_shop"), 1)
+        self.assertNotIn("eingehaengt", self.detail("backup_web"))
+
+    def test_a_portal_without_servers_has_nothing_to_miss(self):
+        shutil.rmtree(self.home_root / "backup_web")
+        self.assertEqual(self.check(), 0)
+        self.assertEqual(self.state(), {"BACKUP_TARGET_STORAGE": "OK"})
+
+    def test_a_direct_call_that_finds_no_home_at_all_is_no_clean_run(self):
+        self.assertEqual(self.check(direct=True), 0)
+        shutil.rmtree(self.home_root / "backup_web")
+        self.assertEqual(self.check(direct=True), 1)
+        self.assertEqual(self.state(), {"BACKUP_TARGET_HOMES": "ERROR", "BACKUP_TARGET_STORAGE": "OK"})
+        self.assertIn(str(self.home_root), self.detail("BACKUP_TARGET_HOMES"))
+        self.assertIn("[Backup-ALARM] 1 ", self.mails()[0][0])
+        # Mounted again: one all-clear, and from then on the entry is gone.
+        self.marked_run(self.home(), 1)
+        self.assertEqual(self.check(direct=True), 0)
+        [(subject, body)] = self.mails()
+        self.assertIn("wieder aktuell", subject)
+        self.assertIn("[OK] BACKUP_TARGET_HOMES", body)
+        self.assertEqual(self.check(direct=True), 0)
+        self.assertEqual(self.state(), {"backup_web": "OK", "BACKUP_TARGET_STORAGE": "OK"})
+        self.assertEqual(self.mails(), [])
+
+    def test_a_dry_run_reports_the_missing_home_and_changes_nothing(self):
+        self.assertEqual(self.check("backup_web", "backup_gone", flags=["--dry-run"]), 1)
+        self.assertIn("[ERROR] backup_gone", self.output)
+        self.assertFalse(self.state_path.exists())
+        self.assertEqual(self.mails(), [])
 
 
 class MirrorFileTests(MainTestCase):

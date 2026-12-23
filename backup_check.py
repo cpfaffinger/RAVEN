@@ -75,7 +75,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--smtp-json-file", help="Root-only SMTP-Override aus dem Portal")
     parser.add_argument(
         "--schedule-json-file",
-        help="Root-only Fristen je Backup-Benutzer aus dem Portal, abgeleitet aus dem Policy-Intervall",
+        help="Root-only Fristen je Backup-Benutzer aus dem Portal, abgeleitet aus dem Policy-Intervall; "
+        "jeder genannte Benutzer muss ein Home haben",
     )
     parser.add_argument(
         "--mirrors-json-file",
@@ -137,6 +138,9 @@ def load_config(
         portal_ages = read_json_override(schedule_json_file, "Zeitplan-Override-Datei")
         monitor = cfg.setdefault("monitor", {})
         merged = {str(user): float(hours) for user, hours in portal_ages.items()}
+        # Only the portal knows which servers there are. An entry in the TOML
+        # may outlive its server, so it does not make a home obligatory.
+        monitor["registered_users"] = sorted(merged)
         merged.update(dict(monitor.get("max_age_hours_by_user", {})))
         monitor["max_age_hours_by_user"] = merged
     if cleanup_json_file:
@@ -634,11 +638,35 @@ def evaluate(cfg: dict[str, Any], previous_state: dict[str, Any] | None = None) 
         else {}
     )
 
+    try:
+        homes = [path for path in home_root.glob(user_glob) if is_home(path)]
+    except OSError:
+        homes = []  # Python before 3.13 raises; the registered accounts meet the same error and report it.
+    # A home that is gone must alarm. Going by the folders alone, it would drop
+    # out of the check, and an alarm that is already open with it.
+    registered = mon.get("registered_users")
+    found = {path.name for path in homes}
+    homes.extend(home_root / name for name in registered or () if name not in found)
+    nothing_there = not any(is_home(path) for path in homes)
+
+    def missing_home(user_path: Path, *, has_account: bool) -> Result:
+        detail = f"Home-Verzeichnis {user_path} fehlt" + ("" if has_account else ", der Systembenutzer auch")
+        if nothing_there:
+            detail += f"; unter {home_root} liegt kein Backup-Konto, vermutlich ist das Dateisystem nicht eingehaengt"
+        else:
+            detail += (
+                "; nur falls der Server stillgelegt ist, "
+                + ("Systembenutzer und" if has_account else "den") + " Eintrag im Portal entfernen"
+            )
+        return Result(user_path.name, "ERROR", "account", None, None, detail)
+
     def evaluate_account(user_path: Path) -> Result:
         user = user_path.name
         try:
             account = pwd.getpwnam(user)
         except KeyError:
+            if not is_home(user_path):
+                return missing_home(user_path, has_account=False)
             return Result(
                 user, "ERROR", "account", None, None,
                 "gleichnamiger Systembenutzer fehlt; bleibt das Verzeichnis als Archiv bewusst "
@@ -649,6 +677,8 @@ def evaluate(cfg: dict[str, Any], previous_state: dict[str, Any] | None = None) 
                 user, "ERROR", "account", None, None,
                 f"Home des Systembenutzers ist {account.pw_dir}, erwartet wird {user_path}",
             )
+        if not is_home(user_path):
+            return missing_home(user_path, has_account=True)
         try:
             directory_uid = user_path.stat().st_uid
         except OSError as exc:
@@ -823,7 +853,18 @@ def evaluate(cfg: dict[str, Any], previous_state: dict[str, Any] | None = None) 
         )
 
     results: list[Result] = []
-    for user_path in sorted(path for path in home_root.glob(user_glob) if is_home(path)):
+    # Without the portal nobody says which accounts belong here, but none at all is no clean run.
+    if registered is None and nothing_there:
+        results.append(Result(
+            "BACKUP_TARGET_HOMES", "ERROR", "account", None, None,
+            f"unter {home_root} liegt kein Konto nach dem Muster {user_glob}, "
+            "vermutlich ist das Dateisystem nicht eingehaengt oder nicht lesbar",
+        ))
+    elif registered is None and previous_users.get("BACKUP_TARGET_HOMES", {}).get("status") == "ERROR":
+        results.append(Result(
+            "BACKUP_TARGET_HOMES", "OK", "account", None, None, f"unter {home_root} liegen wieder Konten",
+        ))
+    for user_path in sorted(homes):
         if ignored(user_path.name, ignore_patterns):
             continue
         try:
