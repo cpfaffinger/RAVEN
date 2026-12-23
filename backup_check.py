@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import fnmatch
 import html
 import json
@@ -17,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from email.message import EmailMessage
@@ -35,6 +37,16 @@ except ModuleNotFoundError:  # Python 3.10
 CONFIG_DISPLAY = "/root/backup-check.toml"
 STATUS_DISPLAY = "journalctl -u raven"
 
+# Marker and manifest hold the agent's whole report, with ten thousand databases
+# about 4 MiB. A run whose marker exceeds the limit counts as incomplete and is
+# removed in time, so the limit leaves ample room.
+RUN_FILE_LIMIT = 16 * 1024 * 1024
+CONTENT_HASH_RE = re.compile(r"[0-9a-f]{64}")
+# Reading the markers of one account takes seconds. A hostile one can repeat a
+# large marker in any number of runs and would use up the time of all others.
+# Counted is the work, not the wait: a cold disk is no reason to give up.
+ACCOUNT_READ_SECONDS = 120
+
 
 @dataclass
 class Result:
@@ -47,6 +59,11 @@ class Result:
     volume_bytes: int | None = None
     previous_volume_bytes: int | None = None
     volume_delta_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        # Python keeps the bytes of a file name that is no UTF-8 as lone
+        # surrogates, which neither print nor a mail accepts.
+        self.detail = self.detail.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def parse_args() -> argparse.Namespace:
@@ -192,34 +209,67 @@ def measure_volume_bytes(path: Path, timeout_seconds: float) -> int:
         raise RuntimeError(f"ungueltige du-Ausgabe fuer {path}") from exc
 
 
+class RunFileTooLarge(ValueError):
+    """The file may well be genuine, it is only not read."""
+
+
+def read_run_file(path: Path) -> dict[str, Any]:
+    """Read the marker or manifest of a run; OSError or ValueError if it is none.
+
+    The home belongs to the source server, so anything can lie there: a pipe
+    would hold the checker forever, a link leads out of the home.
+    """
+    # open() closes the descriptor when a folder lies there, os.fdopen() would not.
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("keine regulaere Datei")
+        content = handle.read(RUN_FILE_LIMIT + 1)
+    if len(content) > RUN_FILE_LIMIT:
+        raise RunFileTooLarge(f"{path.name} ist groesser als {format_size(RUN_FILE_LIMIT)}")
+    try:
+        payload = json.loads(content.decode("utf-8"))
+    except RecursionError:
+        raise ValueError("JSON ist zu tief verschachtelt") from None
+    if not isinstance(payload, dict):
+        raise ValueError("kein JSON-Objekt")
+    return payload
+
+
 def run_content_fingerprint(path: Path) -> str | None:
     """Read the content fingerprint the agent recorded for a finished run."""
     try:
-        manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError):
+        value = read_run_file(path / "manifest.json").get("run_content_sha256")
+    except (OSError, ValueError):
         return None
-    value = manifest.get("run_content_sha256")
-    return value if isinstance(value, str) and len(value) == 64 else None
+    return value if isinstance(value, str) and CONTENT_HASH_RE.fullmatch(value) else None
 
 
 def measure_snapshot_volume_bytes(path: Path, timeout_seconds: float) -> int:
     """Prefer policy-aware protected logical bytes from the signed-off manifest."""
     try:
-        manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
-        value = manifest.get("protected_logical_bytes")
-        if isinstance(value, int) and value >= 0:
-            return value
-    except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError, AttributeError):
-        pass
+        value = read_run_file(path / "manifest.json").get("protected_logical_bytes")
+    except (OSError, ValueError):
+        value = None
+    if type(value) is int and 0 <= value < 2**63:
+        return value
     return measure_volume_bytes(path, timeout_seconds)
 
 
+def refuse_after(deadline: float) -> None:
+    """End the work on one account once its markers took too long; the caller reports it."""
+    if time.process_time() > deadline:
+        raise TimeoutError(f"Erfolgsmarker nicht in {ACCOUNT_READ_SECONDS} s Rechenzeit gelesen")
+
+
 def valid_ok_marker(snapshot: Path, marker_name: str) -> bool:
+    """Tell whether a run is complete; RunFileTooLarge if that remains unknown."""
     try:
-        payload = json.loads((snapshot / marker_name).read_text(encoding="utf-8"))
-        return payload.get("status") == "ok" and payload.get("run_id") == snapshot.name
-    except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError, AttributeError):
+        payload = read_run_file(snapshot / marker_name)
+    except RunFileTooLarge:
+        raise
+    except (OSError, ValueError):
         return False
+    return payload.get("status") == "ok" and payload.get("run_id") == snapshot.name
 
 
 def remove_snapshot(snapshot: Path, user_home: Path, *, dry_run: bool, timeout: float) -> int:
@@ -231,6 +281,67 @@ def remove_snapshot(snapshot: Path, user_home: Path, *, dry_run: bool, timeout: 
     if not dry_run:
         shutil.rmtree(resolved)
     return logical_bytes
+
+
+@dataclass
+class LegacySweep:
+    """Remove old single files and empty folders that lie beside the dated runs.
+
+    The account can rename its folders at any time, also while root works
+    through them. Every step therefore goes through the descriptor of an opened
+    folder: a path would lead out of the home as soon as a link takes the place
+    of one of its folders.
+    """
+
+    patterns: list[str]
+    cutoff: float
+    delete_empty: bool
+    dry_run: bool
+    removed_files: int = 0
+    removed_empty: int = 0
+    reclaimed_bytes: int = 0
+
+    def run(self, home: Path, skip: set[str], errors: list[str]) -> None:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+        descriptor = os.open(home, flags)
+        try:
+            self._folder(descriptor, str(home), flags | os.O_NOFOLLOW, skip, errors)
+        finally:
+            os.close(descriptor)
+
+    def _folder(self, folder: int, shown: str, flags: int, skip: set[str], errors: list[str]) -> bool:
+        """Work through one opened folder; return whether nothing is left in it."""
+        with os.scandir(folder) as entries:
+            names = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+        left = 0
+        for name, is_folder in names:
+            try:
+                if is_folder and name not in skip:
+                    child = os.open(name, flags, dir_fd=folder)
+                    try:
+                        empty = self._folder(child, f"{shown}/{name}", flags, set(), errors)
+                    finally:
+                        os.close(child)
+                    if empty and self.delete_empty:
+                        if not self.dry_run:
+                            os.rmdir(name, dir_fd=folder)
+                        self.removed_empty += 1
+                        continue
+                elif not is_folder and any(fnmatch.fnmatchcase(name, pattern) for pattern in self.patterns):
+                    metadata = os.stat(name, dir_fd=folder, follow_symlinks=False)
+                    if stat.S_ISREG(metadata.st_mode) and metadata.st_mtime < self.cutoff:
+                        if not self.dry_run:
+                            os.unlink(name, dir_fd=folder)
+                        self.reclaimed_bytes += metadata.st_size
+                        self.removed_files += 1
+                        continue
+            except FileNotFoundError:
+                continue  # Somebody else removed it meanwhile.
+            except (OSError, RecursionError) as exc:
+                if getattr(exc, "errno", None) != errno.ENOTEMPTY:  # A copy filled the folder again.
+                    errors.append(f"{shown}/{name}: {exc}")
+            left += 1
+        return left == 0
 
 
 def cleanup_due(cfg: dict[str, Any], state: dict[str, Any]) -> bool:
@@ -256,10 +367,24 @@ def cleanup_due(cfg: dict[str, Any], state: dict[str, Any]) -> bool:
     return last < slot
 
 
+def is_home(path: Path) -> bool:
+    """Tell a home from a file; one that refuses to be opened stays in, so that its account gets the error."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return True
+
+
 def cleanup_backups(
     cfg: dict[str, Any], *, dry_run: bool, ignore_run_hour: bool = False,
     policy_scope_only: bool = False,
 ) -> Result | None:
+    """Apply the retention to every backup account.
+
+    With policy_scope_only the policies of the portal decide alone which
+    accounts take part. An account missing there belongs to a removed server,
+    and its home stays untouched until somebody deletes it.
+    """
     cleanup = cfg.get("cleanup", {})
     policy_by_user = cleanup.get("policy_by_user", {})
     if not isinstance(policy_by_user, dict):
@@ -274,6 +399,7 @@ def cleanup_backups(
     home_root = Path(mon.get("home_root", "/home"))
     user_glob = str(mon.get("user_glob", "backup_*"))
     marker_name = str(mon.get("ok_marker_name", ".backup-ok"))
+    ignore_patterns = list(mon.get("ignore", []))
     digit_count = int(cleanup.get("snapshot_name_digits", 17))
     default_snapshot_days = float(cleanup.get("snapshot_retention_days", 7))
     incomplete_hours = float(cleanup.get("incomplete_snapshot_retention_hours", 48))
@@ -285,41 +411,39 @@ def cleanup_backups(
     now_epoch = local_now().timestamp()
     incomplete_cutoff = now_epoch - incomplete_hours * 3600
     legacy_cutoff = now_epoch - legacy_days * 86400
+    sweep = LegacySweep(legacy_patterns, legacy_cutoff, delete_empty, dry_run)
     removed_snapshots = 0
     removed_incomplete = 0
-    removed_files = 0
-    removed_empty = 0
     reclaimed_bytes = 0
     errors: list[str] = []
 
-    users = sorted(path for path in home_root.glob(user_glob) if path.is_dir())
-    for user_home in users:
-        if policy_scope_only and user_home.name not in policy_by_user:
-            continue
-        policy = policy_by_user.get(user_home.name, {})
+    def is_snapshot(path: Path) -> bool:
+        return path.is_dir() and len(path.name) == digit_count and path.name.isdigit()
+
+    def clean_account(user_home: Path, policy: Any) -> None:
+        nonlocal removed_snapshots, removed_incomplete, reclaimed_bytes
         if not isinstance(policy, dict):
-            errors.append(f"{user_home}: ungueltige Cleanup-Policy")
-            continue
-        cleanup_enabled = bool(policy.get("enabled", cleanup.get("enabled", False)))
-        if not cleanup_enabled:
-            continue
+            raise ValueError("ungueltige Cleanup-Policy")
+        if not bool(policy.get("enabled", cleanup.get("enabled", False))):
+            return
         snapshot_days = float(policy.get("retention_days", default_snapshot_days))
         minimum_keep = int(policy.get("minimum_snapshots_to_keep", default_minimum_keep))
         if not 1 <= snapshot_days <= 3650 or not 1 <= minimum_keep <= 100:
-            errors.append(f"{user_home}: ungueltige Retention ({snapshot_days} Tage, Minimum {minimum_keep})")
-            continue
+            raise ValueError(f"ungueltige Retention ({snapshot_days} Tage, Minimum {minimum_keep})")
         snapshot_cutoff = now_epoch - snapshot_days * 86400
-        snapshots = [
-            child
-            for child in user_home.iterdir()
-            if child.is_dir() and len(child.name) == digit_count and child.name.isdigit()
-        ]
-        successful = sorted(
-            (child for child in snapshots if valid_ok_marker(child, marker_name)),
-            key=lambda path: path.name,
-            reverse=True,
-        )
-        protected = set(successful[:minimum_keep])
+        snapshots = sorted((child for child in user_home.iterdir() if is_snapshot(child)), reverse=True)
+        successful: list[Path] = []
+        unjudged: set[Path] = set()
+        deadline = time.process_time() + ACCOUNT_READ_SECONDS
+        for snapshot in snapshots:
+            refuse_after(deadline)
+            try:
+                if valid_ok_marker(snapshot, marker_name):
+                    successful.append(snapshot)
+            except RunFileTooLarge as exc:
+                unjudged.add(snapshot)
+                errors.append(f"{snapshot}: {exc}, Lauf bleibt liegen")
+        not_incomplete = unjudged.union(successful)
         for snapshot in successful[minimum_keep:]:
             try:
                 completed_mtime = (snapshot / marker_name).stat().st_mtime
@@ -329,7 +453,7 @@ def cleanup_backups(
             except Exception as exc:
                 errors.append(f"{snapshot}: {exc}")
         for snapshot in snapshots:
-            if snapshot in protected or snapshot in successful:
+            if snapshot in not_incomplete:
                 continue
             try:
                 if incomplete_hours > 0 and snapshot.stat().st_mtime < incomplete_cutoff:
@@ -337,45 +461,23 @@ def cleanup_backups(
                     removed_incomplete += 1
             except Exception as exc:
                 errors.append(f"{snapshot}: {exc}")
+        existing_snapshots = {child.name for child in user_home.iterdir() if is_snapshot(child)}
+        sweep.run(user_home, existing_snapshots | {"current"}, errors)
 
-        existing_snapshots = {
-            child.name
-            for child in user_home.iterdir()
-            if child.is_dir() and len(child.name) == digit_count and child.name.isdigit()
-        }
-        visited_dirs: list[Path] = []
-        for root, dirs, files in os.walk(user_home, topdown=True, followlinks=False):
-            root_path = Path(root)
-            if root_path == user_home:
-                dirs[:] = [name for name in dirs if name not in existing_snapshots and name != "current"]
-            visited_dirs.append(root_path)
-            for filename in files:
-                if not any(fnmatch.fnmatchcase(filename, pattern) for pattern in legacy_patterns):
-                    continue
-                path = root_path / filename
-                try:
-                    metadata = path.lstat()
-                    if stat.S_ISREG(metadata.st_mode) and metadata.st_mtime < legacy_cutoff:
-                        reclaimed_bytes += metadata.st_size
-                        if not dry_run:
-                            path.unlink()
-                        removed_files += 1
-                except Exception as exc:
-                    errors.append(f"{path}: {exc}")
-        if delete_empty:
-            for directory in reversed(visited_dirs[1:]):
-                try:
-                    if directory.exists() and not any(directory.iterdir()):
-                        if not dry_run:
-                            directory.rmdir()
-                        removed_empty += 1
-                except Exception as exc:
-                    errors.append(f"{directory}: {exc}")
+    for user_home in sorted(path for path in home_root.glob(user_glob) if is_home(path)):
+        name = user_home.name
+        if name not in policy_by_user and (policy_scope_only or ignored(name, ignore_patterns)):
+            continue
+        try:
+            clean_account(user_home, policy_by_user.get(name, {}))
+        except Exception as exc:
+            errors.append(f"{user_home}: {type(exc).__name__}: {exc}")
+    reclaimed_bytes += sweep.reclaimed_bytes
 
     prefix = "Cleanup-Dry-Run" if dry_run else "Cleanup"
     detail = (
         f"{prefix}: {removed_snapshots} erfolgreiche Snapshots, {removed_incomplete} unvollstaendige "
-        f"Snapshots, {removed_files} Legacy-Dateien und {removed_empty} leere Ordner; "
+        f"Snapshots, {sweep.removed_files} Legacy-Dateien und {sweep.removed_empty} leere Ordner; "
         f"logisches Volumen {format_size(reclaimed_bytes)}"
     )
     if errors:
@@ -531,69 +633,47 @@ def evaluate(cfg: dict[str, Any], previous_state: dict[str, Any] | None = None) 
         if mon.get("ssh_activity_for_mirrors", True)
         else {}
     )
-    results: list[Result] = []
 
-    users = sorted(path for path in home_root.glob(user_glob) if path.is_dir())
-    for user_path in users:
+    def evaluate_account(user_path: Path) -> Result:
         user = user_path.name
-        if ignored(user, ignore_patterns):
-            continue
         try:
             account = pwd.getpwnam(user)
         except KeyError:
-            results.append(
-                Result(
-                    user, "ERROR", "account", None, None,
-                    "gleichnamiger Systembenutzer fehlt; bleibt das Verzeichnis als Archiv bewusst "
-                    f"liegen, {user} unter [monitor].ignore eintragen, sonst die Daten entfernen",
-                )
+            return Result(
+                user, "ERROR", "account", None, None,
+                "gleichnamiger Systembenutzer fehlt; bleibt das Verzeichnis als Archiv bewusst "
+                f"liegen, {user} unter [monitor].ignore eintragen, sonst die Daten entfernen",
             )
-            continue
         if Path(account.pw_dir) != user_path:
-            results.append(
-                Result(
-                    user,
-                    "ERROR",
-                    "account",
-                    None,
-                    None,
-                    f"Home des Systembenutzers ist {account.pw_dir}, erwartet wird {user_path}",
-                )
+            return Result(
+                user, "ERROR", "account", None, None,
+                f"Home des Systembenutzers ist {account.pw_dir}, erwartet wird {user_path}",
             )
-            continue
         try:
             directory_uid = user_path.stat().st_uid
         except OSError as exc:
-            results.append(Result(user, "ERROR", "account", None, None, str(exc)))
-            continue
+            return Result(user, "ERROR", "account", None, None, str(exc))
         if directory_uid != account.pw_uid:
             try:
                 owner = pwd.getpwuid(directory_uid).pw_name
             except KeyError:
                 owner = f"UID {directory_uid}"
-            results.append(
-                Result(
-                    user,
-                    "ERROR",
-                    "account",
-                    None,
-                    None,
-                    f"Home-Ordner gehoert {owner}, erwartet wird {user} (UID {account.pw_uid})",
-                )
+            return Result(
+                user, "ERROR", "account", None, None,
+                f"Home-Ordner gehoert {owner}, erwartet wird {user} (UID {account.pw_uid})",
             )
-            continue
         user_max_age = float(age_overrides.get(user, max_age))
         candidates: list[tuple[float, str, Path]] = []
         timestamp_folders: list[tuple[float, str, Path, str | None]] = []
         timestamp_folder_seen = False
         mirrors: list[Path] = []
         marker_required = any(fnmatch.fnmatchcase(user, pattern) for pattern in marker_users)
+        deadline = time.process_time() + ACCOUNT_READ_SECONDS
 
         try:
             children = list(user_path.iterdir())
         except OSError as exc:
-            results.append(Result(user, "STALE", "unreadable", None, None, str(exc)))
-            continue
+            return Result(user, "STALE", "unreadable", None, None, str(exc))
 
         for child in children:
             relative = f"{user}/{child.name}"
@@ -604,16 +684,17 @@ def evaluate(cfg: dict[str, Any], previous_state: dict[str, Any] | None = None) 
                 timestamp_folder_seen = True
                 marker_error: str | None = None
                 if marker_required:
+                    refuse_after(deadline)
                     marker = child / marker_name
                     try:
-                        marker_payload = json.loads(marker.read_text(encoding="utf-8"))
+                        marker_payload = read_run_file(marker)
                         if marker_payload.get("status") != "ok":
                             marker_error = f"{marker_name}: status ist nicht ok"
                         elif marker_payload.get("run_id") != child.name:
                             marker_error = f"{marker_name}: run_id stimmt nicht mit Ordnername ueberein"
                     except FileNotFoundError:
                         marker_error = f"{marker_name} fehlt"
-                    except (OSError, UnicodeError, json.JSONDecodeError, AttributeError) as exc:
+                    except (OSError, ValueError) as exc:
                         marker_error = f"{marker_name} ist ungueltig: {exc}"
                 timestamp_folders.append((parsed.timestamp(), child.name, child, marker_error))
                 if (not require_nonempty or folder_has_content(child)) and marker_error is None:
@@ -729,19 +810,31 @@ def evaluate(cfg: dict[str, Any], previous_state: dict[str, Any] | None = None) 
                 detail += f"; Volumenmessung fehlgeschlagen: {exc}"
 
         result_status = "ERROR" if volume_error or incomplete_error else "OK" if is_fresh else "STALE"
-        results.append(
-            Result(
-                user=user,
-                status=result_status,
-                mode=mode,
-                latest=iso(latest_timestamp) if latest_timestamp else None,
-                age_hours=round(age, 2) if age is not None else None,
-                detail=detail,
-                volume_bytes=volume_bytes,
-                previous_volume_bytes=previous_volume_bytes,
-                volume_delta_bytes=volume_delta_bytes,
-            )
+        return Result(
+            user=user,
+            status=result_status,
+            mode=mode,
+            latest=iso(latest_timestamp) if latest_timestamp else None,
+            age_hours=round(age, 2) if age is not None else None,
+            detail=detail,
+            volume_bytes=volume_bytes,
+            previous_volume_bytes=previous_volume_bytes,
+            volume_delta_bytes=volume_delta_bytes,
         )
+
+    results: list[Result] = []
+    for user_path in sorted(path for path in home_root.glob(user_glob) if is_home(path)):
+        if ignored(user_path.name, ignore_patterns):
+            continue
+        try:
+            results.append(evaluate_account(user_path))
+        except Exception as exc:
+            # The source server owns the home. What it leaves there must not
+            # end the check of every other account.
+            results.append(Result(
+                user_path.name, "ERROR", "unreadable", None, None,
+                f"Pruefung abgebrochen: {type(exc).__name__}: {exc}",
+            ))
     return results
 
 
@@ -951,7 +1044,10 @@ def main() -> int:
             results.append(Result("BACKUP_TARGET_STORAGE", "ERROR", "storage", None, None, str(exc)))
         try:
             if args.dry_run or cleanup_due(cfg, state):
-                cleanup_result = cleanup_backups(cfg, dry_run=args.dry_run, ignore_run_hour=True)
+                cleanup_result = cleanup_backups(
+                    cfg, dry_run=args.dry_run, ignore_run_hour=True,
+                    policy_scope_only=bool(args.cleanup_json_file),
+                )
                 if cleanup_result:
                     results.append(cleanup_result)
                     state["last_cleanup_at"] = local_now().isoformat()

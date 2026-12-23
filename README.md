@@ -233,7 +233,7 @@ Diese Selbstaktualisierung kann erst greifen, wenn auf der Quelle einmal ein Age
 
 Die Frist des Checkers folgt dem Intervall der Policy: Er alarmiert nach dem Anderthalbfachen des Intervalls, für den Tagesplan also weiterhin nach 36 Stunden. Ein Eintrag unter `max_age_hours_by_user` in `backup-check.toml` bleibt eine bewusste manuelle Ausnahme und hat Vorrang.
 
-Auch die Rotation vollständiger datierter Backup-Ordner wird je Policy verwaltet. Eine Policy legt fest, ob das automatische Cleanup aktiv ist, nach wie vielen Tagen vollständige Stände ablaufen und wie viele der neuesten vollständigen Stände unabhängig vom Alter mindestens erhalten bleiben. `current/`-Spiegel werden nie durch diese Retention entfernt. Die globalen Sicherheitsfristen in `backup-check.toml` gelten weiterhin für unvollständige Läufe und historische Legacy-Dateien; bei direktem Standalone-Betrieb des Checkers dienen `snapshot_retention_days` und `minimum_snapshots_to_keep` als Fallback.
+Auch die Rotation vollständiger datierter Backup-Ordner wird je Policy verwaltet. Eine Policy legt fest, ob das automatische Cleanup aktiv ist, nach wie vielen Tagen vollständige Stände ablaufen und wie viele der neuesten vollständigen Stände unabhängig vom Alter mindestens erhalten bleiben. `current/`-Spiegel werden nie durch diese Retention entfernt. Die globalen Sicherheitsfristen in `backup-check.toml` gelten weiterhin für unvollständige Läufe und historische Legacy-Dateien; bei direktem Standalone-Betrieb des Checkers dienen `snapshot_retention_days` und `minimum_snapshots_to_keep` als Fallback. Im Portalbetrieb räumt das Cleanup nur Konten auf, die im Portal eine Policy haben; das Home eines entfernten Servers bleibt vollständig liegen. Im Standalone-Betrieb nimmt ein Eintrag unter `[monitor].ignore` ein Konto auch vom Cleanup aus.
 
 Die Übersicht zeigt den freien, belegten und gesamten Speicher des Dateisystems, auf dem der Backup-Home-Root liegt, einschließlich der konfigurierten Alarmgrenze. Zusätzlich misst ein Portal-Worker stündlich den gesamten belegten Platz jedes einzelnen `backup_*`-Homes. Dieser Wert umfasst alle datierten Stände, `current/`, Metadaten und Logs und kann über den Tabellenkopf sortiert oder von einem Administrator sofort neu gemessen werden. Er ist deshalb bewusst vom Volumen des letzten Backup-Laufs getrennt.
 
@@ -465,7 +465,7 @@ Damit ein hängender Transfer die Laufsperre nicht festhält, bricht der Agent j
 
 Ein Server bleibt in der Übersicht, solange sein Linux-Zielkonto besteht – der Bestandsimport beim Portalstart würde einen gelöschten Eintrag ohnehin wieder anlegen. Wurde das Konto auf dem Zielserver entfernt, meldet die Übersicht **Systemkonto fehlt** und zählt den Eintrag unter **Fehler**. Über **Entfernen** in der Zeile oder die Einstellungen des Servers lässt er sich dann dauerhaft löschen; entfernt werden Eintrag, Aufträge, Ereignisse, Laufprotokolle und Deployment-Tokens.
 
-Das Home-Verzeichnis rührt RAVEN dabei nicht an. Sind dort noch Sicherungen abgelegt, weist das Portal darauf hin und die Daten bleiben liegen, bis sie bewusst entfernt werden.
+Das Home-Verzeichnis rührt RAVEN dabei nicht an. Sind dort noch Sicherungen abgelegt, weist das Portal darauf hin und die Daten bleiben liegen, bis sie bewusst entfernt werden; auch das tägliche Cleanup lässt sie in Ruhe. Mit dem Home verschwindet je nach Strategie beim nächsten Spiegellauf auch die Kopie auf den Spiegelservern.
 
 ## Benachrichtigungen
 

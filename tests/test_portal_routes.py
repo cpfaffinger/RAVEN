@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -1684,6 +1685,138 @@ class StartupTests(MirrorScheduleTestCase):
     def test_startup_leaves_the_credential_directory_to_the_harness(self):
         self.start_and_stop()
         self.discard_credentials.assert_called_once_with()
+
+
+class ImportExistingClientsTests(PortalTestCase):
+    """The portal reads every backup home at its start, and each belongs to its source server."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch(core.pwd, "getpwnam", side_effect=lambda name: SimpleNamespace(pw_dir=str(core.HOME_ROOT / name)))
+
+    def manifest(self, slug, content, run="20261220020000000"):
+        directory = core.HOME_ROOT / f"backup_{slug}" / run
+        directory.mkdir(parents=True)
+        path = directory / "manifest.json"
+        if content is not None:
+            path.write_bytes(content if isinstance(content, bytes) else json.dumps(content).encode("ascii"))
+        return path
+
+    def import_clients(self):
+        """Return the result of the import; a pipe without a writer would block it for good."""
+        outcome = []
+        thread = threading.Thread(target=lambda: outcome.append(core.import_existing_clients()), daemon=True)
+        thread.start()
+        thread.join(5)
+        if thread.is_alive():
+            for pipe in core.HOME_ROOT.glob("*/*/manifest.json"):
+                os.close(os.open(pipe, os.O_RDWR | os.O_NONBLOCK))
+            thread.join(5)
+            self.fail("the import waited for a pipe")
+        self.assertEqual(len(outcome), 1, "the import ended in an exception")
+        return outcome[0]
+
+    def hostname(self, slug):
+        return self.row("SELECT source_hostname FROM clients WHERE slug=?", slug)["source_hostname"]
+
+    def test_the_newest_manifest_names_the_source_server(self):
+        self.manifest("web", {"source_hostname": "old.raven.test"}, run="20261219020000000")
+        self.manifest("web", {"source_hostname": "web.raven.test"})
+        self.assertEqual(self.import_clients(), 1)
+        self.assertEqual(self.hostname("web"), "web.raven.test")
+        self.assertEqual(self.import_clients(), 0)
+
+    def test_a_manifest_that_names_no_host_is_passed_over(self):
+        cases = {
+            "object": {"source_hostname": {"a": 1}}, "surrogate": {"source_hostname": "\ud800"},
+            "line break": {"source_hostname": "web.raven.test\n"}, "markup": {"source_hostname": "<b>web</b>"},
+            "number": {"source_hostname": 7}, "list": [], "deep": b"[" * 200_000, "digits": b"1" * 5000,
+        }
+        for label, content in cases.items():
+            slug = label.replace(" ", "")
+            with self.subTest(label):
+                for home in core.HOME_ROOT.iterdir():
+                    shutil.rmtree(home)
+                self.manifest(slug, {"source_hostname": f"{slug}.raven.test"}, run="20261219020000000")
+                self.manifest(slug, content)
+                self.assertEqual(self.import_clients(), 1)
+                self.assertEqual(self.hostname(slug), f"{slug}.raven.test")
+
+    def test_a_pipe_does_not_hold_the_start(self):
+        os.mkfifo(self.manifest("web", None))
+        self.assertEqual(self.import_clients(), 1)
+        self.assertIsNone(self.hostname("web"))
+
+    def test_a_home_that_cannot_be_opened_does_not_stop_the_start(self):
+        self.manifest("evil", {})
+        self.manifest("web", {"source_hostname": "web.raven.test"})
+        real = Path.is_dir
+
+        def is_dir(path, **kwargs):
+            if path == core.HOME_ROOT / "backup_evil":
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, **kwargs)
+
+        self.patch(Path, "is_dir", new=is_dir)
+        with self.assertLogs(core.LOG, "ERROR"):
+            self.assertEqual(self.import_clients(), 2)
+        self.assertEqual(self.hostname("web"), "web.raven.test")
+
+    def test_a_folder_in_place_of_a_manifest_costs_no_descriptor(self):
+        for index in range(9):
+            self.manifest("web", None, run=f"2026122002000000{index}").mkdir()
+        before = len(os.listdir("/proc/self/fd"))
+        self.assertIsNone(core.manifest_hostname(core.HOME_ROOT / "backup_web"))
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+
+    def test_only_the_newest_manifests_are_read(self):
+        # The size of each is limited, but a home can hold any number of them.
+        self.manifest("web", {"source_hostname": "web.raven.test"}, run="20261101020000000")
+        for day in range(1, 31):
+            self.manifest("web", {}, run=f"202612{day:02d}020000000")
+        self.assertEqual(self.import_clients(), 1)
+        self.assertIsNone(self.hostname("web"))
+
+    def test_an_imported_server_takes_part_in_the_cleanup_at_once(self):
+        self.manifest("web", {"source_hostname": "web.raven.test"})
+        self.import_clients()
+        self.assertEqual(self.row("SELECT policy_id FROM clients")["policy_id"], self.default_policy_id())
+        self.assertIn("backup_web", workers.checker_cleanup_policies())
+
+    def test_a_link_is_not_followed(self):
+        elsewhere = self.scratch / "elsewhere.json"
+        elsewhere.write_text(json.dumps({"source_hostname": "other.raven.test"}), encoding="utf-8")
+        self.manifest("web", None).symlink_to(elsewhere)
+        self.assertEqual(self.import_clients(), 1)
+        self.assertIsNone(self.hostname("web"))
+
+    def test_only_a_bounded_part_of_a_manifest_is_read(self):
+        self.manifest("web", {"source_hostname": "web.raven.test"})
+        self.patch(core, "MANIFEST_LIMIT", new=20)
+        self.assertEqual(self.import_clients(), 1)
+        self.assertIsNone(self.hostname("web"))
+
+    def test_the_home_of_a_known_server_is_not_read_again(self):
+        self.add_client("web")
+        self.manifest("web", {"source_hostname": "other.raven.test"})
+        opened = self.patch(core, "manifest_hostname", side_effect=AssertionError("read again"))
+        self.assertEqual(self.import_clients(), 0)
+        opened.assert_not_called()
+
+    def test_one_home_that_fails_does_not_keep_the_others_out(self):
+        self.manifest("broken", {"source_hostname": "broken.raven.test"})
+        self.manifest("web", {"source_hostname": "web.raven.test"})
+        real = core.manifest_hostname
+
+        def read(home):
+            if home.name == "backup_broken":
+                raise OSError("I/O error")
+            return real(home)
+
+        self.patch(core, "manifest_hostname", side_effect=read)
+        self.assertEqual(self.import_clients(), 2)
+        self.assertIsNone(self.hostname("broken"))
+        self.assertEqual(self.hostname("web"), "web.raven.test")
 
 
 class RemoveServerTests(PortalTestCase):

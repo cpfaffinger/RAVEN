@@ -63,6 +63,11 @@ POLICY_TARGET_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 AGENT_SCRIPT_LOCK = threading.Lock()
 AGENT_SCRIPT_CACHE: tuple[tuple[int, int], str, bytes] | None = None
 
+# A manifest holds the agent's whole report; with ten thousand databases about 4 MiB.
+MANIFEST_LIMIT = 16 * 1024 * 1024
+# The portal answers only after the import, so it does not search a whole history for a name.
+MANIFESTS_READ = 10
+
 LOG = logging.getLogger("backup-portal")
 
 
@@ -1047,31 +1052,59 @@ def smtp_configuration() -> dict[str, Any]:
     }
 
 
+def manifest_hostname(home: Path) -> str | None:
+    """Return the source hostname from the newest run of a home that names one.
+
+    The home belongs to the source server, so anything can lie in place of a
+    manifest: a pipe would hold the start of the portal forever, a link leads
+    out of the home.
+    """
+    for manifest in sorted(home.glob("[0-9]*/manifest.json"), reverse=True)[:MANIFESTS_READ]:
+        try:
+            # open() closes the descriptor when a folder lies there, os.fdopen() would not.
+            with open(
+                manifest, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+            ) as handle:
+                if not statlib.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                    continue
+                content = handle.read(MANIFEST_LIMIT + 1)
+            hostname = json_object(content).get("source_hostname") if len(content) <= MANIFEST_LIMIT else None
+        except (OSError, ValueError):
+            continue
+        if isinstance(hostname, str) and HOST_RE.fullmatch(hostname):
+            return hostname
+    return None
+
+
 def import_existing_clients() -> int:
+    """Register every backup account the portal does not know yet; runs at each start.
+
+    A new entry gets the default policy at once: without one the daily cleanup
+    would pass it over until the next start.
+    """
     imported = 0
     prefix = str(application_settings()["username_prefix"])
     with db() as connection:
+        known = {str(row["username"]) for row in connection.execute("SELECT username FROM clients")}
         for home in sorted(HOME_ROOT.glob(prefix + "*")):
-            if not home.is_dir():
-                continue
             username = home.name
+            if username in known:
+                continue
             try:
                 account = pwd.getpwnam(username)
             except KeyError:
                 continue
-            slug = username[len(prefix):]
-            source_hostname = None
-            manifests = sorted(home.glob("[0-9]*/manifest.json"), reverse=True)
-            for manifest in manifests:
-                try:
-                    source_hostname = json.loads(manifest.read_text(encoding="utf-8")).get("source_hostname")
-                    if source_hostname:
-                        break
-                except Exception:
+            try:
+                if not home.is_dir():
                     continue
+                source_hostname = manifest_hostname(home)
+            except Exception:
+                LOG.exception("Bestandsimport: Hostname aus %s konnte nicht gelesen werden", home)
+                source_hostname = None
             cursor = connection.execute(
-                "INSERT OR IGNORE INTO clients(slug,username,source_hostname,home_path,imported,created_at) VALUES(?,?,?,?,1,?)",
-                (slug, username, source_hostname, account.pw_dir, now_iso()),
+                "INSERT OR IGNORE INTO clients(slug,username,source_hostname,home_path,imported,created_at,policy_id) "
+                "VALUES(?,?,?,?,1,?,(SELECT id FROM backup_policies WHERE is_default=1))",
+                (username[len(prefix):], username, source_hostname, account.pw_dir, now_iso()),
             )
             imported += cursor.rowcount
     return imported

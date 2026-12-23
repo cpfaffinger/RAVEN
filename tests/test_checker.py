@@ -1,7 +1,10 @@
 import contextlib
+import inspect
 import io
 import json
 import os
+import shutil
+import signal
 import sys
 import tempfile
 import types
@@ -226,6 +229,22 @@ class RetentionTests(CheckerTestCase):
         self.assertTrue(young.exists())
         self.assertIn("1 unvollstaendige", result.detail)
 
+    def test_a_run_whose_marker_is_too_large_to_read_stays(self):
+        # It lists the checksum of every table, so a real one can outgrow the limit.
+        home = self.home()
+        runs = [self.marked_run(home, days * 24) for days in (1, 20, 30)]
+        large = self.marked_run(home, 5 * 24)
+        with (large / MARKER).open("a", encoding="utf-8") as handle:
+            handle.write(" " * 200)
+        old = (self.now - timedelta(days=5)).timestamp()
+        os.utime(large, (old, old))
+        with mock.patch.object(backup_check, "RUN_FILE_LIMIT", 150):
+            result = self.cleanup()
+        self.assertTrue(large.exists())
+        self.assertEqual(result.status, "ERROR")
+        self.assertIn(large.name, result.detail)
+        self.assertEqual([run.exists() for run in runs], [True, True, False])
+
     def test_a_corrupt_marker_gets_no_protected_slot(self):
         self.cfg["cleanup"]["minimum_snapshots_to_keep"] = 1
         name = self.run_name(72)
@@ -287,6 +306,145 @@ class RetentionTests(CheckerTestCase):
         os.utime(dump, (old, old))
         self.cleanup()
         self.assertTrue(dump.exists())
+
+    def old(self, path):
+        """Create a file, or an empty directory for a name without a dot, that is due for the legacy sweep."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if "." in path.name:
+            path.write_text("dump", encoding="utf-8")
+        else:
+            path.mkdir()
+        due = (self.now - timedelta(days=30)).timestamp()
+        os.utime(path, (due, due))
+        return path
+
+    def test_old_dumps_and_emptied_folders_go_outside_the_runs(self):
+        home = self.home()
+        run = self.marked_run(home, 24)
+        kept = [self.old(run / "dump.sql"), self.old(home / "notes" / "readme.txt")]
+        young = home / "young.sql"
+        young.write_text("dump", encoding="utf-8")
+        link = home / "link.sql"
+        link.symlink_to(kept[1])
+        gone = [self.old(home / "a" / "b" / "old.tgz"), self.old(home / "old.sql"), self.old(home / "c" / "empty")]
+        result = self.cleanup()
+        self.assertEqual(result.status, "OK")
+        self.assertIn("2 Legacy-Dateien und 4 leere Ordner", result.detail)
+        self.assertEqual(result.volume_bytes, 8)
+        self.assertFalse(any(path.exists() for path in [*gone, home / "a", home / "c"]))
+        self.assertTrue(all(path.exists() for path in [*kept, young, link]))
+
+    def test_a_folder_swapped_for_a_link_leads_no_deletion_out_of_the_home(self):
+        # The account can rename its folders while root works through them.
+        home = self.home("backup_evil")
+        victim = self.home("backup_victim") / "current"
+        names = [f"{index}.sql" for index in range(4)]
+        for name in names:
+            self.old(home / "old" / name)
+            self.old(victim / name)
+        real_unlink = os.unlink
+
+        def unlink(path, *, dir_fd=None):
+            real_unlink(path, dir_fd=dir_fd)
+            if not (home / "old").is_symlink():
+                (home / "old").rename(home / "moved")
+                (home / "old").symlink_to(victim)
+
+        with mock.patch.object(os, "unlink", unlink):
+            self.cleanup()
+        self.assertTrue((home / "old").is_symlink())
+        self.assertEqual(sorted(path.name for path in victim.iterdir()), names)
+
+    def test_an_empty_folder_outside_the_home_survives_the_same_swap(self):
+        home = self.home("backup_evil")
+        victim = self.home("backup_victim") / "current"
+        self.old(home / "run" / "sshd")
+        self.old(victim / "sshd")
+        real_rmdir = os.rmdir
+
+        def rmdir(path, *, dir_fd=None):
+            if not (home / "run").is_symlink():
+                (home / "run").rename(home / "moved")
+                (home / "run").symlink_to(victim)
+            real_rmdir(path, dir_fd=dir_fd)
+
+        with mock.patch.object(os, "rmdir", rmdir):
+            self.cleanup()
+        self.assertTrue((home / "run").is_symlink())
+        self.assertTrue((victim / "sshd").is_dir())
+
+    def test_a_copy_that_runs_meanwhile_is_no_error(self):
+        # An agentless source may write into current_copy/ during the sweep.
+        home = self.home()
+        self.old(home / "current_copy" / "gone" / "old.sql")
+        self.old(home / "current_copy" / "refilled")
+        real_open, real_rmdir = os.open, os.rmdir
+
+        def open_folder(path, flags, *args, **kwargs):
+            if path == "gone":
+                shutil.rmtree(home / "current_copy" / "gone")
+            return real_open(path, flags, *args, **kwargs)
+
+        def rmdir(path, *, dir_fd=None):
+            if path == "refilled":
+                (home / "current_copy" / "refilled" / "new.txt").write_text("new", encoding="utf-8")
+            real_rmdir(path, dir_fd=dir_fd)
+
+        with mock.patch.object(os, "open", open_folder), mock.patch.object(os, "rmdir", rmdir):
+            result = self.cleanup()
+        self.assertEqual((result.status, result.detail.count("Fehler")), ("OK", 0))
+        self.assertTrue((home / "current_copy" / "refilled" / "new.txt").exists())
+
+    def test_folders_nested_too_deep_keep_the_rest_of_the_home_in_the_sweep(self):
+        # The order of a folder is up to the file system, so there are dumps on both sides of the deep one.
+        home = self.home()
+        dumps = [self.old(home / f"before{index}" / "old.sql") for index in range(10)]
+        (home / "deep" / "/".join("d" * 400)).mkdir(parents=True)
+        dumps += [self.old(home / f"after{index}" / "old.sql") for index in range(10)]
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(len(inspect.stack(0)) + 200)
+        try:
+            result = self.cleanup()
+        finally:
+            sys.setrecursionlimit(limit)
+        self.assertEqual(result.status, "ERROR")
+        self.assertFalse(any(dump.exists() for dump in dumps))
+
+    def test_an_account_that_breaks_the_cleanup_costs_only_itself(self):
+        self.home("backup_a_broken")
+        home = self.home("backup_web")
+        expired = [self.marked_run(home, days * 24) for days in (30, 20, 10)][0]
+        self.cfg["cleanup"]["policy_by_user"] = {"backup_a_broken": {"enabled": True, "retention_days": "soon"}}
+        result = self.cleanup()
+        self.assertEqual(result.status, "ERROR")
+        self.assertIn("backup_a_broken", result.detail)
+        self.assertFalse(expired.exists())
+
+    def test_a_name_that_is_no_utf8_does_not_end_the_report(self):
+        self.old(self.home() / os.fsdecode(b"caf\xe9.sql"))
+        with mock.patch.object(os, "unlink", side_effect=PermissionError(13, "denied")):
+            result = self.cleanup()
+        self.assertEqual(result.status, "ERROR")
+        self.assertIn(b"caf", result.detail.encode("utf-8"))
+
+    def test_an_archive_under_ignore_is_left_alone(self):
+        self.cfg["monitor"]["ignore"] = ["backup_archive"]
+        archive = self.home("backup_archive")
+        runs = [self.marked_run(archive, days * 24) for days in (40, 30, 20, 10)]
+        dump = self.old(archive / "old.sql")
+        self.cleanup()
+        self.assertTrue(all(path.exists() for path in [*runs, dump]))
+
+    def test_a_policy_still_applies_to_an_account_that_is_only_not_monitored(self):
+        self.cfg["monitor"]["ignore"] = ["backup_web"]
+        self.cfg["cleanup"]["policy_by_user"] = {
+            "backup_web": {"enabled": True, "retention_days": 7, "minimum_snapshots_to_keep": 1}
+        }
+        home = self.home()
+        expired = self.marked_run(home, 20 * 24)
+        self.marked_run(home, 24)
+        self.cleanup()
+        self.assertFalse(expired.exists())
 
 
 class MainTestCase(CheckerTestCase):
@@ -419,6 +577,224 @@ class StateFileTests(unittest.TestCase):
                     self.assertEqual(backup_check.load_state(path), {"users": {}})
             path.write_text("{}")
             self.assertEqual(backup_check.load_state(path).get("users", {}), {})
+
+
+class RemovedServerTests(MainTestCase):
+    """The portal promises to leave the home of a removed server alone until somebody deletes it."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["cleanup"] = {
+            "enabled": True, "run_hour": self.now.hour, "snapshot_retention_days": 7,
+            "minimum_snapshots_to_keep": 2, "legacy_file_retention_days": 5,
+        }
+        self.start(mock.patch.object(backup_check, "measure_volume_bytes", return_value=1000))
+        self.runs = {
+            name: [self.marked_run(self.home(name), days * 24) for days in (40, 30, 20, 1)]
+            for name in ("backup_web", "backup_removed")
+        }
+
+    def left(self, name):
+        return sum(run.exists() for run in self.runs[name])
+
+    def test_the_daily_cleanup_stays_with_the_servers_of_the_portal(self):
+        self.cfg["cleanup"]["policy_by_user"] = {
+            "backup_web": {"enabled": True, "retention_days": 7, "minimum_snapshots_to_keep": 1}
+        }
+        self.check("--cleanup-json-file", "cleanup.json")
+        self.assertEqual((self.left("backup_web"), self.left("backup_removed")), (1, 4))
+        self.assertEqual(self.state()["BACKUP_TARGET_CLEANUP"]["status"], "OK")
+
+    def test_the_last_removed_server_does_not_bring_the_global_values_back(self):
+        self.cfg["cleanup"]["policy_by_user"] = {}
+        self.check("--cleanup-json-file", "cleanup.json")
+        self.assertEqual((self.left("backup_web"), self.left("backup_removed")), (4, 4))
+
+    def test_without_the_portal_the_global_values_apply_to_every_account(self):
+        self.check()
+        self.assertEqual((self.left("backup_web"), self.left("backup_removed")), (2, 2))
+
+
+class HostileHomeTests(MainTestCase):
+    """A home belongs to its source server; whatever lies there may only cost that account its status."""
+
+    DEEP = b"[" * 200_000
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["monitor"]["check_volume_change"] = True
+        self.start(mock.patch.object(backup_check, "measure_volume_bytes", return_value=1000))
+        self.marked_run(self.home("backup_overdue"), 100)
+        self.evil = self.home("backup_evil")
+        self.previous = self.marked_run(self.evil, 26)
+        self.latest = self.marked_run(self.evil, 2)
+
+    @contextlib.contextmanager
+    def within(self, seconds):
+        """Fail instead of hanging. A BaseException passes every handler of the checker."""
+        class Blocked(BaseException):
+            pass
+
+        def expired(*_args):
+            raise Blocked
+
+        previous = signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        try:
+            yield
+        except Blocked:
+            self.fail(f"the checker still waited after {seconds} s")
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+    def assert_the_other_account_still_alarms(self, *, evil):
+        self.state_path.unlink(missing_ok=True)
+        self.send_mail.reset_mock()
+        with self.within(5):
+            self.assertEqual(self.check("--verbose"), 1)
+        self.assertEqual(self.state()["backup_overdue"]["status"], "STALE")
+        self.assertEqual(self.state()["backup_evil"]["status"], evil)
+        self.assertEqual(len(self.subjects()), 1)
+        self.assertIn("[STALE] backup_overdue", self.bodies()[0])
+
+    def test_a_manifest_that_is_no_report_falls_back_to_the_measured_size(self):
+        cases = {
+            "a list": b"[]",
+            "nested too deep": self.DEEP,
+            "size with 400 digits": b'{"protected_logical_bytes": 1' + b"0" * 400 + b"}",
+            "size with 5000 digits": b'{"protected_logical_bytes": 1' + b"0" * 5000 + b"}",
+            "size is a truth value": b'{"protected_logical_bytes": true}',
+        }
+        for label, content in cases.items():
+            with self.subTest(label):
+                for run in (self.previous, self.latest):
+                    (run / "manifest.json").write_bytes(content)
+                self.assert_the_other_account_still_alarms(evil="OK")
+                self.assertEqual(self.state()["backup_evil"]["result"]["volume_bytes"], 1000)
+
+    def test_a_marker_that_is_no_report_does_not_count(self):
+        for label, content in {"nested too deep": self.DEEP, "5000 digits": b"1" * 5000}.items():
+            with self.subTest(label):
+                for run in (self.previous, self.latest):
+                    (run / MARKER).write_bytes(content)
+                self.assert_the_other_account_still_alarms(evil="STALE")
+
+    def test_a_pipe_holds_neither_marker_nor_manifest(self):
+        os.mkfifo(self.latest / "manifest.json")
+        self.assert_the_other_account_still_alarms(evil="OK")
+        (self.latest / MARKER).unlink()
+        os.mkfifo(self.latest / MARKER)
+        self.assert_the_other_account_still_alarms(evil="OK")
+        self.assertIn(self.previous.name, self.state()["backup_evil"]["result"]["detail"])
+
+    def test_a_link_is_no_marker(self):
+        elsewhere = self.temp / "elsewhere.json"
+        for run in (self.previous, self.latest):
+            elsewhere.write_text(json.dumps({"status": "ok", "run_id": run.name}), encoding="utf-8")
+            (run / MARKER).unlink()
+            (run / MARKER).symlink_to(elsewhere)
+            self.assertFalse(backup_check.valid_ok_marker(run, MARKER))
+        self.assert_the_other_account_still_alarms(evil="STALE")
+
+    def test_only_a_bounded_part_of_a_file_is_read(self):
+        with mock.patch.object(backup_check, "RUN_FILE_LIMIT", 20):
+            with self.assertRaises(backup_check.RunFileTooLarge):
+                backup_check.valid_ok_marker(self.latest, MARKER)
+        self.assertTrue(backup_check.valid_ok_marker(self.latest, MARKER))
+
+    def test_only_a_sha256_counts_as_a_fingerprint(self):
+        manifest = self.latest / "manifest.json"
+        for value, expected in {
+            "ab" * 32: "ab" * 32, "\ud800" * 64: None, "A" * 64: None, "<b>" * 21 + "x": None,
+        }.items():
+            with self.subTest(ascii(value)):
+                manifest.write_text(json.dumps({"run_content_sha256": value}), encoding="utf-8")
+                self.assertEqual(backup_check.run_content_fingerprint(self.latest), expected)
+
+    def test_a_folder_in_place_of_a_file_costs_no_descriptor(self):
+        # A thousand of them used up the descriptors of the whole checker.
+        for name in (MARKER, "manifest.json"):
+            (self.latest / name).unlink(missing_ok=True)
+            (self.latest / name).mkdir()
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(20):
+            self.assertFalse(backup_check.valid_ok_marker(self.latest, MARKER))
+            self.assertIsNone(backup_check.run_content_fingerprint(self.latest))
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+        self.assert_the_other_account_still_alarms(evil="OK")
+
+    def test_an_unexpected_error_costs_only_its_own_account(self):
+        real = backup_check.folder_has_content
+
+        def folder_has_content(path):
+            if path.parent == self.evil:
+                raise OverflowError("timestamp out of range")
+            return real(path)
+
+        self.start(mock.patch.object(backup_check, "folder_has_content", folder_has_content))
+        self.assert_the_other_account_still_alarms(evil="ERROR")
+        self.assertIn("[ERROR] backup_evil", self.bodies()[0])
+
+    def test_a_home_that_cannot_be_opened_costs_only_its_own_account(self):
+        # A dead mount, or one the account made itself, refuses even stat() to root.
+        self.cfg["cleanup"] = {"enabled": True, "snapshot_retention_days": 7, "minimum_snapshots_to_keep": 1}
+        expired = self.marked_run(self.home_root / "backup_overdue", 50 * 24)
+        real_is_dir, real_iterdir = Path.is_dir, Path.iterdir
+
+        def refuse(real):
+            def call(path, *args, **kwargs):
+                if path == self.evil:
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real(path, *args, **kwargs)
+            return call
+
+        self.start(mock.patch.object(Path, "is_dir", refuse(real_is_dir)))
+        self.start(mock.patch.object(Path, "iterdir", refuse(real_iterdir)))
+        self.assert_the_other_account_still_alarms(evil="ERROR")
+        result = backup_check.cleanup_backups(self.cfg, dry_run=False, ignore_run_hour=True)
+        self.assertEqual(result.status, "ERROR")
+        self.assertIn("backup_evil", result.detail)
+        self.assertFalse(expired.exists())
+
+    def slow_markers(self):
+        """Let every marker of the hostile account take 50 s, as a large nested one repeated by hard links does."""
+        clock = [0.0]
+        real = backup_check.read_run_file
+
+        def read_run_file(path):
+            if self.evil in path.parents:
+                clock[0] += 50
+            return real(path)
+
+        self.start(mock.patch.object(backup_check, "read_run_file", read_run_file))
+        self.start(mock.patch.object(backup_check.time, "process_time", lambda: clock[0]))
+        for days in range(3, 40):
+            self.marked_run(self.evil, days * 24)
+        return clock
+
+    def test_markers_that_take_too_long_cost_only_their_own_account(self):
+        clock = self.slow_markers()
+        self.assert_the_other_account_still_alarms(evil="ERROR")
+        self.assertLessEqual(clock[0], backup_check.ACCOUNT_READ_SECONDS + 50)
+
+    def test_a_slow_disk_is_no_reason_to_give_up_an_account(self):
+        # Thousands of hourly runs on a cold disk take minutes, but hardly any work.
+        clock = iter(range(0, 10**9, 1000))
+        self.start(mock.patch.object(backup_check.time, "monotonic", lambda: next(clock)))
+        self.assert_the_other_account_still_alarms(evil="OK")
+
+    def test_the_cleanup_removes_nothing_it_had_no_time_to_judge(self):
+        self.slow_markers()
+        overdue = self.home_root / "backup_overdue"
+        expired = self.marked_run(overdue, 50 * 24)
+        self.cfg["cleanup"] = {"enabled": True, "snapshot_retention_days": 7, "minimum_snapshots_to_keep": 1}
+        before = sorted(self.evil.iterdir())
+        result = backup_check.cleanup_backups(self.cfg, dry_run=False, ignore_run_hour=True)
+        self.assertEqual(result.status, "ERROR")
+        self.assertIn("backup_evil", result.detail)
+        self.assertEqual(sorted(self.evil.iterdir()), before)
+        self.assertFalse(expired.exists())
 
 
 class MirrorFileTests(MainTestCase):
