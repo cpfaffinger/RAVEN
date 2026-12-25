@@ -452,6 +452,19 @@ class VolumePlanTests(VolumeTestCase):
         self.assertIn(":/export", reasons["nfs"])
         self.assertIn("Verzeichnis fehlt", reasons["gone"])
 
+    def test_a_volume_removed_while_it_is_looked_at_does_not_end_the_plan(self):
+        self.volume("going", "x")
+        self.volume("staying", "x")
+        real_listdir = os.listdir
+
+        def listdir(path):
+            if "going" in str(path):
+                shutil.rmtree(self.volume_root / "going", ignore_errors=True)
+            return real_listdir(path)
+
+        with mock.patch.object(backup_job.os, "listdir", listdir):
+            self.assertEqual(self.statuses(), {"going": "failed", "staying": "save"})
+
     def test_a_host_without_docker_has_nothing_to_save(self):
         self.docker_installed = False
         self.assertEqual(self.plan(), [])
@@ -532,6 +545,18 @@ class VolumeBackupTests(VolumeTestCase):
         self.assertEqual(report["failed"][0]["instance"], "a_locked")
         self.assertIn("Status 2", report["failed"][0]["reason"])
         self.assertIn("secret", report["failed"][0]["reason"])
+
+    def test_a_volume_removed_after_the_plan_is_reported_and_the_others_are_saved(self):
+        self.volume("a_going", "x")
+        self.volume("b_staying", "x")
+        plan = self.plan()
+        shutil.rmtree(self.volume_root / "a_going")
+        sqlite_report = self.dump_all(plan)
+        with self.assertLogs(backup_job.LOG, "WARNING"):
+            report = backup_job.backup_docker_volumes(self.cfg, str(self.run_dir), plan, [])
+        self.assertEqual(sqlite_report["failed"], [])
+        self.assertEqual([item["instance"] for item in report["failed"]], ["a_going"])
+        self.assertEqual(report["volumes"]["b_staying"]["status"], "saved")
 
 
 class ReportTests(unittest.TestCase):

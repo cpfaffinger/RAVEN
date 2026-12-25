@@ -359,6 +359,13 @@ Port und Socket ermittelt der Agent selbst, kein Host braucht dafür eine Einste
 
 Je Instanz entstehen `postgresql/<instanz>/globals.sql.zst` (`pg_dumpall --globals-only`) und für jede Datenbank `postgresql/<instanz>/databases/<name>.sql.zst` (`pg_dump`, Klartext-SQL). `pg_dump` liest aus einem Snapshot und ist damit auch bei laufendem Server konsistent. Eine Policy nennt dabei nie einen Container oder eine Datenbank, jeder Host ermittelt seine Instanzen selbst; Server ohne PostgreSQL bleiben unberührt. Ist ein laufender Server nicht erreichbar (zum Beispiel Passwortanmeldung abgelehnt), wird er ausgelassen: Dateien und übrige Datenbanken werden trotzdem gesichert, der Lauf steht als Warnung im Agentenlog und im Bericht (`postgresql.skipped_instances`), und mit „Mail bei Fehler“ geht eine Warnmail raus.
 
+Dasselbe gilt für einen Container, der während des Laufs entfernt wird, etwa mit einem Teststack: Zwischen Preflight und Dump können bei großen Datenbanken viele Minuten liegen.
+
+- Scheitert ein Dump, fragt der Agent Docker bis zu 90 Sekunden lang nach allen Containern. Erst wenn der Container dreimal im Abstand von zehn Sekunden weder unter seinem Namen noch unter seiner ID vorkommt, lässt er den Server aus.
+- Bereits Gespeichertes dieses Servers löscht er auf dem Ziel samt Prüfsummen. Was von dessen Datenverzeichnis oder Volume noch da ist, kommt als Rohkopie in die Archive, soweit die Policy den Ordner oder die Volumes sichert. Ein Volume mit eigenem Gerät hängt Docker mit dem Container aus; es wird stattdessen gemeldet.
+- Nach allen Dumps, frühestens drei Minuten nach dem Auslassen, sieht er noch einmal nach. Ist der Container wieder da, weil sein Stack nur neu gestartet wurde, holt er den Dump nach. Liegen die Daten danach an einem anderen Ort, etwa in einem neuen anonymen Volume, kommt der alte Ort als Rohkopie mit.
+- In allen anderen Fällen schlägt der Lauf fehl: wenn der Container noch läuft, nur gestoppt oder umbenannt ist, wenn Docker nicht antwortet und bei jedem Fehler eines lokalen Clusters.
+
 Liegt das Datenverzeichnis einer gedumpten Instanz unterhalb eines Policy-Pfads – etwa ein Bind-Mount unter `/etc/docker/compose/…` –, lässt der Agent es im Archiv bzw. im Current-Sync aus und vermerkt das im Laufprotokoll. Eine Kopie der laufenden Datenbankdateien wäre ohnehin nicht konsistent und würde den Platz verdoppeln.
 
 Weitere Ausschlüsse legt jede Policy unter **Ordner → Ausschlüsse** fest. Sie gelten für alle Ordner der Policy, für Archiv und Current-Sync gleich:
@@ -400,7 +407,7 @@ Eine SQLite-Datei, die im Betrieb kopiert wird, kann unbrauchbar sein. Mit der P
 Mit der Policy-Option **Docker-Volumes** wird jedes Volume des Hosts als `volumes/<name>.tar.zst` gesichert, mit numerischen Besitzern, Rechten, ACLs und erweiterten Attributen. Für bestehende Policies ist auch sie aus. Ein neues Volume ist beim nächsten Lauf dabei. Ausgelassen werden nur
 
 - Volumes, die die Policy ausschließt: `/var/lib/docker/volumes/<name>` oder ein Namensmuster wie `*_cache`; ein tieferer Pfad wie `/var/lib/docker/volumes/<name>/_data/tmp` nimmt nur diesen Teil aus
-- Datenverzeichnisse, die ein PostgreSQL- oder MariaDB-Dump desselben Laufs abdeckt; ist der Server nicht erreichbar, kommt das Volume als Rohkopie mit
+- Datenverzeichnisse, die ein PostgreSQL- oder MariaDB-Dump desselben Laufs abdeckt; ist der Server nicht erreichbar oder wird sein Container während des Laufs entfernt, kommt das Volume als Rohkopie mit
 - leere Volumes und solche, die ohnehin unter einem Ordner der Policy liegen
 
 Log und Manifest (`docker_volumes.volumes`) nennen für jedes Volume Status und Grund. Was sich nicht sichern lässt – fremder Treiber, nicht eingehängtes Netzlaufwerk, Lesefehler, Docker antwortet nicht –, steht zusätzlich in der Warnmail. Hosts ohne Docker bleiben unberührt.
@@ -434,7 +441,7 @@ Die Schalter **MariaDB-Datenbanken** und **MariaDB-Benutzer und Rechte** einer P
 - Verbindung: der Socket aus den Startoptionen des Servers bzw. seiner Konfiguration (`--socket=…`, per `my_print_defaults`), sonst `/run/mysqld/mysqld.sock`, `/var/run/mysqld/mysqld.sock` oder `/var/lib/mysql/mysql.sock`; ohne Socket TCP `127.0.0.1` an dem Port aus `--port=…`, sonst 3306.
 - Anmeldung als `root`: das Passwort liest die Shell im Container aus `MARIADB_ROOT_PASSWORD`, `MYSQL_ROOT_PASSWORD` oder der Datei aus `MARIADB_ROOT_PASSWORD_FILE`/`MYSQL_ROOT_PASSWORD_FILE` und reicht es als `MYSQL_PWD` an den Client – nie auf einer Befehlszeile, nie im Log. Ohne Passwort versucht der Client die Socket-Anmeldung (`unix_socket`), die neuere MariaDB-Images für root erlauben.
 - Format und Schalter sind dieselben wie bei der lokalen MariaDB, abgelegt unter `mariadb/docker_<container>/`: `system/users-and-grants.sql.zst` sowie je Datenbank `<name>/schema.sql.zst` und `<name>/data.sql.zst` bzw. `<name>/tables/` beim Tabellen-Fallback. Die lokale MariaDB bleibt unter `database/`. Benutzer und Rechte exportiert nur `mariadb-dump --system=users`; bei MySQL entfallen sie mit einem Hinweis im Bericht (`users_skipped_reason`).
-- Bericht: Die Summen unter `mariadb` und die Klassifizierungen zählen Host und Container zusammen, `mariadb.instances` führt jeden Container mit Version und Verbindung. Ein Server, der die Anmeldung verweigert (etwa bei `MARIADB_RANDOM_ROOT_PASSWORD` ohne Passwort im Container), wird wie bei PostgreSQL ausgelassen und mit Grund und versuchtem Weg unter `mariadb.skipped_instances`, im Agentenlog und in der Warnmail genannt; Dateien und übrige Datenbanken werden trotzdem gesichert.
+- Bericht: Die Summen unter `mariadb` und die Klassifizierungen zählen Host und Container zusammen, `mariadb.instances` führt jeden Container mit Version und Verbindung. Ein Server, der die Anmeldung verweigert (etwa bei `MARIADB_RANDOM_ROOT_PASSWORD` ohne Passwort im Container), wird wie bei PostgreSQL ausgelassen und mit Grund und versuchtem Weg unter `mariadb.skipped_instances`, im Agentenlog und in der Warnmail genannt; Dateien und übrige Datenbanken werden trotzdem gesichert. Ein Container, der während des Laufs entfernt wird, wird ebenfalls wie bei PostgreSQL ausgelassen.
 
 Wiederherstellen in einen Container, Schema vor Daten:
 

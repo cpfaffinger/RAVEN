@@ -425,6 +425,68 @@ class MissingSourceTests(AgentTestCase):
         self.assert_failed_without_marker("filesystem")
 
 
+class ServerGoneInPreflightTests(AgentTestCase):
+    """Measuring large sources takes minutes, in which a server that was found can go again."""
+
+    INSTANCE = {
+        "name": "docker_test", "kind": "docker", "container": "test", "label": "Docker-Container test",
+        "version": "18", "flavor": "mariadb", "endpoint": "Socket", "client": "mariadb", "dump": "mariadb-dump",
+        "connection": [],
+    }
+
+    def run_with(self, engine, gone, containers={"test": "abc"}):
+        self.cfg["backup"].update({
+            "postgresql_databases_enabled": engine == "postgresql",
+            "mariadb_policy_databases_enabled": engine == "mariadb",
+        })
+        self.state_path.unlink(missing_ok=True)
+        self.portal.poll_answer = backup_command()
+        self.host.pipeline_results = [finished(returncode=1, stderr="No such container: test")] * 2
+        self.found = dict(self.INSTANCE)
+        found = ([self.found], [])
+        error = RuntimeError("No such container: test")
+        with mock.patch.object(backup_job, "postgres_instances", return_value=found), \
+                mock.patch.object(backup_job, "docker_mariadb_instances", return_value=found), \
+                mock.patch.object(backup_job, "postgres_query", side_effect=error), \
+                mock.patch.object(backup_job, "mariadb_query", side_effect=error), \
+                mock.patch.object(backup_job, "docker_containers", return_value=containers), \
+                mock.patch.object(backup_job, "docker_container_gone", return_value=gone):
+            return self.run_main("--poll")
+
+    def test_a_removed_container_is_left_out_and_the_run_goes_on(self):
+        for engine in ("postgresql", "mariadb"):
+            with self.subTest(engine):
+                self.host.written.clear()
+                self.assertEqual(self.run_with(engine, gone=True), 0)
+                marker = json.loads(self.host.written[self.host.markers()[0]])
+                self.assertEqual([item["instance"] for item in marker[engine]["skipped_instances"]],
+                                 ["Docker-Container test"])
+
+    def test_the_container_is_remembered_by_its_id(self):
+        for engine in ("postgresql", "mariadb"):
+            with self.subTest(engine):
+                self.run_with(engine, gone=False)
+                self.assertEqual(self.found["container_id"], "abc")
+
+    def test_a_docker_that_names_no_ids_ends_no_run(self):
+        self.assertEqual(self.run_with("postgresql", gone=True, containers=None), 0)
+        self.assertIsNone(self.found["container_id"])
+
+    def test_the_databases_of_containers_count_for_the_free_space(self):
+        for engine, inventory in (("postgresql", "postgres_database_inventory"), ("mariadb", "database_inventory")):
+            with self.subTest(engine), \
+                    mock.patch.object(backup_job, inventory, return_value=(["app"], {"app": 10 ** 18})):
+                self.assertEqual(self.run_with(engine, gone=False), 2)
+                self.assertIn("zu wenig freier Zielspeicher", self.portal.commands()[-1]["message"])
+
+    def test_a_container_that_is_there_but_does_not_answer_fails_the_run(self):
+        for engine in ("postgresql", "mariadb"):
+            with self.subTest(engine):
+                self.assertEqual(self.run_with(engine, gone=False), 2)
+                self.assertEqual(self.host.markers(), [])
+                self.assertEqual(self.portal.bodies(STATUS_URL)[-1]["payload"]["phase"], "preflight")
+
+
 class StreamCompressedTests(AgentTestCase):
     REMOTE_FILE = f"{REMOTE_HOME}/20260101000000000/filesystem/data.tar.zst"
 

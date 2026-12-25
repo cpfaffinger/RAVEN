@@ -615,6 +615,11 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
         docker_mariadb_instances() if mariadb_policy_databases or mariadb_policy_users else ([], [])
     )
     postgres, postgres_skipped = postgres_instances() if postgresql_enabled else ([], [])
+    in_containers = [item for item in mariadb_containers + postgres if item.get("container")]
+    if in_containers:
+        containers = docker_containers() or {}
+        for instance in in_containers:
+            instance["container_id"] = containers.get(instance["container"])
     excluded_paths = dumped_data_directories(cfg, postgres)
     source_estimated_bytes = 0
     for item in configured_backup_paths(cfg):
@@ -635,10 +640,10 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
         database_estimated_bytes = int(db_size_rows[0][0])
     if mariadb_policy_databases:
         for instance in mariadb_containers:
-            database_estimated_bytes += sum(database_inventory(instance)[1].values())
+            database_estimated_bytes += estimated_database_bytes(instance, database_inventory)
     if bool(backup.get("postgresql_databases_enabled", False)):
         for instance in postgres:
-            database_estimated_bytes += sum(postgres_database_inventory(instance)[1].values())
+            database_estimated_bytes += estimated_database_bytes(instance, postgres_database_inventory)
     estimated_upper_bound = source_estimated_bytes + database_estimated_bytes
     required_free = minimum_free + estimated_upper_bound
     if available_bytes < required_free:
@@ -1450,6 +1455,13 @@ def mariadb_credentials_note(env: dict[str, str]) -> str:
     return "; kein Root-Passwort im Container (MARIADB_ROOT_PASSWORD, MYSQL_ROOT_PASSWORD oder *_FILE)"
 
 
+def read_mariadb_server(instance: dict[str, Any]) -> None:
+    """Log in to a server and note its version."""
+    version = mariadb_query("SELECT VERSION()", instance=instance)
+    instance["version"] = version[0][0] if version and version[0] else "unbekannt"
+    instance["flavor"] = "mariadb" if "mariadb" in instance["version"].lower() else "mysql"
+
+
 def docker_mariadb_instances() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Find MariaDB and MySQL servers in containers and how to reach each.
 
@@ -1487,14 +1499,12 @@ def docker_mariadb_instances() -> tuple[list[dict[str, Any]], list[dict[str, str
             "endpoint": endpoint,
         }
         try:
-            version = mariadb_query("SELECT VERSION()", instance=instance)
+            read_mariadb_server(instance)
         except RuntimeError as exc:
             reason = f"{failure_reason(exc)} (versucht: {endpoint}){mariadb_credentials_note(env)}"
             LOG.warning("MariaDB %s ist nicht erreichbar und wird nicht gesichert: %s", instance["label"], reason)
             skipped.append({"instance": instance["label"], "reason": reason})
             continue
-        instance["version"] = version[0][0] if version and version[0] else "unbekannt"
-        instance["flavor"] = "mariadb" if "mariadb" in instance["version"].lower() else "mysql"
         instances.append(instance)
     return instances, skipped
 
@@ -1512,11 +1522,24 @@ def backup_mariadb_instances(
 
     The totals cover the host and its containers together, so mail, portal and
     classifications count every MariaDB database; ``instances`` keeps each
-    container apart.
+    container apart. A container that is removed meanwhile is left out and named
+    in ``skipped_instances``; any other failure ends the run.
     """
     report.setdefault("instances", {})
+    report.setdefault("skipped_instances", [])
     for instance in instances:
-        part = backup_databases(cfg, run_dir, instance)
+        try:
+            if instance.get("returned"):
+                retry(f"Anmeldung an {instance['label']}", 6, lambda: read_mariadb_server(instance))
+                if instance.pop("data_directory", None):
+                    mariadb_data_directories(cfg, [instance])
+            part = backup_databases(cfg, run_dir, instance)
+        except Exception:
+            skipped = leave_out_removed_server(cfg, "MariaDB", instance, f"{run_dir}/mariadb/{instance['name']}")
+            if skipped is None:
+                raise
+            report["skipped_instances"].append(skipped)
+            continue
         report["instances"][instance["name"]] = {
             "label": instance["label"],
             "version": instance.get("version"),
@@ -1618,6 +1641,129 @@ def docker_container_names() -> list[str]:
         LOG.warning("Docker-Container konnten nicht gelistet werden: %s", (listing.stderr or "").strip()[:300])
         return []
     return sorted(line.strip() for line in listing.stdout.splitlines() if line.strip())
+
+
+# A container that is replaced is missing for a moment, and one that is taken
+# down counts as running until its process has ended, so one answer proves
+# neither. The checks last longer than a database usually takes to stop.
+CONTAINER_GONE_CONFIRMATIONS = 3
+CONTAINER_GONE_CHECKS = 10
+CONTAINER_GONE_PAUSE_SECONDS = 10
+# `docker compose down` removes the database early and then waits for the
+# slowest service of the stack, before `up` can bring the database back.
+RETURN_WAIT_SECONDS = 180
+
+
+def docker_containers() -> dict[str, str] | None:
+    """Map the name of every container, running or not, to its ID; None if Docker does not answer."""
+    try:
+        listing = run(
+            ["/usr/bin/docker", "ps", "-a", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}"],
+            capture=True, timeout=60, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if listing.returncode != 0:
+        return None
+    return {
+        name: identifier
+        for identifier, _, names in (line.strip().partition("\t") for line in listing.stdout.splitlines())
+        for name in names.split(",")
+    }
+
+
+def docker_container_gone(instance: dict[str, Any]) -> bool:
+    """Tell whether Docker answers and does not know the container of a server any more, not even as a stopped one.
+
+    The list of all containers decides, not the text of an error, which
+    differs between Docker's commands. Any doubt counts as not gone: a silent
+    daemon, a container that stays, one that was only renamed, or one that came
+    back. A server of the host itself has no container and is never gone.
+    """
+    if not instance.get("container"):
+        return False
+    missing = 0
+    for check in range(CONTAINER_GONE_CHECKS):
+        if check:
+            time.sleep(CONTAINER_GONE_PAUSE_SECONDS)
+        containers = docker_containers()
+        if containers is None:
+            return False
+        listed = instance["container"] in containers or instance.get("container_id") in containers.values()
+        missing = 0 if listed else missing + 1
+        if missing == CONTAINER_GONE_CONFIRMATIONS:
+            return True
+    return False
+
+
+def leave_out_removed_server(
+    cfg: dict[str, Any], engine: str, instance: dict[str, Any], base: str,
+) -> dict[str, str] | None:
+    """Take a server whose dump failed out of the run if its container was removed; None if it was not.
+
+    What is already stored of it goes, with its checksums: half a server must
+    not pass for a whole one. If that fails, the run fails.
+    """
+    if not docker_container_gone(instance):
+        return None
+    reason = "Container wurde waehrend des Laufs entfernt"
+    LOG.warning("%s %s wird nicht gesichert: %s", engine, instance["label"], reason)
+    attempts = int(cfg["backup"].get("stream_attempts", 2))
+    retry(f"Entfernen von {base}", attempts, lambda: ssh(cfg, f"rm -rf -- {shlex.quote(base)}", timeout=600))
+    for path in [path for path in RUN_CONTENT_HASHES if path.startswith(base + "/")]:
+        del RUN_CONTENT_HASHES[path]
+    instance["left_out_at"] = time.monotonic()
+    return {"instance": instance["label"], "reason": reason}
+
+
+def dump_returned_servers(
+    cfg: dict[str, Any], run_dir: str, sections: list[tuple[Any, list[dict[str, Any]], dict[str, Any]]],
+) -> None:
+    """Dump the servers that were left out but are back, for example because their stack was restarted.
+
+    ``sections`` holds for each engine its dump function, its servers and its
+    report. The other dumps are done by now; if they were quick, the rest of
+    the time a stack may need to come back is waited for. A new container can
+    differ from the old one in ID, version and storage, so ``returned`` makes
+    the dump function ask again.
+    """
+    left_out = [
+        item for _dump, instances, report in sections for item in instances if item["name"] not in report["instances"]
+    ]
+    if not left_out:
+        return
+    pause = max(item["left_out_at"] for item in left_out) + RETURN_WAIT_SECONDS - time.monotonic()
+    if pause > 0:
+        LOG.info("Warte %d Sekunden, ob ein entfernter Datenbank-Container wiederkommt", pause)
+        time.sleep(pause)
+    containers = docker_containers() or {}
+    for dump, instances, report in sections:
+        returned = [
+            item for item in instances if item["name"] not in report["instances"] and item["container"] in containers
+        ]
+        if not returned:
+            continue
+        labels = {item["label"] for item in returned}
+        LOG.info("Wieder da, der Dump wird nachgeholt: %s", ", ".join(sorted(labels)))
+        report["skipped_instances"] = [item for item in report["skipped_instances"] if item["instance"] not in labels]
+        for item in returned:
+            item.update({"returned": True, "container_id": containers[item["container"]]})
+        dump(cfg, run_dir, returned, report)
+
+
+def estimated_database_bytes(instance: dict[str, Any], inventory: Any) -> int:
+    """Return the size of a server's databases, or 0 if its container was removed since it was found.
+
+    The dump decides what happens to such a server; the estimate only must not
+    end the run before.
+    """
+    try:
+        return sum(inventory(instance)[1].values())
+    except Exception as exc:
+        if not docker_container_gone(instance):
+            raise
+        LOG.warning("Groesse von %s nicht ermittelt, Container entfernt: %s", instance["label"], failure_reason(exc))
+        return 0
 
 
 def docker_container_env(container: str) -> dict[str, str] | None:
@@ -1784,6 +1930,17 @@ def docker_postgres_probe(container: str) -> tuple[list[str], str | None] | None
     return sockets, command_port or pid_port
 
 
+def read_postgres_server(instance: dict[str, Any]) -> None:
+    """Log in to a server and note its version and where its data lies on the host."""
+    version = postgres_query(instance, "SHOW server_version")
+    data_directory = postgres_query(instance, "SHOW data_directory")
+    instance["version"] = version[0][0] if version else "unbekannt"
+    directory = data_directory[0][0] if data_directory else ""
+    instance["data_directory"] = (
+        docker_host_path(instance["container"], directory) if instance["kind"] == "docker" else directory
+    ) or None
+
+
 def postgres_instances() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Find the PostgreSQL servers on this host: local clusters and containers.
 
@@ -1838,18 +1995,12 @@ def postgres_instances() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     reachable: list[dict[str, Any]] = []
     for instance in instances:
         try:
-            version = postgres_query(instance, "SHOW server_version")
-            data_directory = postgres_query(instance, "SHOW data_directory")
+            read_postgres_server(instance)
         except RuntimeError as exc:
             reason = f"{failure_reason(exc)} (versucht: {instance['endpoint']})"
             LOG.warning("PostgreSQL %s ist nicht erreichbar und wird nicht gesichert: %s", instance["label"], reason)
             skipped.append({"instance": instance["label"], "reason": reason})
             continue
-        instance["version"] = version[0][0] if version else "unbekannt"
-        directory = data_directory[0][0] if data_directory else ""
-        instance["data_directory"] = (
-            docker_host_path(instance["container"], directory) if instance["kind"] == "docker" else directory
-        ) or None
         reachable.append(instance)
     return reachable, skipped
 
@@ -2139,88 +2290,109 @@ def postgres_database_inventory(instance: dict[str, Any]) -> tuple[list[str], di
     return sorted(sizes), sizes
 
 
+def dump_postgres_instance(cfg: dict[str, Any], run_dir: str, instance: dict[str, Any]) -> dict[str, Any]:
+    """Dump the global objects and every database of one server and return its entry for the report."""
+    backup = cfg["backup"]
+    attempts = int(backup.get("stream_attempts", 2))
+    databases_enabled = bool(backup.get("postgresql_databases_enabled", False))
+    base = f"{run_dir}/postgresql/{instance['name']}"
+    entry: dict[str, Any] = {
+        "label": instance["label"],
+        "version": instance.get("version"),
+        "connection": instance.get("endpoint"),
+        "roles_bytes": 0,
+        "databases": {},
+        "settings": postgres_changed_settings(instance) if databases_enabled else [],
+        "config_files": {},
+    }
+    if bool(backup.get("postgresql_roles_enabled", False)):
+        destination = f"{base}/globals.sql.zst"
+        LOG.info("PostgreSQL %s: Rollen und Rechte", instance["label"])
+        stream_compressed(
+            cfg,
+            postgres_command(instance, "pg_dumpall", "--no-password", "--globals-only"),
+            destination,
+            attempts=attempts,
+        )
+        entry["roles_bytes"] = remote_file_size(cfg, destination)
+    if databases_enabled:
+        databases, sizes = postgres_database_inventory(instance)
+        for index, db in enumerate(databases, start=1):
+            estimated = sizes.get(db, 0)
+            LOG.info(
+                "PostgreSQL %s %d/%d: %s (%s geschaetzt)",
+                instance["label"], index, len(databases), db, format_size(estimated),
+            )
+            destination = f"{base}/databases/{quote(db, safe='._-')}.sql.zst"
+            stream_compressed(
+                cfg,
+                postgres_command(instance, "pg_dump", "--no-password", f"--dbname={postgres_conninfo(db)}"),
+                destination,
+                attempts=attempts,
+            )
+            entry["databases"][db] = {
+                "estimated_bytes": estimated,
+                "data_bytes": remote_file_size(cfg, destination),
+                "extensions": postgres_extensions(instance, db),
+            }
+    extra: dict[str, tuple[bytes, int]] = {}
+    if databases_enabled:
+        config = read_postgres_config(instance)
+        entry["config_files"] = {name: len(content) for name, content in config.items()}
+        extra.update({f"config/{name}": (content, 0o600) for name, content in config.items()})
+    if entry["databases"]:
+        script = postgres_restore_script(instance, entry, run_id_of(run_dir), base, RUN_CONTENT_HASHES)
+        extra["restore.sh"] = (script.encode("utf-8"), 0o700)
+    write_remote_files(cfg, base, extra)
+    return entry
+
+
 def backup_postgresql(
-    cfg: dict[str, Any], run_dir: str, instances: list[dict[str, Any]]
+    cfg: dict[str, Any], run_dir: str, instances: list[dict[str, Any]], report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Dump every database and the global objects of each PostgreSQL instance.
 
     pg_dump works from one snapshot per database, so the dump is consistent
     while the server keeps running, unlike a copy of its data directory. The
     plain SQL format keeps the archives readable in the explorer and restorable
-    with psql alone.
+    with psql alone. A container that is removed meanwhile is left out and named
+    in ``skipped_instances``; any other failure ends the run. A given report is
+    continued.
     """
     backup = cfg["backup"]
-    attempts = int(backup.get("stream_attempts", 2))
-    databases_enabled = bool(backup.get("postgresql_databases_enabled", False))
-    roles_enabled = bool(backup.get("postgresql_roles_enabled", False))
-    report: dict[str, Any] = {
-        "databases_enabled": databases_enabled,
-        "roles_enabled": roles_enabled,
-        "instance_count": len(instances),
+    report = report or {
+        "databases_enabled": bool(backup.get("postgresql_databases_enabled", False)),
+        "roles_enabled": bool(backup.get("postgresql_roles_enabled", False)),
+        "instance_count": 0,
         "database_count": 0,
         "estimated_bytes": 0,
         "compressed_bytes": 0,
         "roles_bytes": 0,
         "data_compressed_bytes": 0,
         "instances": {},
+        "skipped_instances": [],
     }
     for instance in instances:
-        base = f"{run_dir}/postgresql/{instance['name']}"
-        entry: dict[str, Any] = {
-            "label": instance["label"],
-            "version": instance.get("version"),
-            "connection": instance.get("endpoint"),
-            "roles_bytes": 0,
-            "databases": {},
-            "settings": postgres_changed_settings(instance) if databases_enabled else [],
-            "config_files": {},
-        }
-        if roles_enabled:
-            destination = f"{base}/globals.sql.zst"
-            LOG.info("PostgreSQL %s: Rollen und Rechte", instance["label"])
-            stream_compressed(
-                cfg,
-                postgres_command(instance, "pg_dumpall", "--no-password", "--globals-only"),
-                destination,
-                attempts=attempts,
+        try:
+            if instance.get("returned"):
+                retry(f"Anmeldung an {instance['label']}", 6, lambda: read_postgres_server(instance))
+            entry = dump_postgres_instance(cfg, run_dir, instance)
+        except Exception:
+            skipped = leave_out_removed_server(
+                cfg, "PostgreSQL", instance, f"{run_dir}/postgresql/{instance['name']}",
             )
-            entry["roles_bytes"] = remote_file_size(cfg, destination)
-            report["roles_bytes"] += entry["roles_bytes"]
-        if databases_enabled:
-            databases, sizes = postgres_database_inventory(instance)
-            for index, db in enumerate(databases, start=1):
-                estimated = sizes.get(db, 0)
-                LOG.info(
-                    "PostgreSQL %s %d/%d: %s (%s geschaetzt)",
-                    instance["label"], index, len(databases), db, format_size(estimated),
-                )
-                destination = f"{base}/databases/{quote(db, safe='._-')}.sql.zst"
-                stream_compressed(
-                    cfg,
-                    postgres_command(instance, "pg_dump", "--no-password", f"--dbname={postgres_conninfo(db)}"),
-                    destination,
-                    attempts=attempts,
-                )
-                stored = remote_file_size(cfg, destination)
-                entry["databases"][db] = {
-                    "estimated_bytes": estimated,
-                    "data_bytes": stored,
-                    "extensions": postgres_extensions(instance, db),
-                }
-                report["database_count"] += 1
-                report["estimated_bytes"] += estimated
-                report["data_compressed_bytes"] += stored
-        extra: dict[str, tuple[bytes, int]] = {}
-        if databases_enabled:
-            config = read_postgres_config(instance)
-            entry["config_files"] = {name: len(content) for name, content in config.items()}
-            extra.update({f"config/{name}": (content, 0o600) for name, content in config.items()})
-        if entry["databases"]:
-            script = postgres_restore_script(instance, entry, run_id_of(run_dir), base, RUN_CONTENT_HASHES)
-            extra["restore.sh"] = (script.encode("utf-8"), 0o700)
-        write_remote_files(cfg, base, extra)
-        report["compressed_bytes"] = report["roles_bytes"] + report["data_compressed_bytes"]
+            if skipped is None:
+                raise
+            report["skipped_instances"].append(skipped)
+            continue
         report["instances"][instance["name"]] = entry
+        report["instance_count"] += 1
+        report["roles_bytes"] += entry["roles_bytes"]
+        for database in entry["databases"].values():
+            report["database_count"] += 1
+            report["estimated_bytes"] += database["estimated_bytes"]
+            report["data_compressed_bytes"] += database["data_bytes"]
+        report["compressed_bytes"] = report["roles_bytes"] + report["data_compressed_bytes"]
     return report
 
 
@@ -2601,6 +2773,14 @@ def volume_excluded_by(name: str, mountpoint: str, patterns: list[str]) -> str |
     return None
 
 
+def folder_entries(path: str) -> list[str] | None:
+    """Return what a folder holds, or None if it cannot be read, for example because it was just removed."""
+    try:
+        return os.listdir(path)
+    except OSError:
+        return None
+
+
 def holds_files(directory: str, without: list[str]) -> bool:
     """Tell whether a folder holds anything but folders, leaving out the given ones."""
     skipped = set(without)
@@ -2634,29 +2814,71 @@ def source_bytes(source: str) -> int:
 
 
 def mariadb_data_directories(cfg: dict[str, Any], instances: list[dict[str, Any]]) -> list[str]:
-    """Return the host paths of the data directories that the MariaDB dumps cover."""
+    """Return the host paths of the data directories that the MariaDB dumps cover.
+
+    The answer is kept with the instance: later in the run the server may no
+    longer be there to give it.
+    """
     if not mariadb_policy_flags(cfg["backup"])[0]:
         return []
     found: set[str] = set()
     for instance in instances:
-        try:
-            rows = mariadb_query("SELECT @@datadir", instance=instance)
-        except RuntimeError as exc:
-            LOG.info("Datenverzeichnis von %s nicht ermittelt: %s", instance["label"], failure_reason(exc))
-            continue
-        path = docker_host_path(instance["container"], rows[0][0].rstrip("/")) if rows and rows[0] else None
-        if path:
-            found.add(path)
+        if "data_directory" not in instance:
+            try:
+                rows = mariadb_query("SELECT @@datadir", instance=instance)
+            except RuntimeError as exc:
+                LOG.info("Datenverzeichnis von %s nicht ermittelt: %s", instance["label"], failure_reason(exc))
+                continue
+            instance["data_directory"] = (
+                docker_host_path(instance["container"], rows[0][0].rstrip("/")) if rows and rows[0] else None
+            )
+        if instance["data_directory"]:
+            found.add(instance["data_directory"])
     return sorted(found)
+
+
+def volume_state(cfg: dict[str, Any], volume: dict[str, Any], data_directories: list[str]) -> dict[str, Any]:
+    """Decide what happens to one Docker volume, and why.
+
+    ``status`` is save, excluded (by the policy), covered (by a database dump
+    or a backup path), empty or failed; the last one is reported by mail.
+    """
+    name, mountpoint, driver, options = (volume[key] for key in ("name", "mountpoint", "driver", "options"))
+    sources = [item["source_path"] for item in configured_backup_paths(cfg)]
+    device = str(options.get("device", ""))
+    inside = excluded_below(mountpoint, data_directories) if mountpoint else []
+    pattern = volume_excluded_by(name, mountpoint, configured_exclude_patterns(cfg))
+    source = next((item for item in sources for path in (mountpoint, device) if path.startswith(item + "/")), None)
+    if pattern:
+        status, reason = "excluded", f"Ausschluss {pattern} der Policy"
+    elif source:
+        status, reason = "covered", f"liegt unter {source} und ist dort enthalten"
+    elif options.get("type") == "tmpfs":
+        status, reason = "empty", "liegt nur im Arbeitsspeicher"
+    elif driver != "local":
+        status, reason = "failed", f"Treiber {driver or 'unbekannt'} wird nicht unterstuetzt"
+    elif (entries := folder_entries(mountpoint)) is None:
+        status, reason = "failed", f"Verzeichnis fehlt oder ist nicht lesbar: {mountpoint}"
+    elif device and not os.path.ismount(mountpoint):
+        status, reason = "failed", f"nicht eingehaengt: {device}"
+    elif not entries:
+        status, reason = "empty", "ist leer"
+    elif (inside or mountpoint in data_directories) and not holds_files(mountpoint, data_directories):
+        status, reason = "covered", "Inhalt ist durch den Datenbank-Dump gesichert"
+    else:
+        status, reason = "save", ""
+    return {
+        "data_directories": inside, "status": status, "reason": reason,
+        "logical_bytes": folder_bytes(mountpoint) - sum(folder_bytes(f"{mountpoint}/{path}") for path in inside)
+        if status == "save" else 0,
+    }
 
 
 def plan_docker_volumes(cfg: dict[str, Any], data_directories: list[str]) -> list[dict[str, Any]]:
     """Decide for every Docker volume of the host what happens to it, and why.
 
     A volume is saved unless there is a reason not to, so a new one is part of
-    the next run without anybody naming it. ``status`` is save, excluded (by
-    the policy), covered (by a database dump or a backup path), empty or
-    failed; the last one is reported by mail.
+    the next run without anybody naming it.
     """
     volumes, unavailable = docker_volume_list()
     if unavailable:
@@ -2664,43 +2886,38 @@ def plan_docker_volumes(cfg: dict[str, Any], data_directories: list[str]) -> lis
     if not volumes:
         return []
     users = docker_volume_users()
-    patterns = configured_exclude_patterns(cfg)
-    sources = [item["source_path"] for item in configured_backup_paths(cfg)]
     plan: list[dict[str, Any]] = []
     for volume in volumes:
-        name, mountpoint = str(volume["Name"]), str(volume.get("Mountpoint") or "")
-        options = volume.get("Options") or {}
-        device = str(options.get("device", ""))
-        driver = str(volume.get("Driver", ""))
-        inside = excluded_below(mountpoint, data_directories) if mountpoint else []
-        pattern = volume_excluded_by(name, mountpoint, patterns)
-        source = next((item for item in sources for path in (mountpoint, device) if path.startswith(item + "/")), None)
-        if pattern:
-            status, reason = "excluded", f"Ausschluss {pattern} der Policy"
-        elif source:
-            status, reason = "covered", f"liegt unter {source} und ist dort enthalten"
-        elif options.get("type") == "tmpfs":
-            status, reason = "empty", "liegt nur im Arbeitsspeicher"
-        elif driver != "local":
-            status, reason = "failed", f"Treiber {driver or 'unbekannt'} wird nicht unterstuetzt"
-        elif not os.path.isdir(mountpoint):
-            status, reason = "failed", f"Verzeichnis fehlt: {mountpoint}"
-        elif device and not os.path.ismount(mountpoint):
-            status, reason = "failed", f"nicht eingehaengt: {device}"
-        elif not os.listdir(mountpoint):
-            status, reason = "empty", "ist leer"
-        elif (inside or mountpoint in data_directories) and not holds_files(mountpoint, data_directories):
-            status, reason = "covered", "Inhalt ist durch den Datenbank-Dump gesichert"
-        else:
-            status, reason = "save", ""
-        plan.append({
-            "name": name, "mountpoint": mountpoint, "driver": driver, "options": options,
-            "labels": volume.get("Labels") or {}, "containers": sorted(users.get(name, [])),
-            "data_directories": inside, "status": status, "reason": reason,
-            "logical_bytes": folder_bytes(mountpoint) - sum(folder_bytes(f"{mountpoint}/{path}") for path in inside)
-            if status == "save" else 0,
-        })
+        name = str(volume["Name"])
+        entry = {
+            "name": name, "mountpoint": str(volume.get("Mountpoint") or ""), "driver": str(volume.get("Driver", "")),
+            "options": volume.get("Options") or {}, "labels": volume.get("Labels") or {},
+            "containers": sorted(users.get(name, [])),
+        }
+        plan.append({**entry, **volume_state(cfg, entry, data_directories)})
     return plan
+
+
+def uncover_volumes(
+    cfg: dict[str, Any], plan: list[dict[str, Any]], uncovered: list[str], data_directories: list[str],
+) -> list[dict[str, Any]]:
+    """Decide again on the volumes with data that no dump covers after all; ``data_directories`` are still covered.
+
+    Docker is not asked. The plan holds all it takes, and a daemon that is
+    silent by now must not cost the other volumes of the host. What was
+    excluded or could not be saved anyway stays as it is.
+    """
+    result = []
+    for entry in plan:
+        if entry["status"] in {"save", "covered"} and (
+            entry["mountpoint"] in uncovered or excluded_below(entry["mountpoint"], uncovered)
+        ):
+            if os.path.isdir(entry["mountpoint"]):
+                entry = {**entry, **volume_state(cfg, entry, data_directories)}
+            else:
+                entry = {**entry, "status": "removed", "reason": "wurde mit seinem Container entfernt"}
+        result.append(entry)
+    return result
 
 
 def backup_docker_volumes(
@@ -3110,7 +3327,10 @@ def notify_degraded(
         return
     explanations = []
     if servers:
-        explanations.append("Einzelne Datenbankserver waren nicht erreichbar und sind nicht enthalten.")
+        explanations.append(
+            "Einzelne Datenbankserver waren nicht erreichbar oder wurden waehrend des Laufs entfernt; "
+            "ihre Dumps sind nicht enthalten."
+        )
     if files:
         explanations.append(
             "Einzelne SQLite-Datenbanken liessen sich nicht dumpen; enthalten ist nur ihre Rohkopie, "
@@ -3182,15 +3402,32 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
             "users_enabled": False,
             "disabled": True,
         }
-    backup_mariadb_instances(cfg, run_dir, preflight_result["mariadb_instances"], db_report)
-    db_report["skipped_instances"] = preflight_result["mariadb_skipped"]
+    mariadb, postgres = preflight_result["mariadb_instances"], preflight_result["postgresql_instances"]
+    planned_directories = {item["data_directory"] for item in mariadb + postgres if item.get("data_directory")}
+    backup_mariadb_instances(cfg, run_dir, mariadb, db_report)
+    db_report["skipped_instances"] = preflight_result["mariadb_skipped"] + db_report["skipped_instances"]
     CURRENT_PHASE = "postgresql"
-    pg_report = backup_postgresql(cfg, run_dir, preflight_result["postgresql_instances"])
-    pg_report["skipped_instances"] = preflight_result["postgresql_skipped"]
+    pg_report = backup_postgresql(cfg, run_dir, postgres)
+    pg_report["skipped_instances"] = preflight_result["postgresql_skipped"] + pg_report["skipped_instances"]
+    CURRENT_PHASE = "databases"
+    dump_returned_servers(cfg, run_dir, [
+        (backup_mariadb_instances, mariadb, db_report), (backup_postgresql, postgres, pg_report),
+    ])
     CURRENT_PHASE = "crontab"
     crontab_report = backup_crontab(cfg, run_dir)
-    data_directories = dumped_data_directories(cfg, preflight_result["postgresql_instances"])
-    volume_plan = preflight_result["docker_volumes"]
+    # Only what was dumped may be missing from the archives, and no folder that
+    # also holds the old data of a server that came back on other storage.
+    dumped = [item for item in postgres if item["name"] in pg_report["instances"]]
+    dumped += [item for item in mariadb if item["name"] in db_report["instances"]]
+    uncovered = sorted(planned_directories - {item.get("data_directory") for item in dumped})
+    dumped = [
+        item for item in dumped if item.get("data_directory") and not excluded_below(item["data_directory"], uncovered)
+    ]
+    data_directories = dumped_data_directories(cfg, [item for item in dumped if item in postgres])
+    volume_plan = uncover_volumes(
+        cfg, preflight_result["docker_volumes"], uncovered,
+        data_directories + [item["data_directory"] for item in dumped if item in mariadb],
+    )
     CURRENT_PHASE = "sqlite"
     sqlite_report = backup_sqlite(cfg, run_dir, sqlite_roots(cfg, data_directories, volume_plan))
     replaced = sqlite_live_files(sqlite_report)
