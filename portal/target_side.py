@@ -81,6 +81,17 @@ def change_keys(withdrawn, added=""):
         replace(path, after, 0o600)
 
 
+def drop_expired(folder):
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        try:
+            # No ticket is good for longer than a day, whatever its file says.
+            if os.lstat(path).st_mtime < time.time() - 2 * 86400:
+                os.unlink(path)
+        except OSError:
+            pass
+
+
 def grant(order, base):
     if os.geteuid() == 0:
         raise Problem("RAVEN meldet sich dort als root an; dafür ist zuerst ein eigenes Konto nur für Backups nötig")
@@ -90,14 +101,15 @@ def grant(order, base):
     if os.path.islink(receiver) or read(receiver) != order["receiver"]:
         replace(receiver, order["receiver"], 0o700)
     private_folder(os.path.join(base, "tickets"))
-    run = os.path.dirname(base)
+    drop_expired(os.path.join(base, "tickets"))
+    run = order.get("root") or os.path.dirname(base)
     for name in order["run"].split("/"):
         run = os.path.join(run, name)
         private_folder(run)
     if os.path.lexists(os.path.join(run, order["marker"])):
         raise Problem("dieser Lauf ist dort bereits abgeschlossen")
-    replace(os.path.join(base, "tickets", order["ticket"]), json.dumps(
-        {"run": order["run"], "expires": order["expires"], "room": order["room"]}), 0o600)
+    allowed = {name: order[name] for name in ("run", "expires", "room", "root") if name in order}
+    replace(os.path.join(base, "tickets", order["ticket"]), json.dumps(allowed), 0o600)
     change_keys((), 'restrict,expiry-time="%s",command="python3 -I %s %s" %s raven-ticket:%s' % (
         time.strftime("%Y%m%d%H%M%SZ", time.gmtime(order["expires"])), receiver, order["ticket"],
         order["public_key"], order["ticket"]))
@@ -111,8 +123,20 @@ def withdraw(order, base):
         except FileNotFoundError:
             pass
     change_keys(order["tickets"])
+    root = order.get("root") or os.path.dirname(base)
+    if order.get("trials"):
+        for name in os.listdir(root):
+            if name.startswith(order["trials"]):
+                shutil.rmtree(os.path.join(root, name), ignore_errors=True)
     for run in order["runs"]:
-        for folder, _below, _files in os.walk(os.path.join(os.path.dirname(base), run), topdown=False):
+        for folder, _below, files in os.walk(os.path.join(root, run), topdown=False):
+            for name in files:
+                if name.startswith(".raven-") and name.endswith(".partial"):
+                    # A connection that broke off may still hold it. It can no longer finish, and the run is judged now.
+                    try:
+                        os.unlink(os.path.join(folder, name))
+                    except FileNotFoundError:
+                        pass
             try:
                 # Only succeeds if nothing arrived in it.
                 os.rmdir(folder)

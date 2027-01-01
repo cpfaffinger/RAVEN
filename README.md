@@ -322,6 +322,20 @@ Jede Policy hat einen Reiter **Ablage**, für Server und Applikationen gleich au
 
 RAVEN führt ein gemeinsames **Inventar**: welcher Stand an welchem Ort liegt. Es kommt aus dem Lesen der Ziele, nicht aus den eigenen Aufzeichnungen. Fehlt am Ziel ein Stand, der dort sein sollte, meldet es der Checker.
 
+### Zugang der Server
+
+Auch der RAVEN-Server nimmt Backups über den Empfänger an, den er an Speicherzielen ablegt: je Lauf ein Schlüssel, höchstens 24 Stunden gültig, nur zum Schreiben in den Ordner dieses einen Laufs. RAVEN prüft den Lauf, setzt den Erfolgsmarker und nimmt ihn in Besitz. Ein gekaperter Server kann danach weder seine älteren Backups löschen noch fremde lesen. Ein neuer Server behält den Schlüssel aus dem Onboarding nur, bis sein erstes Backup auf diesem Weg vollständig ist; nach einem erneuten Deployment ist es genauso.
+
+Server aus früheren Versionen melden sich noch mit einem dauerhaften Schlüssel an und haben damit eine Shell in ihrem Backup-Konto. Umstellen lassen sie sich einzeln in den Einstellungen des Servers oder alle zusammen unter **Speicherziele** beim RAVEN-Server:
+
+1. Das nächste Backup kommt über den Empfänger. Geht das nicht, nimmt der Agent den alten Weg.
+2. Erst wenn ein Lauf über den Empfänger vollständig ist (schreibt der Server direkt an ein Speicherziel, meldet sich RAVEN zusätzlich selbst mit einem Ticket an), entfernt RAVEN den dauerhaften Schlüssel und beendet offene Verbindungen des Kontos.
+3. **Shell wieder erlauben** trägt den Schlüssel wieder ein.
+
+- Schlüssel, die nicht RAVEN eingetragen hat, bleiben dabei unangetastet. Die Serverseite zeigt sie unter **Fremde Zugänge** mit Namen und Fingerabdruck; solange es einen gibt, hat dessen Besitzer weiterhin eine Shell. Ob ein Schlüssel von RAVEN stammt, entscheidet nicht der Kommentar, sondern die Liste der ausgestellten Tickets. Dort stehen auch Dateien, über die das Konto ohne Schlüssel Befehle ausführt, etwa eine eigene Crontab oder Dienste für systemd. Gesucht wird an den üblichen Stellen. War ein Server schon vor der Umstellung gekapert, ist ein neues Backup-Konto die sichere Lösung.
+- Nach der Umstellung geht jedes Backup über einen Auftrag im Portal. Ein Aufruf des Agenten von Hand ohne Auftrag hat keinen Zugang mehr.
+- Auf dem RAVEN-Server müssen `python3` und `zstd` installiert sein, und der SSH-Dienst muss wie üblich auch `authorized_keys2` lesen.
+
 ### Server mit Hauptziel außerhalb
 
 Standard für Server bleibt der RAVEN-Server: Dort liegt der schnellste Weg zurück, und die Kopien übertragen per rsync nur Geändertes. Liegt das Hauptziel außerhalb, gilt für den Server dasselbe Verfahren wie für Applikationen (nächster Abschnitt): direkt schreiben oder verschieben, Kopien vom Hauptziel aus, Aufbewahrung über alle Orte.

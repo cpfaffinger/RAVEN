@@ -18,7 +18,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10
@@ -131,42 +131,50 @@ def open_ssh_directory(account: Any) -> int:
     return directory
 
 
-def install_authorized_key(account: Any, line: str, marker: str) -> None:
-    """Put one key into the account's authorized_keys, replacing the line with the same marker."""
+def change_authorized_keys(
+    account: Any, change: Callable[[list[str]], list[str] | None], name: str = "authorized_keys",
+) -> None:
+    """Hand the lines of a key file to ``change`` and store what it returns; None or the same lines leave it alone."""
     directory = open_ssh_directory(account)
     try:
         lines: list[str] = []
         try:
-            current = os.open(
-                "authorized_keys", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory
-            )
+            current = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
         except FileNotFoundError:
             pass
         except OSError as exc:
-            raise RuntimeError(f"unsichere authorized_keys in {account.pw_dir}: {exc.strerror}") from exc
+            raise RuntimeError(f"unsichere {name} in {account.pw_dir}: {exc.strerror}") from exc
         else:
             with os.fdopen(current, encoding="utf-8", errors="surrogateescape") as handle:
                 details = os.fstat(handle.fileno())
                 if not statlib.S_ISREG(details.st_mode) or details.st_uid != account.pw_uid:
-                    raise RuntimeError(f"unsichere authorized_keys in {account.pw_dir}: fremde oder keine Datei")
-                lines = [item for item in handle.read().splitlines() if marker not in item.split()]
-        temporary = f".authorized_keys.{secrets.token_hex(8)}"
+                    raise RuntimeError(f"unsichere {name} in {account.pw_dir}: fremde oder keine Datei")
+                lines = handle.read().splitlines()
+        changed = change(list(lines))
+        if changed is None or changed == lines:
+            return
+        temporary = f".{name}.{secrets.token_hex(8)}"
         descriptor = os.open(
             temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory
         )
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8", errors="surrogateescape") as handle:
-                handle.write("\n".join([*lines, line]) + "\n")
+                handle.write("".join(f"{line}\n" for line in changed))
                 handle.flush()
                 os.fchown(handle.fileno(), account.pw_uid, account.pw_gid)
                 os.fchmod(handle.fileno(), 0o600)
                 os.fsync(handle.fileno())
-            os.rename(temporary, "authorized_keys", src_dir_fd=directory, dst_dir_fd=directory)
+            os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
         except BaseException:
             os.unlink(temporary, dir_fd=directory)
             raise
     finally:
         os.close(directory)
+
+
+def install_authorized_key(account: Any, line: str, marker: str) -> None:
+    """Put one key into the account's authorized_keys, replacing the line with the same marker."""
+    change_authorized_keys(account, lambda lines: [*(item for item in lines if marker not in item.split()), line])
 
 
 def json_object(body: bytes) -> dict[str, Any]:
@@ -520,6 +528,8 @@ def init_db() -> None:
               run_initial_backup INTEGER NOT NULL DEFAULT 0,
               -- The main target of this server alone: none follows the policy, 0 is this host.
               target_override INTEGER, retention_error TEXT NOT NULL DEFAULT '',
+              -- How its agent gets in here: 'shell' (permanent key), 'trying' (tickets, key still there), 'only' (tickets).
+              receiver TEXT NOT NULL DEFAULT 'shell', receiver_since TEXT, shell_key TEXT NOT NULL DEFAULT '',
               imported INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
               policy_id INTEGER REFERENCES backup_policies(id), agent_token_hash TEXT,
               agent_log_level TEXT NOT NULL DEFAULT 'INFO',
@@ -910,6 +920,9 @@ def init_db() -> None:
             "reported_hostname_at": "TEXT",
             "target_override": "INTEGER",
             "retention_error": "TEXT NOT NULL DEFAULT ''",
+            "receiver": "TEXT NOT NULL DEFAULT 'shell'",
+            "receiver_since": "TEXT",
+            "shell_key": "TEXT NOT NULL DEFAULT ''",
         }
         for column, definition in client_column_defaults.items():
             if column not in client_columns:

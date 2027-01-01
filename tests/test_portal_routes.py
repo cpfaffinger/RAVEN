@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import pwd
 import re
 import shutil
 import subprocess
@@ -537,7 +538,7 @@ class OnboardingTests(PortalTestCase):
         self.home = self.scratch / "home"
         self.home.mkdir()
         account = SimpleNamespace(pw_dir=str(self.home), pw_uid=os.getuid(), pw_gid=os.getgid())
-        self.patch(agent_api.pwd, "getpwnam", return_value=account)
+        self.patch(pwd, "getpwnam", return_value=account)
         host_key = self.scratch / "host.pub"
         host_key.write_text("ssh-ed25519 AAAAhost root@target\n")
         self.patch(agent_api, "Path", side_effect=lambda path: host_key if "ssh_host_" in str(path) else Path(path))
@@ -1584,7 +1585,7 @@ class ImportExistingClientsTests(PortalTestCase):
 
     def setUp(self):
         super().setUp()
-        self.patch(core.pwd, "getpwnam", side_effect=lambda name: SimpleNamespace(pw_dir=str(core.HOME_ROOT / name)))
+        self.patch(pwd, "getpwnam", side_effect=lambda name: SimpleNamespace(pw_dir=str(core.HOME_ROOT / name)))
 
     def manifest(self, slug, content, run="20261220020000000"):
         directory = core.HOME_ROOT / f"backup_{slug}" / run

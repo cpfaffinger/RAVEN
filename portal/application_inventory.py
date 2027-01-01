@@ -23,10 +23,11 @@ from typing import Any, Iterator
 
 import applications
 import copies as server_copies
+import home_side
 import tickets
 
 from mirror import RUN_NAME_PATTERN
-from core import HOME_ROOT, LOG, USERNAME_RE, db, format_size, now_iso, parsed_timestamp
+from core import HOME_ROOT, LOG, USERNAME_RE, agent_script_asset, db, format_size, now_iso, parsed_timestamp
 from storage import (
     StorageAdapter, StorageError, StorageStopped, check_arrival, fetch_folder, remove_folder, store_folder,
 )
@@ -596,7 +597,11 @@ SETTLING_LOCK = threading.Lock()
 
 
 class Unfinished(StorageError):
-    """What an agent left at a target is no complete backup."""
+    """What an agent left at a target is no complete backup; ``unused`` if it left nothing at all."""
+
+    def __init__(self, message: str, *, unused: bool = False) -> None:
+        super().__init__(message)
+        self.unused = unused
 
 
 def issue_ticket(holder: sqlite3.Row, order_id: int, run_id: str, key: str) -> dict[str, Any]:
@@ -626,6 +631,29 @@ def issue_ticket(holder: sqlite3.Row, order_id: int, run_id: str, key: str) -> d
     return {"ticket": ticket, "expires_at": expires.isoformat(), "target": target["name"], **tickets.access(target)}
 
 
+def issue_home_ticket(holder: sqlite3.Row, order_id: int, run_id: str, key: str) -> dict[str, Any]:
+    """Let an agent write one run to this host. Asked again with the same key, it gets the same ticket."""
+    kind, slug = str(holder["kind"]), str(holder["slug"])
+    username = str(holder["username"]) if kind == APPLICATION else slug
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        former = tickets.given(connection, kind, order_id, home=True)
+        if former and (former["closed_at"] or former["run_id"] != run_id or former["fingerprint"] != tickets.fingerprint(key)):
+            raise StorageError("Dieser Lauf hatte bereits ein Zugangsticket")
+        if former:
+            ticket, expires = str(former["id"]), datetime.fromisoformat(former["expires_at"])
+        else:
+            ticket, expires = tickets.fresh()
+            tickets.enter(
+                connection, ticket, None, int(holder["client_id"]), kind, slug, run_id,
+                place(kind, slug, run_id), key, expires, order_id,
+            )
+    if former:
+        home_side.withdraw(username, [ticket], local_store(kind, slug))
+    home_side.grant(username, ticket, expires, local_store(kind, slug), run_id, key)
+    return {"ticket": ticket, "expires_at": expires.isoformat(), "target": home_side.NAME, **home_side.access(username)}
+
+
 def settle(kind: str, slug: str, run_id: str) -> None:
     """Take back the tickets of a run and make the backup count if everything arrived.
 
@@ -646,12 +674,117 @@ def settle(kind: str, slug: str, run_id: str) -> None:
         if key in SETTLING:
             raise StorageError("Der Lauf wird gerade abgeschlossen")
         SETTLING.add(key)
+    arrived = any(row["outcome"] == "sealed" for row in rows)
+    problem: StorageError | None = None
     try:
-        for target_id in sorted({int(row["target_id"]) for row in waiting}):
-            settle_at(load_target(target_id), kind, slug, run_id, [row["id"] for row in waiting if row["target_id"] == target_id])
+        # A run that was refused at its target and went to this host has a ticket for both. This host answers at once.
+        for target_id in sorted({row["target_id"] for row in waiting}, key=lambda value: value or 0):
+            ids = [row["id"] for row in waiting if row["target_id"] == target_id]
+            try:
+                if target_id is None:
+                    settle_here(kind, slug, run_id, ids, int(waiting[0]["client_id"]))
+                else:
+                    settle_at(load_target(target_id), kind, slug, run_id, ids)
+                arrived = True
+            except StorageStopped:
+                raise
+            except Unfinished as exc:
+                # What is missing says more than that nothing was sent at all.
+                if problem is None or not isinstance(problem, Unfinished) or not exc.unused:
+                    problem = exc
+            except (StorageError, OSError) as exc:
+                LOG.warning("Zugangsticket für %s/%s bleibt offen: %s", slug, run_id, exc)
+                if not isinstance(problem, Unfinished) or problem.unused:
+                    problem = exc if isinstance(exc, StorageError) else StorageError(str(exc))
+        if problem and not arrived:
+            raise problem
     finally:
         with SETTLING_LOCK:
             SETTLING.discard(key)
+
+
+def settle_here(kind: str, slug: str, run_id: str, ids: list[str], client_id: int) -> None:
+    """Close the tickets of a run that came to this host; what arrived belongs to root from then on."""
+    with db() as connection:
+        username = connection.execute("SELECT username FROM clients WHERE id=?", (client_id,)).fetchone()[0]
+    store, problem, completed = local_store(kind, slug), "", None
+    complete = os.path.lexists(store / run_id / applications.MARKER)
+    home_side.withdraw(username, ids, store, [] if complete else [run_id])
+    try:
+        descriptor = sealed_folder(kind, slug, run_id)
+    except FileNotFoundError:
+        outcome = "unused"
+    else:
+        try:
+            folder = home_side.Folder(descriptor)
+            if complete:
+                # Signed off before, or by an agent that used its login after all. That proves nothing about the ticket.
+                outcome = "sealed" if folder.came_by_ticket() else "unused"
+            else:
+                files = seal(descriptor)
+                text, manifest = tickets.manifest_of(folder, "", run_id, files)
+                completed = tickets.finished(manifest)
+                folder.sign_off(text, completed)
+                outcome = "sealed"
+        except StorageError as exc:
+            outcome, problem = "incomplete", readable(exc)
+        finally:
+            os.close(descriptor)
+    with db() as connection:
+        for ticket in ids:
+            tickets.close(connection, ticket, outcome, problem, completed)
+    if outcome != "sealed" and not complete:
+        raise Unfinished(problem or "Auf dem RAVEN-Server ist nichts angekommen", unused=not problem)
+    LOG.info("Backup %s/%s liegt auf diesem Server", slug, run_id)
+
+
+# Servers that have shown they can do without a shell, and nothing of theirs is under way.
+READY = (
+    "SELECT c.*,EXISTS (SELECT 1 FROM storage_tickets k WHERE k.client_id=c.id AND k.target_id IS NULL "
+    "AND k.outcome='sealed' AND k.created_at>=c.receiver_since) AS proven FROM clients c WHERE c.receiver='trying' "
+    "AND EXISTS (SELECT 1 FROM storage_tickets k WHERE k.client_id=c.id AND k.outcome='sealed' AND k.created_at>=c.receiver_since) "
+    "AND NOT EXISTS (SELECT 1 FROM storage_tickets k WHERE k.client_id=c.id AND k.target_id IS NULL AND k.closed_at IS NULL) "
+    "AND NOT EXISTS (SELECT 1 FROM backup_commands b WHERE b.client_id=c.id AND b.status IN ('claimed','running')) "
+    "AND NOT EXISTS (SELECT 1 FROM application_runs r WHERE r.client_id=c.id AND r.status IN ('claimed','running')) "
+    # A backup somebody started on the server itself has no order. One that died there must not count for good.
+    "AND NOT (COALESCE(c.last_event,'')='started' AND COALESCE(c.last_event_at,'')>=?)"
+)
+
+
+def close_shells() -> None:
+    """Take the permanent key from every server that has shown it can do without."""
+    since = (datetime.now(timezone.utc) - timedelta(hours=tickets.LIFETIME_HOURS)).isoformat()
+    with db() as connection:
+        ready = connection.execute(READY, (since,)).fetchall()
+    for client in ready:
+        try:
+            if not client["proven"]:
+                # It writes to its own target. This host has to take a ticket too, or it is no way out if that one
+                # fails, and the agent has to be one that asks for it.
+                if client["agent_script_sha256"] != agent_script_asset()[0]:
+                    continue
+                home_side.check(client["username"])
+            with home_side.held(home_side.SWITCH_LOCK):
+                switch_to_tickets(int(client["id"]), since)
+        except StorageStopped:
+            return
+        except Exception:
+            LOG.exception("Dauerhafter Zugang von %s nicht entzogen", client["slug"])
+
+
+def switch_to_tickets(client_id: int, since: str) -> None:
+    with db() as connection:
+        client = connection.execute(f"{READY} AND c.id=?", (since, client_id)).fetchone()
+        if not client:
+            return
+        username = client["username"]
+        connection.execute(
+            "UPDATE clients SET shell_key=? WHERE id=?",
+            (client["shell_key"] or home_side.shell_key(username, client_id), client_id))
+    # The state comes last: whatever interrupts this, the next call does it again.
+    home_side.close_shell(username, client_id)
+    with db() as connection:
+        connection.execute("UPDATE clients SET receiver='only',receiver_since=? WHERE id=?", (now_iso(), client_id))
 
 
 def settle_at(target: sqlite3.Row, kind: str, slug: str, run_id: str, ids: list[str]) -> None:
@@ -689,7 +822,7 @@ def settle_at(target: sqlite3.Row, kind: str, slug: str, run_id: str, ids: list[
     if files:
         changed_use(target_id, sum(files.values()))
     if outcome != "sealed":
-        raise Unfinished(problem or "Am Ziel ist nichts angekommen")
+        raise Unfinished(problem or "Am Ziel ist nichts angekommen", unused=not problem)
     LOG.info("Backup %s/%s liegt auf %s, direkt vom Agenten", slug, run_id, target["name"])
 
 
@@ -716,6 +849,7 @@ def close_tickets() -> None:
             LOG.warning("Zugangsticket für %s/%s bleibt offen: %s", row["slug"], row["run_id"], exc)
             continue
         correct_run(row, "success", "Backup vollständig; die Abschlussmeldung des Agenten ging verloren")
+    close_shells()
 
 
 def correct_run(ticket: sqlite3.Row, status: str, message: str) -> None:

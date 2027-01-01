@@ -237,7 +237,8 @@ def main():
         words = shlex.split(os.environ.get("SSH_ORIGINAL_COMMAND", ""))
     except ValueError:
         words = []
-    root = os.open(os.path.dirname(base), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    # At the RAVEN server the backups of applications lie next to the home and not in it.
+    root = os.open(ticket.get("root") or os.path.dirname(base), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         run = descend(root, ticket["run"].split("/"))
     finally:

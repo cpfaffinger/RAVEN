@@ -171,11 +171,14 @@ def storage_page(request: Request):
         servers = connection.execute(
             "SELECT COUNT(*) FROM clients s LEFT JOIN backup_policies p ON p.id=s.policy_id "
             f"WHERE s.active=1 AND {copies.MAIN_TARGET} IS NULL").fetchone()[0]
+        ways = dict(connection.execute(
+            "SELECT receiver,COUNT(*) FROM clients WHERE active=1 AND agent_token_hash IS NOT NULL GROUP BY receiver").fetchall())
         local = connection.execute(
             applications.APPLICATION_QUERY + "WHERE COALESCE(a.target_override,p.target_id,0)=0 ORDER BY a.name"
         ).fetchall()
     return render(request, "storage.html", {
-        "targets": targets, "servers": servers, "all_paused": bool(targets) and all(row["paused"] for row in targets), "local_applications": local, "portal_storage": backup_target_storage(),
+        "targets": targets, "servers": servers, "ways": ways,
+        "all_paused": bool(targets) and all(row["paused"] for row in targets), "local_applications": local, "portal_storage": backup_target_storage(),
         "message": request.query_params.get("message", ""),
     })
 

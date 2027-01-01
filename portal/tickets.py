@@ -82,6 +82,11 @@ def ask(storage: SftpAdapter, action: str, **order: Any) -> None:
         f"python3 -I -c {shlex.quote(TARGET_SIDE.read_text(encoding='utf-8'))}",
         stdin=json.dumps({"action": action, "folder": storage.base(), **order}), timeout=REMOTE_TIMEOUT,
     )
+    understood(told)
+
+
+def understood(told: str) -> None:
+    """Raise what ``target_side`` answered unless it did what it was told."""
     try:
         answer = json.loads(told.strip().splitlines()[-1])
     except (ValueError, IndexError) as exc:
@@ -114,11 +119,11 @@ def access(target: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def manifest_of(storage: SftpAdapter, path: str, run_id: str, files: dict[str, int]) -> tuple[str, dict[str, Any]]:
+def manifest_of(storage: Any, path: str, run_id: str, files: dict[str, int]) -> tuple[str, dict[str, Any]]:
     """Return the manifest of a run if everything it names arrived in full; raise Incomplete otherwise."""
     if not 0 < files.get(MANIFEST, 0) <= MANIFEST_LIMIT:
         raise Incomplete("Der Lauf hat kein Manifest")
-    text = storage.read_file(f"{path}/{MANIFEST}")
+    text = storage.read_file(f"{path}/{MANIFEST}" if path else MANIFEST)
     try:
         manifest = json.loads(text)
         named = dict(manifest["files"])
@@ -145,7 +150,7 @@ def manifest_of(storage: SftpAdapter, path: str, run_id: str, files: dict[str, i
 
 
 def enter(
-    connection: sqlite3.Connection, ticket: str, target_id: int, client_id: int, kind: str, slug: str, run_id: str,
+    connection: sqlite3.Connection, ticket: str, target_id: int | None, client_id: int, kind: str, slug: str, run_id: str,
     path: str, key: str, expires: datetime, order_id: int | None = None,
 ) -> None:
     connection.execute(
@@ -160,10 +165,10 @@ def order_column(kind: str) -> str:
     return "application_run_id" if kind == "application" else "command_id"
 
 
-def given(connection: sqlite3.Connection, kind: str, order_id: int) -> bool:
-    """Tell whether an order had its ticket already; it gets one and no more."""
+def given(connection: sqlite3.Connection, kind: str, order_id: int, *, home: bool = False) -> sqlite3.Row | None:
+    """Return the ticket an order had already; it gets one for its target and one for this host, and no more."""
     return connection.execute(
-        f"SELECT 1 FROM storage_tickets WHERE {order_column(kind)}=?", (order_id,)).fetchone() is not None
+        f"SELECT * FROM storage_tickets WHERE {order_column(kind)}=? AND (target_id IS NULL)=?", (order_id, home)).fetchone()
 
 
 def finished(manifest: dict[str, Any]) -> str:
@@ -185,21 +190,29 @@ def close(
 # Proving that a target can do it
 
 
+def key_pair() -> tuple[str, str]:
+    """Make a key for a trial; return the private and the public half."""
+    with tempfile.TemporaryDirectory(prefix="raven-ticket-") as private:
+        subprocess.run(
+            ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", f"{private}/key"],
+            check=True, capture_output=True, timeout=30,
+        )
+        return Path(private, "key").read_text(encoding="ascii"), Path(private, "key.pub").read_text(encoding="ascii")
+
+
+def probe_data() -> bytes:
+    return subprocess.run(["/usr/bin/zstd", "-qc"], input=secrets.token_bytes(4096), capture_output=True,
+                          check=True, timeout=30).stdout
+
+
 def check(target: sqlite3.Row) -> None:
     """Write with a real ticket, try what it must not allow, take it back and see that it is gone."""
     if not capable(target):
         raise StorageError("Diese Art von Ziel nimmt nur Backups über den RAVEN-Server an")
     folder = f"raven-test-{secrets.token_hex(8)}"
     run = f"{folder}/run"
-    with tempfile.TemporaryDirectory(prefix="raven-ticket-") as private:
-        subprocess.run(
-            ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", f"{private}/key"],
-            check=True, capture_output=True, timeout=30,
-        )
-        key = Path(private, "key").read_text(encoding="ascii")
-        public = Path(private, "key.pub").read_text(encoding="ascii")
-    content = subprocess.run(["/usr/bin/zstd", "-qc"], input=secrets.token_bytes(4096), capture_output=True,
-                             check=True, timeout=30).stdout
+    key, public = key_pair()
+    content = probe_data()
     with connect(target) as storage:
         # A server that reads no authorized_keys2 refuses the key, and the check ends here.
         ticket, expires = fresh(hours=0.25)

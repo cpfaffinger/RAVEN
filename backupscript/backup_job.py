@@ -81,7 +81,7 @@ from contextlib import contextmanager, nullcontext  # noqa: E402
 from datetime import datetime, timedelta, timezone  # noqa: E402
 from email.message import EmailMessage  # noqa: E402
 from pathlib import Path  # noqa: E402
-from typing import Any, Iterator  # noqa: E402
+from typing import Any, Callable, Iterator  # noqa: E402
 from urllib.parse import quote  # noqa: E402
 
 try:
@@ -106,6 +106,9 @@ STREAM_TIMEOUT_SECONDS = 43200
 # The portal signs in at the storage target while the agent waits for its answer.
 DIRECT_PORTAL_SECONDS = 300.0
 DIRECT_SEAL_ATTEMPTS = 5
+TICKET_ATTEMPTS = 6
+# What the portal may ask of this agent; it has to know before it hands out an order.
+AGENT_FEATURES = ["applications", "receiver"]
 DIRECT_RESERVE_BYTES = 1024**3
 # Below this much RAM, zstd compresses on its own thread instead of buffering
 # whole jobs for worker threads (about 20 MB less at level 3).
@@ -638,7 +641,14 @@ def check_connection(cfg: dict[str, Any]) -> tuple[str, dict[str, str], str, int
         if actual != expected:
             raise RuntimeError(f"SSH-Alias {target!r}: {key}={actual!r}, erwartet {expected!r}")
 
-    probe = ssh(cfg, "hostname; pwd; df -PB1 . | tail -n 1", capture=True, timeout=60)
+    try:
+        probe = ssh(cfg, "hostname; pwd; df -PB1 . | tail -n 1", capture=True, timeout=60)
+    except RuntimeError as exc:
+        if "Permission denied" not in str(exc):
+            raise
+        raise RuntimeError(
+            "der Backup-Server laesst diesen Server nicht mehr direkt anmelden; nimmt er nur noch ueber den Empfaenger an, "
+            "das Backup im Portal anfordern") from exc
     lines = probe.stdout.splitlines()
     if len(lines) < 3:
         raise RuntimeError("ungueltige Antwort beim SSH-Preflight")
@@ -730,7 +740,7 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
     estimated_upper_bound = source_estimated_bytes + database_estimated_bytes
     remote_home = str(backup["expected_remote_home"])
     if cfg.get("direct") and direct_ready(cfg, estimated_upper_bound):
-        place = f"Speicherziel {cfg['direct']['target']}"
+        place = cfg["direct"]["target"]
     else:
         expected_values, remote_home, available_bytes = check_connection(cfg)[1:]
         minimum_free = check_free_space(cfg, available_bytes, estimated_upper_bound)
@@ -977,7 +987,7 @@ def poll_portal(cfg: dict[str, Any], config_path: str) -> dict[str, Any]:
             "config_version": int(cfg["backup"].get("config_version", 0)),
             "mariadb_available": local_mariadb_server() is not None,
             "script_sha256": script_digest(),
-            "features": ["applications"],
+            "features": AGENT_FEATURES,
         },
     )
     if isinstance(result.get("config_update"), dict):
@@ -3491,20 +3501,29 @@ def notify_degraded(
         LOG.exception("Warnmail ueber ausgelassene Objekte konnte nicht gesendet werden")
 
 
-def execute_backup(cfg: dict[str, Any], force_success_mail: bool, direct: bool = False) -> dict[str, Any]:
-    """Back up this server, straight to its storage target if the order says so and the portal grants a ticket."""
+def execute_backup(
+    cfg: dict[str, Any], force_success_mail: bool, direct: bool = False, receiver: str = "",
+) -> dict[str, Any]:
+    """Back up this server the way the order allows, see ``direct_access``."""
     global CURRENT_RUN_ID
     started = datetime.now().astimezone()
     run_id = started.strftime("%Y%m%d%H%M%S") + f"{started.microsecond // 1000:03d}"
     CURRENT_RUN_ID = run_id
     RUN_CONTENT_HASHES.clear()
     RUN_FILE_SIZES.clear()
-    if direct and CURRENT_COMMAND_ID is not None:
+    by_ticket = (direct or bool(receiver)) and CURRENT_COMMAND_ID is not None
+
+    def announce() -> None:
+        post_command_state(cfg, CURRENT_COMMAND_ID, "running", run_id=run_id, message="Backup laeuft")
+
+    if by_ticket:
         # The ticket is good for this one run, so the portal has to know its name before it is asked for one.
-        post_command_state(cfg, CURRENT_COMMAND_ID, "running", run_id=run_id, message="Backup geht an das Speicherziel")
+        announce()
     with (
-        direct_access(cfg, command_endpoint(cfg, CURRENT_COMMAND_ID), run_id, f"{cfg['backup']['expected_remote_home']}/{run_id}")
-        if direct and CURRENT_COMMAND_ID is not None else nullcontext()
+        direct_access(
+            cfg, command_endpoint(cfg, CURRENT_COMMAND_ID), run_id, f"{cfg['backup']['expected_remote_home']}/{run_id}", announce,
+            direct=direct, receiver=receiver,
+        ) if by_ticket else nullcontext()
     ):
         return perform_backup(cfg, run_id, started, force_success_mail)
 
@@ -4111,59 +4130,124 @@ def plan_application(cfg: dict[str, Any], order: dict[str, Any]) -> dict[str, An
 
 
 @contextmanager
-def direct_access(cfg: dict[str, Any], endpoint: str, run_id: str, run_dir: str) -> Iterator[None]:
-    """Ask the portal for a ticket and use it for this run; without one the backup server takes the backup.
+def direct_access(
+    cfg: dict[str, Any], endpoint: str, run_id: str, run_dir: str, announce: Callable[[], Any],
+    *, direct: bool, receiver: str,
+) -> Iterator[None]:
+    """Ask the portal for a ticket and use it for this run.
 
-    The key is made here for this run alone and its private half never leaves
-    this host. The portal withdraws it when the run is over.
+    The first choice is the storage target, if the order names one, then the
+    backup server. The login with a shell this host may still have there comes
+    last, and not at all if ``receiver`` is "only". The key is made here for
+    this run alone and its private half never leaves this host. The portal
+    withdraws it when the run is over. ``announce`` tells it once more that
+    this run is under way: it gives no ticket to one it has not heard of.
     """
     folder = tempfile.mkdtemp(prefix="raven-ticket-", dir="/run" if os.access("/run", os.W_OK) else None)
-    host = ""
+    cfg["way"] = {
+        "folder": folder, "endpoint": endpoint, "run_id": run_id, "run_dir": run_dir, "announce": announce,
+        "shell": receiver != "only",
+        "places": ["target"] * direct + ["raven"] * bool(receiver),
+    }
     try:
-        try:
-            run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", f"{folder}/key"], timeout=60)
-            ticket = status_api_post(
-                cfg, f"{endpoint}/ticket",
-                {"run_id": run_id, "public_key": Path(f"{folder}/key.pub").read_text(encoding="ascii").strip()},
-                timeout=DIRECT_PORTAL_SECONDS,
-            )
-            Path(f"{folder}/known_hosts").write_text(str(ticket["host_keys"]).strip() + "\n", encoding="utf-8")
-            host = str(ticket["host"])
-            cfg["direct"] = {
-                "folder": folder, "host": host, "port": int(ticket["port"]), "user": str(ticket["user"]),
-                "target": str(ticket["target"]), "run_dir": run_dir, "endpoint": endpoint,
-            }
-        except Exception as exc:
-            LOG.warning("Kein direkter Weg zum Speicherziel, das Backup geht ueber den Backup-Server: %s", portal_refusal(exc))
+        next_ticket(cfg)
         yield
     finally:
-        cfg.pop("direct", None)
-        if host:
-            subprocess.run(
-                ["/usr/bin/ssh", "-F", "none", "-o", f"ControlPath={folder}/ssh", "-O", "exit", host],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
-            )
+        leave_direct(cfg)
+        cfg.pop("way", None)
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def next_ticket(cfg: dict[str, Any]) -> None:
+    """Get a ticket for the next place that gives one; raise if none does and there is no other way."""
+    way = cfg["way"]
+    reason = ""
+    while way["places"]:
+        place = way["places"].pop(0)
+        name = "RAVEN-Server" if place == "raven" else "Speicherziel"
+        # A portal that is just being restarted gets some time: without this there may be no backup at all. That it
+        # still allows the shell says nothing, the key may have gone since it handed out the order.
+        attempts = TICKET_ATTEMPTS if place == "raven" else 1
+        for attempt in range(1, attempts + 1):
+            try:
+                if attempt > 1:
+                    way["announce"]()
+                cfg["direct"] = get_ticket(cfg, place)
+                return
+            except Exception as exc:
+                reason = f"{name}: {portal_refusal(exc)}"
+                # 409 is what it says to a run it has not heard of, which the next attempt tells it.
+                final = isinstance(exc, urllib.error.HTTPError) and exc.code < 500 and exc.code != 409
+            LOG.warning("Kein Zugangsticket (Versuch %d/%d), %s", attempt, attempts, reason)
+            if final:
+                break
+            if attempt < attempts:
+                time.sleep(min(60, 5 * 2 ** (attempt - 1)))
+    if not way["shell"]:
+        raise RuntimeError(f"Kein Weg zum Backup-Server: er nimmt nur mit Zugangsticket an, und es gab keines ({reason})")
+    LOG.warning("Das Backup geht ueber den Backup-Server, mit dem dauerhaften Schluessel")
+
+
+def get_ticket(cfg: dict[str, Any], place: str) -> dict[str, Any]:
+    way = cfg["way"]
+    # Each place has files of its own, so that no connection to the one before is taken for it.
+    folder = f"{way['folder']}/{place}"
+    if not os.path.exists(f"{folder}/key"):
+        os.mkdir(folder, 0o700)
+        run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", f"{folder}/key"], timeout=60)
+    request = {"run_id": way["run_id"], "public_key": Path(f"{folder}/key.pub").read_text(encoding="ascii").strip()}
+    if place == "raven":
+        request["place"] = place
+    ticket = status_api_post(cfg, f"{way['endpoint']}/ticket", request, timeout=DIRECT_PORTAL_SECONDS)
+    Path(f"{folder}/known_hosts").write_text(str(ticket["host_keys"]).strip() + "\n", encoding="utf-8")
+    return {
+        "folder": folder, "host": str(ticket["host"]), "port": int(ticket["port"]), "user": str(ticket["user"]),
+        "target": str(ticket["target"]), "run_dir": way["run_dir"], "endpoint": way["endpoint"], "home": place == "raven",
+    }
+
+
+def leave_direct(cfg: dict[str, Any]) -> None:
+    """Close the connection that stays open between two files."""
+    direct = cfg.pop("direct", None)
+    if direct:
+        subprocess.run(
+            ["/usr/bin/ssh", "-F", "none", "-o", f"ControlPath={direct['folder']}/ssh", "-O", "exit", direct["host"]],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
+        )
+
+
 def direct_ready(cfg: dict[str, Any], estimated_bytes: int) -> bool:
-    """See whether the storage target takes the run. If not, the backup server does; nothing is written yet."""
-    direct = cfg["direct"]
-    try:
-        told = ssh(cfg, "space", capture=True, timeout=120).stdout.split()
-        if len(told) != 2 or told[0] != "space" or not told[1].isdigit():
-            raise RuntimeError("unverstaendliche Antwort")
-        if int(told[1]) < estimated_bytes + DIRECT_RESERVE_BYTES:
-            raise RuntimeError(
-                f"nur {format_size(int(told[1]))} frei, {format_size(estimated_bytes + DIRECT_RESERVE_BYTES)} "
-                "sind im schlechtesten Fall noetig")
-    except Exception as exc:
-        LOG.warning(
-            "Speicherziel %s nicht nutzbar, das Backup geht ueber den Backup-Server: %s", direct["target"], failure_reason(exc))
-        del cfg["direct"]
-        return False
-    LOG.info("Backup geht direkt an das Speicherziel %s", direct["target"])
-    return True
+    """See whether the place of the ticket takes the run, and try the next one if not; nothing is written yet."""
+    attempt = 0
+    while direct := cfg.get("direct"):
+        try:
+            attempt += 1
+            told = ssh(cfg, "space", capture=True, timeout=120).stdout.split()
+            if len(told) != 2 or told[0] != "space" or not told[1].isdigit():
+                raise RuntimeError("unverstaendliche Antwort")
+            available = int(told[1])
+            if not direct["home"] and available < estimated_bytes + DIRECT_RESERVE_BYTES:
+                raise RuntimeError(
+                    f"nur {format_size(available)} frei, {format_size(estimated_bytes + DIRECT_RESERVE_BYTES)} "
+                    "sind im schlechtesten Fall noetig")
+        except Exception as exc:
+            LOG.warning("%s nicht nutzbar (Versuch %d): %s", direct["target"], attempt, failure_reason(exc))
+            if direct["home"]:
+                if attempt < TICKET_ATTEMPTS:
+                    time.sleep(min(60, 5 * 2 ** (attempt - 1)))
+                    continue
+                if not cfg["way"]["shell"]:
+                    raise RuntimeError(f"Der Backup-Server nimmt das Backup nicht an: {failure_reason(exc)}") from exc
+            leave_direct(cfg)
+            next_ticket(cfg)
+            attempt = 0
+            continue
+        if direct["home"]:
+            # The last place there is: if the run does not fit in here, it fits nowhere.
+            check_free_space(cfg, available, estimated_bytes)
+        LOG.info("Backup geht mit Zugangsticket an %s", direct["target"])
+        return True
+    return False
 
 
 def seal_direct(cfg: dict[str, Any], run_id: str) -> str:
@@ -4225,7 +4309,8 @@ def execute_application_backup(cfg: dict[str, Any], order: dict[str, Any], run_i
         LOG.warning("%s", warning)
     warnings = list(plan["warnings"])
     if not cfg.get("direct"):
-        ssh(cfg, f"umask 077; mkdir -- {shlex.quote(run_dir)}", timeout=60)
+        # A ticket that came to nothing may have left the folder.
+        ssh(cfg, f"umask 077; mkdir -p -- {shlex.quote(run_dir)}", timeout=60)
     try:
         mariadb: dict[str, Any] = {}
         postgresql: dict[str, Any] = {}
@@ -4393,14 +4478,20 @@ def run_application(cfg: dict[str, Any], order: dict[str, Any]) -> int:
     order_id = int(order["id"])
     label = f"{order['application']['name']} ({order['application']['slug']})"
     LOG.info("Applikations-Backup %s gestartet: Lauf %s, Auftrag %s", label, run_id, order_id)
-    if report_application(cfg, order_id, {"status": "running", "run_id": run_id, "phase": "start"}, attempts=2) is None:
+
+    def announce(attempts: int = 1) -> bool | None:
+        return report_application(cfg, order_id, {"status": "running", "run_id": run_id, "phase": "start"}, attempts=attempts)
+
+    if announce(attempts=2) is None:
         LOG.error("Das Portal kennt den Auftrag %s nicht mehr; es wird nichts gesichert", order_id)
         return 2
     try:
         own = application_config(cfg, order)
         with (
-            direct_access(own, application_endpoint(cfg, f"/runs/{order_id}"), run_id, f"{order['target']}/{run_id}")
-            if order.get("direct") else nullcontext()
+            direct_access(
+                own, application_endpoint(cfg, f"/runs/{order_id}"), run_id, f"{order['target']}/{run_id}", announce,
+                direct=bool(order.get("direct")), receiver=str(order.get("receiver") or ""),
+            ) if order.get("direct") or order.get("receiver") else nullcontext()
         ):
             report = execute_application_backup(own, order, run_id)
         message = f"{application_contents(report)}, {format_size(int(report['logical_run_bytes']))}"
@@ -4461,7 +4552,7 @@ def start_application(cfg: dict[str, Any], slug: str, wait: bool) -> int:
             if attempt + 1 < APPLICATION_LOCK_ATTEMPTS:
                 time.sleep(1)
         try:
-            answer = status_api_post(cfg, trigger, {"application": slug, "claim": handle is not None})
+            answer = status_api_post(cfg, trigger, {"application": slug, "claim": handle is not None, "features": AGENT_FEATURES})
             if isinstance(answer.get("application_run"), dict):
                 return run_application(cfg, answer["application_run"])
         finally:
@@ -4570,7 +4661,8 @@ def main() -> int:
             )
             attempted = True
             ATTEMPT_STARTED_AT = datetime.now(timezone.utc).isoformat()
-            report = execute_backup(cfg, args.notify_success, bool(command.get("direct")))
+            report = execute_backup(
+                cfg, args.notify_success, bool(command.get("direct")), str(command.get("receiver") or ""))
             final_report = report
             post_command_state(
                 cfg,

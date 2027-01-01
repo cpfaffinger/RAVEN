@@ -7,10 +7,12 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import urllib.error
@@ -20,7 +22,7 @@ from urllib.parse import unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-REAL_RUN, REAL_POPEN = subprocess.run, subprocess.Popen
+REAL_RUN, REAL_POPEN, REAL_SLEEP = subprocess.run, subprocess.Popen, time.sleep
 SSHD = shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
 POSSIBLE = (
     os.name == "posix" and os.geteuid() != 0 and SSHD
@@ -33,6 +35,7 @@ from portal_harness import (  # noqa: E402
 )
 from test_agent_flow import backup_job  # noqa: E402
 import copies as portal_copies  # noqa: E402
+import home_side  # noqa: E402
 import storage  # noqa: E402
 import tickets  # noqa: E402
 
@@ -1035,6 +1038,493 @@ class ServerEdgeTests(ServerTestCase):
         portal_inventory.close_tickets()
         self.assertEqual(self.row("SELECT status FROM backup_commands WHERE run_id=?", old)["status"], "failure")
         self.assertEqual(self.row("SELECT last_event FROM clients")["last_event"], "success")
+
+
+
+class ReceiverTests(ServerTestCase):
+    """This host takes backups through the receiver as well."""
+
+    def setUp(self):
+        super().setUp()
+        self.execute("UPDATE backup_policies SET target_id=NULL")
+        self.execute("UPDATE clients SET receiver='trying',receiver_since=?", hours_ago(1))
+        home = self.place / "home"
+        info = home.stat()
+        self.patch(portal_core.pwd, "getpwnam", side_effect=lambda _name: mock.Mock(
+            pw_dir=str(home), pw_uid=info.st_uid, pw_gid=info.st_gid))
+        self.patch(home_side, "access", side_effect=lambda _name: {
+            "host": "127.0.0.1", "port": self.port, "user": getpass.getuser(), "host_keys": self.pin()})
+        self.login = self.keys.with_name("authorized_keys")
+        self.permanent = f"restrict ssh-ed25519 AAAA raven-client:{self.server_client.id}"
+        self.login.write_text(self.own_keys + self.permanent + "\n")
+
+    def client_row(self):
+        return self.row("SELECT * FROM clients")
+
+    def runs_here(self):
+        return sorted(path.name for path in self.home.iterdir() if path.name.isdigit())
+
+    def test_a_server_needs_no_shell_any_more(self):
+        command = self.backup()
+        self.assertEqual(command["status"], "success", command["message"])
+        run = self.home / command["run_id"]
+        manifest = json.loads((run / ".backup-ok").read_text())
+        self.assertEqual((manifest["direct"], manifest["target_hostname"]), (True, "RAVEN-Server"))
+        listed = REAL_RUN(["tar", "--zstd", "-xOf", run / "filesystem" / "data.tar.zst", "data/file.txt"],
+                          capture_output=True, text=True, check=True)
+        self.assertEqual(listed.stdout, "Inhalt")
+        finished = portal_core.parsed_timestamp(manifest["finished_at"]).timestamp()
+        self.assertAlmostEqual((run / ".backup-ok").stat().st_mtime, finished, delta=0.01)
+        self.assertNotIn("raven-ticket", self.keys.read_text())
+        ticket = self.ticket_row()
+        self.assertEqual((ticket["outcome"], ticket["target_id"]), ("sealed", None))
+        # Only now, and only the key RAVEN had entered itself.
+        self.assertIn(self.permanent, self.login.read_text())
+        portal_inventory.close_tickets()
+        self.assertEqual(self.login.read_text(), self.own_keys)
+        client = self.client_row()
+        self.assertEqual((client["receiver"], client["shell_key"]), ("only", self.permanent))
+        self.assertEqual(self.backup()["status"], "success")
+        self.assertEqual(len(self.runs_here()), 2)
+        # The way back.
+        page = f"/clients/{self.server_client.id}"
+        self.assertIn("Nur über den Empfänger", self.session().get(f"{page}?tab=settings").text)
+        self.assertEqual(self.session().submit(f"{page}/receiver", mode="off").status_code, 303)
+        self.assertIn(self.permanent, self.login.read_text())
+        self.assertEqual(self.client_row()["receiver"], "shell")
+
+    def test_a_broken_run_leaves_the_shell_and_no_marker(self):
+        real = tickets.manifest_of
+
+        def damaged(there, path, run_id, files):
+            return real(there, path, run_id, {**files, "fremd": 1})
+
+        with mock.patch.object(tickets, "manifest_of", side_effect=damaged):
+            command = self.backup(expected=2)
+        self.assertIn("stimmen nicht mit dem Manifest", command["message"])
+        self.assertFalse((self.home / command["run_id"] / ".backup-ok").exists())
+        portal_inventory.close_tickets()
+        self.assertEqual(self.client_row()["receiver"], "trying")
+        self.assertIn(self.permanent, self.login.read_text())
+        self.assertEqual(self.client_row()["last_event"], "failure")
+
+    def test_the_old_way_stays_in_reserve_while_trying(self):
+        with mock.patch.object(home_side, "grant", side_effect=storage.StorageError("kaputt")), \
+                mock.patch.object(backup_job, "check_connection", side_effect=RuntimeError("alter Weg")):
+            command = self.backup(expected=2)
+        self.assertIn("alter Weg", command["message"])
+        # A run that came the old way proves nothing.
+        run = self.home / command["run_id"]
+        run.mkdir()
+        (run / ".backup-ok").write_text(json.dumps({"status": "ok", "run_id": command["run_id"], "direct": False}))
+        portal_inventory.close_tickets()
+        self.assertEqual(self.ticket_row()["outcome"], "unused")
+        self.assertEqual(self.client_row()["receiver"], "trying")
+
+    def test_without_a_shell_a_refusal_is_the_end_of_the_run(self):
+        self.execute("UPDATE clients SET receiver='only'")
+        with mock.patch.object(home_side, "grant", side_effect=storage.StorageError("kaputt")), \
+                mock.patch.object(backup_job, "check_connection", side_effect=AssertionError("shell")):
+            command = self.backup(expected=2)
+        self.assertIn("nimmt nur mit Zugangsticket an", command["message"])
+        self.assertIn("kaputt", command["message"])
+
+    def test_a_portal_that_is_away_for_a_moment_costs_no_backup(self):
+        self.execute("UPDATE clients SET receiver='only'")
+        real, asked = self.urlopen, []
+
+        def urlopen(request, timeout=None):
+            if request.full_url.endswith("/ticket") and len(asked) < 2:
+                asked.append(1)
+                # The second answer gets lost on its way.
+                if len(asked) == 2:
+                    real(request, timeout)
+                raise urllib.error.URLError("weg")
+            return real(request, timeout)
+
+        self.patch(backup_job.urllib.request, "urlopen", side_effect=urlopen)
+        self.assertEqual(self.backup()["status"], "success")
+        self.assertEqual(len(self.rows("SELECT * FROM storage_tickets")), 1)
+
+    def test_a_full_target_is_followed_by_this_host(self):
+        self.execute("UPDATE backup_policies SET target_id=?", self.target_id)
+        self.execute("UPDATE clients SET receiver='only'")
+        with mock.patch.object(backup_job, "DIRECT_RESERVE_BYTES", 2**62):
+            command = self.backup()
+        self.assertEqual(command["status"], "success", command["message"])
+        self.assertEqual({(row["target_id"], row["outcome"]) for row in self.rows("SELECT * FROM storage_tickets")},
+                         {(None, "sealed"), (self.target_id, "unused")})
+        self.assertEqual(self.runs_here(), [command["run_id"]])
+        portal_inventory.housekeeping()
+        self.assertEqual(self.runs_here(), [])
+        self.assertEqual(self.places(), [(command["run_id"], self.target_id, "stored")])
+
+    def test_a_target_away_at_the_end_does_not_hold_up_this_host(self):
+        self.execute("UPDATE backup_policies SET target_id=?", self.target_id)
+        with mock.patch.object(backup_job, "DIRECT_RESERVE_BYTES", 2**62), \
+                mock.patch.object(tickets, "withdraw", side_effect=storage.StorageError("keine Antwort")):
+            command = self.backup()
+        self.assertEqual(command["status"], "success", command["message"])
+        self.assertTrue((self.home / command["run_id"] / ".backup-ok").exists())
+        portal_inventory.close_tickets()
+        self.assertEqual(self.row("SELECT COUNT(*) AS n FROM storage_tickets WHERE closed_at IS NULL")["n"], 0)
+        self.assertEqual(self.row("SELECT status FROM backup_commands")["status"], "success")
+
+    def test_the_portal_finishes_a_run_it_missed(self):
+        self.broken = {"/seal": 503}
+        command = self.backup()
+        self.assertFalse((self.home / command["run_id"] / ".backup-ok").exists())
+        self.execute("UPDATE backup_commands SET status='failure'")
+        portal_inventory.close_tickets()
+        self.assertTrue((self.home / command["run_id"] / ".backup-ok").exists())
+        self.assertEqual(self.row("SELECT status FROM backup_commands")["status"], "success")
+        self.assertEqual(self.client_row()["receiver"], "only")
+
+    def test_an_application_goes_to_its_own_folder(self):
+        self.application_id = self.insert(
+            "applications", slug="shop", name="Shop", client_id=self.server_client.id, policy_id=self.policy_id, target_override=0,
+            schedule_since=portal_core.now_iso(), created_at=portal_core.now_iso(), updated_at=portal_core.now_iso())
+        self.insert("application_sources", application_id=self.application_id, kind="path", value=str(self.source), container="")
+        self.execute("UPDATE clients SET receiver='only'")
+        run = AgentEndToEndTests.backup(self)
+        self.assertEqual(run["status"], "success", run["message"])
+        folder = portal_applications.application_directory("shop") / run["run_id"]
+        self.assertTrue((folder / ".backup-ok").exists())
+        self.assertTrue((self.home / ".raven" / "receive").exists())
+        self.assertEqual(self.runs_here(), [])
+        self.assertIn(run["run_id"], self.session().get(f"/applications/{self.application_id}").text)
+
+    def test_an_older_agent_is_asked_for_nothing_new(self):
+        order = self.insert("backup_commands", client_id=self.server_client.id, reason="manual", status="queued",
+                            requested_at=portal_core.now_iso())
+        told = self.client().post("/api/agent/poll", headers=self.server_client.headers, json={
+            "hostname": self.server_client.hostname, "features": ["applications"]}).json()
+        self.assertEqual((told["command_id"], told["receiver"]), (order, ""))
+
+    def test_links_in_the_account_lead_nowhere(self):
+        secret = self.scratch / "secret"
+        secret.write_text("geheim")
+        self.broken = {"/seal": 503}
+        command = self.backup()
+        (self.home / command["run_id"] / "filesystem" / "link").symlink_to(secret)
+        self.execute("UPDATE backup_commands SET status='failure'")
+        portal_inventory.close_tickets()
+        self.assertFalse((self.home / command["run_id"] / ".backup-ok").exists())
+        self.assertEqual(self.ticket_row()["outcome"], "incomplete")
+        self.assertEqual(self.client_row()["receiver"], "trying")
+
+    def add_application(self):
+        self.application_id = self.insert(
+            "applications", slug="shop", name="Shop", client_id=self.server_client.id, policy_id=self.policy_id, target_override=0,
+            schedule_since=portal_core.now_iso(), created_at=portal_core.now_iso(), updated_at=portal_core.now_iso())
+        self.insert("application_sources", application_id=self.application_id, kind="path", value=str(self.source), container="")
+
+    def with_shell(self):
+        """Stand in for the permanent key: carry out here what the agent sends by it."""
+        self.patch(backup_job, "check_connection", return_value=(
+            "x", {"user": "u", "hostname": "h", "port": "1"}, str(self.home), 10**13))
+        real = backup_job.ssh_command
+        self.patch(backup_job, "ssh_command", side_effect=lambda cfg, command: (
+            real(cfg, command) if cfg.get("direct") else ["/bin/sh", "-c", command]))
+
+    def lose(self, wanted, times):
+        """Keep some requests of the agent from reaching the portal."""
+        real, lost = self.urlopen, []
+
+        def urlopen(request, timeout=None):
+            if len(lost) < times and wanted(request.full_url, json.loads(request.data or b"{}")):
+                lost.append(1)
+                raise urllib.error.URLError("weg")
+            return real(request, timeout)
+
+        self.patch(backup_job.urllib.request, "urlopen", side_effect=urlopen)
+
+    def test_a_server_that_is_set_up_can_sign_in_until_a_ticket_has_worked(self):
+        self.execute("UPDATE clients SET receiver='only',shell_key='alt'")
+        self.login.write_text("")
+        line = f"restrict ssh-ed25519 NEU raven-client:{self.server_client.id}"
+        home_side.enter_shell_key(self.client_row(), line)
+        self.assertEqual(self.login.read_text(), line + "\n")
+        self.assertEqual(self.client_row()["receiver"], "trying")
+        self.execute("UPDATE clients SET receiver='shell'")
+        home_side.enter_shell_key(self.client_row(), line)
+        self.assertEqual(self.client_row()["receiver"], "shell")
+        # While something else changes the access, it gives up before anything has changed.
+        self.execute("UPDATE clients SET receiver='only'")
+        real = home_side.held
+        with mock.patch.object(home_side, "held", side_effect=lambda lock, seconds: real(lock, 0.01)), \
+                home_side.KEYS_LOCKS["backup_web"], self.assertRaises(storage.StorageError):
+            home_side.enter_shell_key(self.client_row(), "andere")
+        self.assertEqual((self.client_row()["receiver"], self.login.read_text()), ("only", line + "\n"))
+
+    def test_a_lost_start_report_costs_no_backup(self):
+        self.execute("UPDATE clients SET receiver='only'")
+        self.lose(lambda url, body: "/commands/" in url and body.get("status") == "running" and body.get("run_id"), 1)
+        self.assertEqual(self.backup()["status"], "success")
+
+    def test_a_lost_start_report_costs_no_backup_of_an_application(self):
+        self.add_application()
+        self.execute("UPDATE clients SET receiver='only'")
+        self.lose(lambda url, body: "/applications/runs/" in url and body.get("status") == "running", 2)
+        self.assertEqual(AgentEndToEndTests.backup(self)["status"], "success")
+
+    def test_a_passing_problem_here_costs_no_backup(self):
+        self.execute("UPDATE clients SET receiver='only'")
+        real, direct, seen = home_side.grant, backup_job.direct_ssh_command, []
+
+        def grant(*order):
+            seen.append("grant")
+            if len(seen) == 1:
+                raise storage.StorageError("nicht rechtzeitig")
+            return real(*order)
+
+        def command(way, text):
+            if text == "space" and seen.count("space") < 2:
+                seen.append("space")
+                return ["/bin/false"]
+            return direct(way, text)
+
+        with mock.patch.object(home_side, "grant", side_effect=grant), \
+                mock.patch.object(backup_job, "direct_ssh_command", side_effect=command):
+            self.assertEqual(self.backup()["status"], "success")
+            self.assertEqual(seen, ["grant", "grant", "space", "space"])
+            # As long as there is a shell too: it may be gone by the time it is needed.
+            seen.clear()
+            self.execute("UPDATE clients SET receiver='trying'")
+            with mock.patch.object(backup_job, "check_connection", side_effect=AssertionError("shell")):
+                self.assertEqual(self.backup()["status"], "success")
+
+    def test_an_application_falls_back_to_the_shell_too(self):
+        self.add_application()
+        self.with_shell()
+        real = backup_job.direct_ssh_command
+        with mock.patch.object(backup_job, "direct_ssh_command", side_effect=lambda way, text: (
+                ["/bin/false"] if text == "space" else real(way, text))):
+            run = AgentEndToEndTests.backup(self)
+        self.assertEqual(run["status"], "success", run["message"])
+        portal_inventory.close_tickets()
+        self.assertEqual((self.ticket_row()["outcome"], self.client_row()["receiver"]), ("unused", "trying"))
+
+    def test_an_interrupted_switch_is_completed(self):
+        class Killed(BaseException):
+            pass
+
+        self.backup()
+        real = home_side.close_shell
+        for moment in ("before", "after"):
+            def close(*account, moment=moment):
+                if moment == "after":
+                    real(*account)
+                raise Killed
+
+            with mock.patch.object(home_side, "close_shell", side_effect=close), self.assertRaises(Killed):
+                portal_inventory.close_tickets()
+            self.assertEqual(self.client_row()["receiver"], "trying", moment)
+        # The key is gone already, and giving up brings it back all the same.
+        self.assertNotIn(self.permanent, self.login.read_text())
+        self.session().submit(f"/clients/{self.server_client.id}/receiver", mode="off")
+        self.assertIn(self.permanent, self.login.read_text())
+        self.session().submit(f"/clients/{self.server_client.id}/receiver", mode="on")
+        self.backup()
+        portal_inventory.close_tickets()
+        self.assertEqual((self.client_row()["receiver"], self.login.read_text()), ("only", self.own_keys))
+        self.assertEqual(self.client_row()["shell_key"], self.permanent)
+
+    def test_a_comment_hides_no_key(self):
+        key = "ssh-ed25519 " + "C" * 68
+        ours = f"raven-client:{self.server_client.id}"
+        ticket = f'restrict,expiry-time="20990101000000Z",command="python3 -I {self.home}/.raven/receive {"a" * 32}" {key} ' \
+                 f"raven-ticket:{'a' * 32}"
+        self.login.write_text(self.login.read_text() + f"{key} raven-ticket:x\n{ticket}\n")
+        self.keys.write_text(f"{key} {ours}\n{ticket}\n")
+        self.backup()
+        portal_inventory.close_tickets()
+        client = self.client_row()
+        self.assertEqual(client["receiver"], "only")
+        self.assertNotIn(ours, self.login.read_text() + self.keys.read_text())
+        self.assertEqual([item["comment"] for item in home_side.foreign_keys(client)],
+                         ["", "raven-ticket:x", f"raven-ticket:{'a' * 32}", f"raven-ticket:{'a' * 32}"])
+        # Without a shell not even a key with the name RAVEN uses belongs there.
+        self.login.write_text(f"{key} {ours}\n")
+        self.assertEqual(home_side.foreign_keys(client)[0]["comment"], ours)
+
+    def test_a_ticket_in_use_is_no_foreign_key(self):
+        self.execute("UPDATE clients SET receiver='only'")
+        self.login.write_text("")
+        seen = []
+        real = backup_job.direct_ready
+
+        def ready(*order):
+            seen.append(home_side.foreign_keys(self.client_row()))
+            # The same ticket with another key is none.
+            self.keys.write_text(self.keys.read_text() + re.sub("ssh-ed25519 .{68}", "ssh-ed25519 " + "D" * 68, self.keys.read_text()))
+            seen.append(len(home_side.foreign_keys(self.client_row())))
+            return real(*order)
+
+        with mock.patch.object(backup_job, "direct_ready", side_effect=ready):
+            self.assertEqual(self.backup()["status"], "success")
+        self.assertEqual(seen, [[], 1])
+
+    def test_what_runs_without_a_key_is_named(self):
+        home = Path(portal_core.pwd.getpwnam("backup_web").pw_dir)
+        jobs = self.scratch / "crontabs"
+        jobs.mkdir()
+        for name, folder in (("CRONTABS", jobs), ("SKELETON", self.scratch)):
+            self.enterContext(mock.patch.object(home_side, name, folder))
+        account = mock.Mock(pw_dir=str(home), pw_shell="/bin/bash")
+        with mock.patch.object(portal_core.pwd, "getpwnam", return_value=account):
+            self.assertEqual(home_side.traces("backup_web"), [])
+            (self.scratch / ".bashrc").write_text("eins")
+            (home / ".bashrc").write_text("eins")
+            self.assertEqual(home_side.traces("backup_web"), [])
+            (home / ".bashrc").write_text("zwei")
+            (home / ".ssh" / "rc").symlink_to("/dev/zero")
+            (jobs / "backup_web").write_text("* * * * * true")
+            (home / ".config" / "systemd" / "user").mkdir(parents=True)
+            self.assertEqual(home_side.traces("backup_web"), [
+                str(jobs / "backup_web"), str(home / ".ssh" / "rc"), str(home / ".config" / "systemd"), str(home / ".bashrc")])
+
+    def test_a_pipe_or_an_endless_file_holds_nobody_up(self):
+        def endless(path):
+            path.touch()
+            os.truncate(path, 2**40)
+
+        for spoil in (os.mkfifo, lambda path: path.symlink_to("/dev/zero"), endless):
+            self.broken = {"/seal": 503}
+            command = self.backup()
+            self.broken = {}
+            spoil(self.home / command["run_id"] / ".backup-ok")
+            self.execute("UPDATE backup_commands SET status='failure'")
+            worker = threading.Thread(target=portal_inventory.close_tickets, daemon=True)
+            worker.start()
+            worker.join(15)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(self.client_row()["receiver"], "trying")
+            self.execute("DELETE FROM storage_tickets")
+
+    def test_a_server_that_writes_to_its_target_gives_up_the_shell_too(self):
+        self.execute("UPDATE backup_policies SET target_id=?,direct=1", self.target_id)
+        self.assertEqual(self.backup()["status"], "success")
+        (self.home / "raven-test-alt" / "probe").mkdir(parents=True)
+        (self.home / "raven-test-alt" / "probe" / "data.zst").write_text("liegen geblieben")
+        current = portal_core.agent_script_asset()[0]
+        self.execute("UPDATE clients SET agent_script_sha256='alt'")
+        portal_inventory.close_tickets()
+        self.assertEqual(self.client_row()["receiver"], "trying", "an agent that may not know tickets for this host")
+        self.execute("UPDATE clients SET agent_script_sha256=?", current)
+        with mock.patch.object(home_side, "grant", side_effect=storage.StorageError("kaputt")):
+            portal_inventory.close_tickets()
+        self.assertEqual(self.client_row()["receiver"], "trying")
+        self.assertIn(self.permanent, self.login.read_text())
+        portal_inventory.close_tickets()
+        self.assertEqual(self.client_row()["receiver"], "only")
+        self.assertEqual(self.login.read_text(), self.own_keys)
+        self.assertEqual([path.name for path in self.home.iterdir() if path.name.startswith("raven-test")], [])
+        self.assertNotIn("raven-ticket", self.keys.read_text())
+
+    def test_what_a_broken_connection_still_holds_does_not_spoil_the_run(self):
+        real = backup_job.seal_direct
+        for target_id in (None, self.target_id):
+            self.execute("UPDATE backup_policies SET target_id=?,direct=1", target_id)
+            held = []
+
+            def lingering():
+                return [path for place in (self.home, self.place) for path in place.rglob(".raven-*.partial")]
+
+            def seal(cfg, run_id, held=held, lingering=lingering):
+                process = REAL_POPEN(backup_job.direct_ssh_command(cfg["direct"], "put filesystem/data.tar.zst.index.zst"),
+                                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                held.append(process)
+                process.stdin.write(b"x")
+                process.stdin.flush()
+                waiting = time.monotonic() + 10
+                while not lingering() and time.monotonic() < waiting:
+                    REAL_SLEEP(0.05)
+                self.assertTrue(lingering())
+                return real(cfg, run_id)
+
+            with mock.patch.object(backup_job, "seal_direct", side_effect=seal):
+                command = self.backup()
+            for process in held:
+                process.kill()
+                process.wait()
+                process.stdin.close()
+            self.assertEqual(command["status"], "success", command["message"])
+
+    def test_a_backup_started_by_hand_is_not_cut_off(self):
+        self.backup()
+        self.execute("UPDATE clients SET last_event='started',last_event_at=?", hours_ago(1))
+        portal_inventory.close_tickets()
+        self.assertEqual(self.client_row()["receiver"], "trying")
+        # It died on the server and will never say so.
+        self.execute("UPDATE clients SET last_event_at=?", hours_ago(25))
+        portal_inventory.close_tickets()
+        self.assertEqual(self.client_row()["receiver"], "only")
+
+    def test_open_connections_end_with_the_shell(self):
+        orders, alive = [], [True, True, False]
+        with mock.patch.object(home_side.subprocess, "run", side_effect=lambda order, **_rest: orders.append(order)), \
+                mock.patch.object(home_side, "running", side_effect=lambda _uid: alive.pop(0)):
+            home_side.end_processes(1234)
+            self.assertEqual([order[-1] for order in orders], ["1234"] * 3)
+            alive[:] = [True] * 20
+            with self.assertRaises(storage.StorageError):
+                home_side.end_processes(1234)
+        self.assertTrue(home_side.running(os.getuid()))
+        self.assertFalse(home_side.running(4_000_000))
+        # For root the same signal would end every process of the host, so the order refuses system accounts.
+        refused = REAL_RUN([sys.executable, "-I", "-c", home_side.END_ALL.partition("os.setresuid")[0], "0"], capture_output=True)
+        self.assertNotEqual(refused.returncode, 0)
+
+    def test_a_key_put_back_meanwhile_goes_as_well(self):
+        ended = []
+
+        def end(_uid):
+            ended.append(1)
+            if len(ended) < stubborn:
+                self.login.write_text(self.login.read_text() + self.permanent + "\n")
+
+        for stubborn in (3, 99):
+            ended.clear()
+            with mock.patch.object(home_side.os, "geteuid", return_value=0), \
+                    mock.patch.object(portal_core.os, "fchown"), mock.patch.object(home_side, "end_processes", side_effect=end), \
+                    mock.patch.object(portal_core.pwd, "getpwnam", return_value=mock.Mock(
+                        pw_dir=str(self.login.parent.parent), pw_uid=max(1000, os.getuid()), pw_gid=os.getgid())):
+                if stubborn == 99:
+                    with self.assertRaises(storage.StorageError):
+                        home_side.close_shell("backup_web", self.server_client.id)
+                else:
+                    home_side.close_shell("backup_web", self.server_client.id)
+                    self.assertEqual((len(ended), self.login.read_text()), (3, self.own_keys))
+
+    def test_nothing_changes_while_an_order_is_out(self):
+        self.backup()
+        self.execute("UPDATE backup_commands SET status='claimed'")
+        portal_inventory.close_tickets()
+        self.assertEqual(self.client_row()["receiver"], "trying")
+
+    def test_keys_of_others_are_shown_and_go_only_by_hand(self):
+        fingerprint = tickets.fingerprint(self.own_keys)
+        later = "ssh-ed25519 " + "B" * 68 + " spaeter"
+        admin = self.session()
+        page = f"/clients/{self.server_client.id}"
+        self.assertIn(fingerprint, admin.get(f"{page}?tab=settings").text.replace("&#43;", "+"))
+        self.login.write_text(self.login.read_text() + later + "\n")
+        self.assertEqual(admin.submit(f"{page}/foreign-keys", fingerprint=fingerprint).status_code, 303)
+        self.assertEqual(self.login.read_text().splitlines(), [self.permanent, later])
+        self.assertIn(self.own_keys.split()[1], self.row("SELECT * FROM audit_log ORDER BY id DESC")["details"])
+        viewer = self.session("viewer")
+        self.assertEqual(viewer.submit(f"{page}/foreign-keys", fingerprint=fingerprint).status_code, 403)
+        self.assertEqual(viewer.submit(f"{page}/receiver", mode="off").status_code, 403)
+
+    def test_all_servers_change_at_once(self):
+        self.execute("UPDATE clients SET receiver='shell'")
+        self.add_client("zweiter", receiver="only")
+        admin = self.session()
+        self.assertIn("1 von 2 Servern nur über den Empfänger", admin.get("/storage").text)
+        self.assertEqual(admin.submit("/storage/receiver").status_code, 303)
+        self.assertEqual({row["slug"]: row["receiver"] for row in self.rows("SELECT * FROM clients")},
+                         {"web": "trying", "zweiter": "only"})
 
 
 if __name__ == "__main__":

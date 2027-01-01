@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-import pwd
 import re
 import secrets
 import sqlite3
@@ -20,11 +19,12 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 import application_inventory
 import applications
 import copies
+import home_side
 import tickets
 
 from core import (
     CONFIG, HOST_RE, LOG, PUBLIC_KEY_RE, agent_script_asset, application_settings,
-    client_already_deployed, db, install_authorized_key, json_object, now_iso, now_ts, parsed_timestamp,
+    client_already_deployed, db, json_object, now_iso, now_ts, parsed_timestamp,
     smtp_configuration, token_hash,
 )
 from auth import audit
@@ -155,8 +155,12 @@ async def onboard_register(request: Request):
     has_mariadb = bool(payload.get("has_mariadb", False))
     settings = application_settings()
     marker = f"raven-client:{client['id']}"
+    key_line = f"restrict {public_key} {marker}"
     try:
-        install_authorized_key(pwd.getpwnam(client["username"]), f"restrict {public_key} {marker}", marker)
+        await run_in_threadpool(home_side.enter_shell_key, client, key_line)
+    except StorageError as exc:
+        # Before the token is used up: the same command works a moment later.
+        raise HTTPException(503, str(exc)) from exc
     except RuntimeError as exc:
         LOG.error("SSH-Schluessel fuer %s nicht hinterlegt: %s", client["slug"], exc)
         raise HTTPException(409, "SSH key file of the target account is unsafe") from exc
@@ -165,8 +169,8 @@ async def onboard_register(request: Request):
     with db() as connection:
         connection.execute(
             "UPDATE clients SET source_hostname=?,agent_token_hash=?,mariadb_available=?,"
-            "agent_script_sha256=?,last_event='onboarded',last_event_at=? WHERE id=?",
-            (source_hostname, token_hash(agent_token), has_mariadb, script_sha256, now_iso(), client["id"]),
+            "agent_script_sha256=?,shell_key=?,last_event='onboarded',last_event_at=? WHERE id=?",
+            (source_hostname, token_hash(agent_token), has_mariadb, script_sha256, key_line, now_iso(), client["id"]),
         )
         connection.execute("UPDATE deployment_tokens SET used_at=? WHERE token_hash=?", (now_iso(), token["token_hash"]))
     host_key = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text(encoding="utf-8").split()
@@ -289,9 +293,10 @@ async def agent_poll(request: Request):
             "requested_at": command["requested_at"],
             "policy": json.loads(command["policy_snapshot"]) if command["policy_snapshot"] else None,
             "direct": direct,
+            "receiver": home_side.expected(client, data.get("features")),
         })
     if application_run:
-        response["application_run"] = application_run
+        response["application_run"] = {**application_run, "receiver": home_side.expected(client, features)}
     script_update = agent_script_update(reported_script_sha256)
     if script_update:
         response["script_update"] = script_update
@@ -392,7 +397,7 @@ async def agent_status(request: Request):
         )
         if event in {"success", "failure"}:
             copies.COPY_WAKEUP.set()
-            if client["username"] in copies.outside_accounts(connection):
+            if client["receiver"] != home_side.SHELL or client["username"] in copies.outside_accounts(connection):
                 # A backup that came here has to be moved, and a ticket may have to be taken back.
                 applications.APPLICATION_WAKEUP.set()
         if command_id and event in {"started", "success", "failure"}:
@@ -538,6 +543,8 @@ async def agent_application_trigger(request: Request):
         except applications.ApplicationError as exc:
             raise HTTPException(409, str(exc)) from exc
         order = applications.claim_run(connection, client["id"], application["id"]) if claim else None
+        if order:
+            order["receiver"] = home_side.expected(client, data.get("features"))
         run = connection.execute("SELECT * FROM application_runs WHERE id=?", (run_id,)).fetchone()
         waiting = applications.server_backup_waiting(connection, client["id"])
     audit(request, "application.trigger", str(application["slug"]), f"run={run_id} via=server:{client['slug']}")
@@ -597,19 +604,21 @@ async def grant_ticket(request: Request, kind: str, order_id: int) -> JSONRespon
     data = await agent_json(request)
     backup_id = str(data.get("run_id") or "")
     holder = direct_order(client, kind, order_id, backup_id)
+    home = data.get("place") == "raven"
     try:
         key = tickets.public_key(str(data.get("public_key", "")))
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     with db() as connection:
-        if not holder or not applications.direct_target(connection, holder):
+        if not holder or not (client["receiver"] != home_side.SHELL if home else applications.direct_target(connection, holder)):
             raise HTTPException(409, "Direktes Schreiben ist für diesen Lauf nicht möglich")
     try:
         with one_at_a_time(client):
-            ticket = await run_in_threadpool(application_inventory.issue_ticket, holder, order_id, backup_id, key)
+            issue = application_inventory.issue_home_ticket if home else application_inventory.issue_ticket
+            ticket = await run_in_threadpool(issue, holder, order_id, backup_id, key)
     except (StorageError, OSError) as exc:
         LOG.warning("Kein Zugangsticket für %s: %s", holder["slug"], exc)
-        raise HTTPException(409, f"Kein Zugangsticket: {exc}") from exc
+        raise HTTPException(503 if home else 409, f"Kein Zugangsticket: {exc}") from exc
     return JSONResponse(ticket)
 
 

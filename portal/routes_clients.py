@@ -8,15 +8,18 @@ import pwd
 import secrets
 import sqlite3
 import subprocess
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import quote
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+import applications as application_backups
 import copies
+import home_side
 
 from core import (
     HOME_ROOT, HOST_RE, USERNAME_RE, application_settings, client_already_deployed, db,
@@ -25,7 +28,8 @@ from core import (
 )
 from auth import audit, require_user, verify_csrf
 from routes_applications import client_applications
-from routes_copies import target_choices
+from routes_copies import back, target_choices
+from storage import StorageError
 from rendering import checker_results, policy_mail_summary, render
 from routes_dashboard import agent_script_digest, agent_state, backup_history, backup_volume
 from workers import client_schedule_state, policy_payload
@@ -122,13 +126,13 @@ def client_create(
         cursor = connection.execute(
             "INSERT INTO clients(slug,username,source_hostname,home_path,policy_id,"
             "agent_log_level,agent_log_local,agent_log_portal,"
-            "agent_log_traceback,agent_log_max_bytes,run_initial_backup,agent_config_updated_at,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "agent_log_traceback,agent_log_max_bytes,run_initial_backup,receiver,receiver_since,agent_config_updated_at,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 slug, username, source_hostname or None, str(home), policy_id,
                 agent_log_level, bool(agent_log_local),
                 bool(agent_log_portal), bool(agent_log_traceback), agent_log_max_kb * 1024,
-                bool(run_initial_backup), now_iso(), now_iso(),
+                bool(run_initial_backup), home_side.TRYING, now_iso(), now_iso(), now_iso(),
             ),
         )
         client_id = cursor.lastrowid
@@ -242,8 +246,96 @@ def client_detail(request: Request, client_id: int):
             "home_exists": Path(client["home_path"]).is_dir(),
             "copied_to": copied_to,
             "message": request.query_params.get("message", ""),
+            **foreign_access(client),
         },
     )
+
+
+def foreign_access(client: sqlite3.Row) -> dict[str, Any]:
+    """Name what somebody else left at the account of a server; it leads past everything RAVEN does."""
+    found: dict[str, Any] = {"foreign_keys": [], "foreign_traces": [], "foreign_problem": ""}
+    try:
+        found["foreign_traces"] = home_side.traces(client["username"])
+        found["foreign_keys"] = home_side.foreign_keys(client)
+    except (KeyError, FileNotFoundError):
+        pass
+    except (OSError, RuntimeError) as exc:
+        found["foreign_problem"] = str(exc)
+    return found
+
+
+@contextmanager
+def switching() -> Iterator[None]:
+    try:
+        with home_side.held(home_side.SWITCH_LOCK, 10):
+            yield
+    except StorageError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/clients/{client_id}/receiver")
+def client_receiver(request: Request, client_id: int, mode: str = Form(...), csrf_token: str = Form(...)):
+    """Move a server from its login with a shell to tickets, or back."""
+    user = require_user(request, admin=True)
+    verify_csrf(user, csrf_token)
+    if mode not in {"on", "off"}:
+        raise HTTPException(400, "Ungültige Auswahl")
+    with switching(), db() as connection:
+        client = connection.execute("SELECT * FROM clients WHERE id=?", (client_id,)).fetchone()
+        if not client:
+            raise HTTPException(404)
+        if mode == "off" and client["receiver"] != home_side.SHELL:
+            # Always, not only once it is gone for good: a change that was interrupted may have taken the key already.
+            try:
+                key = client["shell_key"] or home_side.shell_key(client["username"], client_id)
+                if not key:
+                    raise HTTPException(
+                        409, "RAVEN kennt den Schlüssel dieses Servers nicht; bitte den Agenten erneut ausliefern")
+                home_side.open_shell(client["username"], client_id, key)
+            except (KeyError, OSError, RuntimeError) as exc:
+                raise HTTPException(409, f"Der Schlüssel ließ sich nicht eintragen: {exc}") from exc
+        if (mode == "on") == (client["receiver"] == home_side.SHELL):
+            connection.execute(
+                "UPDATE clients SET receiver=?,receiver_since=? WHERE id=?",
+                (home_side.TRYING if mode == "on" else home_side.SHELL, now_iso(), client_id))
+    audit(request, "client.receiver", client["slug"], mode, user_id=user["id"])
+    return back(f"/clients/{client_id}?tab=settings", (
+        "Das nächste Backup kommt über den Empfänger. Ist es vollständig, entzieht RAVEN den dauerhaften Schlüssel"
+        if mode == "on" else "Der Server meldet sich wieder mit seinem dauerhaften Schlüssel an"))
+
+
+@router.post("/clients/{client_id}/foreign-keys")
+def client_foreign_keys(
+    request: Request, client_id: int, fingerprint: list[str] = Form(...), csrf_token: str = Form(...),
+):
+    """Remove the keys the page listed; one that came later stays until somebody has seen it."""
+    user = require_user(request, admin=True)
+    verify_csrf(user, csrf_token)
+    with db() as connection:
+        client = connection.execute("SELECT * FROM clients WHERE id=?", (client_id,)).fetchone()
+    if not client:
+        raise HTTPException(404)
+    try:
+        removed = home_side.remove_foreign_keys(client, fingerprint)
+    except (KeyError, OSError, RuntimeError) as exc:
+        raise HTTPException(409, f"Die Schlüssel ließen sich nicht entfernen: {exc}") from exc
+    # A public key is no secret, and this is the only way to put one back.
+    audit(request, "client.foreign_keys", client["slug"], " | ".join(removed), user_id=user["id"])
+    return back(f"/clients/{client_id}?tab=settings", f"{len(removed)} fremde Schlüssel entfernt")
+
+
+@router.post("/storage/receiver")
+def every_receiver(request: Request, csrf_token: str = Form(...)):
+    """Move all servers that still have a shell to tickets; each keeps its key until it has shown that it works."""
+    user = require_user(request, admin=True)
+    verify_csrf(user, csrf_token)
+    with db() as connection:
+        changed = connection.execute(
+            "UPDATE clients SET receiver='trying',receiver_since=? WHERE receiver='shell' AND active=1 "
+            "AND agent_token_hash IS NOT NULL", (now_iso(),)).rowcount
+    audit(request, "storage.receiver", "RAVEN-Server", f"{changed} Server", user_id=user["id"])
+    application_backups.APPLICATION_WAKEUP.set()
+    return back("/storage", f"{changed} Server kommen ab dem nächsten Backup über den Empfänger")
 
 
 @router.post("/clients/{client_id}/agent-config")

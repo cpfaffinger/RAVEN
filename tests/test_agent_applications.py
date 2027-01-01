@@ -115,7 +115,7 @@ class ApplicationAgentTestCase(AgentTestCase):
 class OrderTests(ApplicationAgentTestCase):
     def test_the_agent_says_that_it_knows_applications(self):
         self.run_main("--poll")
-        self.assertEqual(self.portal.bodies(POLL_URL)[0]["features"], ["applications"])
+        self.assertEqual(self.portal.bodies(POLL_URL)[0]["features"], ["applications", "receiver"])
 
     def test_only_the_named_database_is_dumped_and_the_server_state_stays(self):
         report = self.run_order(source("mariadb", "shop"))
@@ -268,7 +268,8 @@ class LocalCallTests(ApplicationAgentTestCase):
     def test_a_call_runs_the_backup_at_once(self):
         self.portal.answers[f"{APP_URL}/trigger"] = self.queued(application_run=order(source("mariadb", "shop")))
         self.assertEqual(self.call("--application", "Shop")[0], 0)
-        self.assertEqual(self.portal.bodies(f"{APP_URL}/trigger"), [{"application": "shop", "claim": True}])
+        self.assertEqual(self.portal.bodies(f"{APP_URL}/trigger"), [
+            {"application": "shop", "claim": True, "features": ["applications", "receiver"]}])
         self.assertEqual(self.portal.reports()[-1]["status"], "success")
         self.assertTrue(self.manifest())
 
