@@ -815,7 +815,8 @@ def init_db() -> None:
             -- The keys agents got to write one run to a storage target; RAVEN never has the private half.
             CREATE TABLE IF NOT EXISTS storage_tickets (
               id TEXT PRIMARY KEY,
-              target_id INTEGER NOT NULL REFERENCES storage_targets(id) ON DELETE CASCADE,
+              -- NULL: this host itself.
+              target_id INTEGER REFERENCES storage_targets(id) ON DELETE CASCADE,
               client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
               application_run_id INTEGER REFERENCES application_runs(id) ON DELETE SET NULL,
               kind TEXT NOT NULL, slug TEXT NOT NULL, run_id TEXT NOT NULL, path TEXT NOT NULL,
