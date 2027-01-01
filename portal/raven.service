@@ -5,8 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
-Group=root
+# No User=root: together with NoNewPrivileges, systemd would take the right to act as a backup account away.
+Environment=HOME=/root
 WorkingDirectory=/opt/raven
 Environment=BACKUP_PORTAL_CONFIG=/etc/backup-portal/config.toml
 ExecStart=/opt/raven/venv/bin/python /opt/raven/run.py

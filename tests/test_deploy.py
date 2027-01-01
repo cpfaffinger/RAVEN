@@ -87,6 +87,38 @@ wait_ready() {{ tries=$((tries + 1)); [ $tries -gt 1 ]; }}
             with contextlib.closing(sqlite3.connect(database)) as connection:
                 self.assertEqual(connection.execute("SELECT value FROM state").fetchall(), [("before",)])
 
+    def test_the_service_file_goes_along_both_ways(self):
+        script = INSTALLER.read_text(encoding="utf-8")
+        functions = "\n".join(
+            re.search(rf"^{name}\(\) \{{\n.*?^\}}$", script, re.MULTILINE | re.DOTALL).group(0) for name in ("install_tree", "snapshot"))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "raven.service").write_text("old", encoding="utf-8")
+            for place, folders in (("app", ("assets", "checker", "templates", "static")),
+                                   ("new", ("portal/assets", "portal/templates", "portal/static", "backupscript"))):
+                for name in folders:
+                    (root / place / name).mkdir(parents=True)
+            for name in ("app/app.py", "app/requirements.txt", "app/assets/bootstrap_agent.py", "app/assets/backup_job.py",
+                         "app/checker/backup_check.py", "new/portal/app.py", "new/portal/acme_dns_hook.py",
+                         "new/portal/acme_manager.py", "app/acme_dns_hook.py", "app/acme_manager.py", "new/portal/requirements.txt",
+                         "new/portal/assets/bootstrap_agent.py", "new/backupscript/backup_job.py", "new/backup_check.py"):
+                (root / name).write_text("", encoding="utf-8")
+            (root / "new/portal/raven.service").write_text("new", encoding="utf-8")
+            result = subprocess.run(["bash", "-c", f"""
+set -euo pipefail
+app={root}/app unit={root}/raven.service
+systemctl() {{ echo "systemctl $*"; }}
+chown() {{ :; }}
+install() {{ while [ "${{1#-}}" != "$1" ]; do shift 2; done; cp "$@"; }}
+{functions}
+snapshot {root}/former
+install_tree {root}/new; cat "$unit"; echo
+install_tree {root}/new; echo again
+install_tree {root}/former; cat "$unit"
+"""], capture_output=True, text=True)
+            self.assertEqual(result.stdout.splitlines(), [
+                "systemctl daemon-reload", "new", "again", "systemctl daemon-reload", "old"], result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

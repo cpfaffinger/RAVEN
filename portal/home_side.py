@@ -73,6 +73,8 @@ def ask(username: str, action: str, **order: Any) -> None:
                 capture_output=True, text=True, timeout=TIMEOUT, cwd="/", check=False,
                 env={"HOME": account.pw_dir, "PATH": "/usr/local/bin:/usr/bin:/bin", "LC_ALL": "C.UTF-8"}, **identity,
             )
+    except PermissionError as exc:
+        raise StorageError("Der Dienst darf nicht in das Konto des Servers wechseln; raven.service ist veraltet") from exc
     except subprocess.TimeoutExpired as exc:
         raise StorageError("Der RAVEN-Server hat das Zugangsticket nicht rechtzeitig bearbeitet") from exc
     tickets.understood(told.stdout)

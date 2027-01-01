@@ -12,6 +12,7 @@ build="$6"
 app=/opt/raven
 database=/var/lib/backup-portal/portal.db
 backups="$app/.deploy-backups"
+unit=/etc/systemd/system/raven.service
 keep=5
 
 die() { echo "deploy: $*" >&2; exit 1; }
@@ -84,6 +85,10 @@ install_tree() {
     fi
     rm -rf "$app/templates" "$app/static"
     cp -a "$source/portal/templates" "$source/portal/static" "$app/"
+    if [ -f "$source/portal/raven.service" ] && ! cmp -s "$source/portal/raven.service" "$unit"; then
+        install -o root -g root -m 0644 "$source/portal/raven.service" "$unit"
+        systemctl daemon-reload
+    fi
     chown -R root:root "$app/templates" "$app/static"
     chmod -R go= "$app/templates" "$app/static"
 }
@@ -96,6 +101,7 @@ snapshot() {
     cp -a "$app/assets/backup_job.py" "$target/backupscript/"
     cp -a "$app/checker/backup_check.py" "$target/"
     cp -a "$app/templates" "$app/static" "$target/portal/"
+    cp -a "$unit" "$target/portal/"
     if [ -f "$app/build.json" ]; then
         cp -a "$app/build.json" "$target/portal/"
     fi

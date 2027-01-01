@@ -1064,6 +1064,13 @@ class ReceiverTests(ServerTestCase):
     def runs_here(self):
         return sorted(path.name for path in self.home.iterdir() if path.name.isdigit())
 
+    def test_a_service_without_the_right_to_change_accounts_says_so(self):
+        with mock.patch.object(home_side.subprocess, "run", side_effect=PermissionError(1, "Operation not permitted")), \
+                self.assertRaisesRegex(storage.StorageError, "raven.service"):
+            home_side.ask("backup_web", "withdraw")
+        unit = (Path(portal_core.__file__).parent / "raven.service").read_text(encoding="utf-8")
+        self.assertFalse(re.search("^User=", unit, re.M), "systemd takes CAP_SETUID away with it")
+
     def test_a_server_needs_no_shell_any_more(self):
         command = self.backup()
         self.assertEqual(command["status"], "success", command["message"])
@@ -1552,6 +1559,10 @@ class ReceiverTests(ServerTestCase):
         self.add_client("zweiter", receiver="only")
         admin = self.session()
         self.assertIn("1 von 2 Servern nur über den Empfänger", admin.get("/storage").text)
+        with mock.patch.object(home_side, "ask", side_effect=storage.StorageError("geht nicht")):
+            self.assertIn("geht%20nicht", admin.submit("/storage/receiver").headers["location"])
+            self.assertEqual(admin.submit(f"/clients/{self.server_client.id}/receiver", mode="on").status_code, 409)
+        self.assertEqual(self.client_row()["receiver"], "shell")
         self.assertEqual(admin.submit("/storage/receiver").status_code, 303)
         self.assertEqual({row["slug"]: row["receiver"] for row in self.rows("SELECT * FROM clients")},
                          {"web": "trying", "zweiter": "only"})

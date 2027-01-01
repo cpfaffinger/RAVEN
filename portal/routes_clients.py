@@ -273,6 +273,15 @@ def switching() -> Iterator[None]:
         raise HTTPException(409, str(exc)) from exc
 
 
+def prove_receiver(client_id: int) -> None:
+    """Sign in with a ticket here before a server is asked to."""
+    with db() as connection:
+        client = connection.execute("SELECT username FROM clients WHERE id=?", (client_id,)).fetchone()
+    if not client:
+        raise HTTPException(404)
+    home_side.check(client["username"])
+
+
 @router.post("/clients/{client_id}/receiver")
 def client_receiver(request: Request, client_id: int, mode: str = Form(...), csrf_token: str = Form(...)):
     """Move a server from its login with a shell to tickets, or back."""
@@ -280,6 +289,11 @@ def client_receiver(request: Request, client_id: int, mode: str = Form(...), csr
     verify_csrf(user, csrf_token)
     if mode not in {"on", "off"}:
         raise HTTPException(400, "Ungültige Auswahl")
+    if mode == "on":
+        try:
+            prove_receiver(client_id)
+        except (KeyError, OSError, RuntimeError) as exc:
+            raise HTTPException(409, f"Der Empfänger nimmt für diesen Server noch nichts an: {exc}") from exc
     with switching(), db() as connection:
         client = connection.execute("SELECT * FROM clients WHERE id=?", (client_id,)).fetchone()
         if not client:
@@ -330,12 +344,23 @@ def every_receiver(request: Request, csrf_token: str = Form(...)):
     user = require_user(request, admin=True)
     verify_csrf(user, csrf_token)
     with db() as connection:
-        changed = connection.execute(
-            "UPDATE clients SET receiver='trying',receiver_since=? WHERE receiver='shell' AND active=1 "
-            "AND agent_token_hash IS NOT NULL", (now_iso(),)).rowcount
+        waiting = connection.execute(
+            "SELECT id,slug FROM clients WHERE receiver='shell' AND active=1 AND agent_token_hash IS NOT NULL ORDER BY slug"
+        ).fetchall()
+    changed, refused = 0, []
+    for client in waiting:
+        try:
+            prove_receiver(client["id"])
+        except (KeyError, OSError, RuntimeError) as exc:
+            refused.append(f"{client['slug']}: {exc}")
+            continue
+        with switching(), db() as connection:
+            changed += connection.execute(
+                "UPDATE clients SET receiver='trying',receiver_since=? WHERE id=? AND receiver='shell'", (now_iso(), client["id"])
+            ).rowcount
     audit(request, "storage.receiver", "RAVEN-Server", f"{changed} Server", user_id=user["id"])
     application_backups.APPLICATION_WAKEUP.set()
-    return back("/storage", f"{changed} Server kommen ab dem nächsten Backup über den Empfänger")
+    return back("/storage", "; ".join([f"{changed} Server kommen ab dem nächsten Backup über den Empfänger", *refused]))
 
 
 @router.post("/clients/{client_id}/agent-config")
