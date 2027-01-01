@@ -45,7 +45,7 @@ def page_tab(request: Request, keys: list[str]) -> str:
 templates.env.globals["page_tab"] = page_tab
 
 STATUS_LABELS = {
-    "active": "Aktiv", "api_error": "API-Fehler", "claimed": "Übernommen", "cleaned": "Aufgeräumt",
+    "active": "Aktiv", "stored": "Vollständig", "incomplete": "Unvollständig", "missing": "Fehlt", "deleting": "Wird gelöscht", "api_error": "API-Fehler", "claimed": "Übernommen", "cleaned": "Aufgeräumt",
     "cleanup_error": "Aufräumen fehlgeschlagen", "cleanup_required": "Aufräumen nötig",
     "creating_dns": "DNS-Eintrag wird angelegt", "error": "Fehler", "expired": "Abgelaufen",
     "failed": "Fehlgeschlagen", "failure": "Fehlgeschlagen", "heartbeat": "Lebenszeichen",
@@ -108,6 +108,7 @@ templates.env.globals["build"] = BUILD_INFO
 NAV_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("explorer", ("/explorer",)),
     ("policies", ("/policies",)),
+    ("applications", ("/applications",)),
     ("checker", ("/checker",)),
     ("mirrors", ("/mirrors",)),
     ("snapshots", ("/snapshots",)),

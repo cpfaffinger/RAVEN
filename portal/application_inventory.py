@@ -1,0 +1,577 @@
+"""The inventory of application backups: what exists where, moving it on and letting it expire.
+
+This host takes every backup first. If the application has a storage target,
+the finished backup is moved there, and only a copy whose files and sizes were
+compared lets the local one go. The inventory is a cache of what is really
+there: this host and every target are read again and again, so a backup that
+vanished, or one that was there before, shows up by itself.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import threading
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import applications
+
+from core import HOME_ROOT, LOG, db, format_size, now_iso, parsed_timestamp
+from storage import StorageAdapter, StorageError, StorageStopped, remove_folder, store_folder
+from storage_adapters import adapter_of, connect
+
+
+INCOMPLETE_HOURS = 48
+RUNS_KEPT = 1000
+HOUSEKEEPING_SECONDS = 3600
+# One reader at a time; the checker and the worker both refresh the local part.
+LOCAL_LOCK = threading.Lock()
+# Walking a folder holds one open file per level; nothing the agent writes comes near this.
+DEEPEST_FOLDER = 200
+
+STATE_LABELS = {
+    "stored": "Vollständig", "incomplete": "Unvollständig", "missing": "Nicht mehr vorhanden",
+    "deleting": "Wird gelöscht",
+}
+
+
+def readable(exc: BaseException) -> str:
+    """Return an error as text SQLite takes; a file name in it need not be valid UTF-8."""
+    return str(exc).encode("utf-8", "replace").decode("utf-8")[:500]
+
+
+def record(
+    connection: sqlite3.Connection, slug: str, run_id: str, target_id: int | None, state: str, *,
+    completed_at: str | None = None, size: int | None = None, files: int | None = None, note: str = "",
+) -> None:
+    """Enter what was seen of a backup; what is not known any more keeps its last value."""
+    connection.execute(
+        "INSERT INTO application_backups(slug,run_id,target_id,state,completed_at,size_bytes,file_count,first_seen_at,"
+        "seen_at,note) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(slug,run_id,COALESCE(target_id,0)) DO UPDATE SET "
+        "state=excluded.state,completed_at=COALESCE(excluded.completed_at,completed_at),"
+        "size_bytes=COALESCE(excluded.size_bytes,size_bytes),file_count=COALESCE(excluded.file_count,file_count),"
+        "seen_at=excluded.seen_at,note=excluded.note",
+        (slug, run_id, target_id, state, completed_at, size, files, now_iso(), now_iso(), note[:500]),
+    )
+
+
+def local_files(slug: str, run_id: str) -> dict[str, int]:
+    """List the regular files of a local backup with their sizes, never following a link."""
+    root = applications.application_directory(slug) / run_id
+    found: dict[str, int] = {}
+
+    def failed(exc: OSError) -> None:
+        raise exc
+
+    for directory, _folders, names, descriptor in os.fwalk(root, follow_symlinks=False, onerror=failed):
+        if os.path.relpath(directory, root).count("/") >= DEEPEST_FOLDER:
+            raise OSError(f"Backup {slug}/{run_id} ist tiefer verschachtelt als {DEEPEST_FOLDER} Ordner")
+        for name in names:
+            details = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            if applications.statlib.S_ISREG(details.st_mode):
+                found[os.path.relpath(os.path.join(directory, name), root)] = details.st_size
+    return found
+
+
+def index_local(slug: str) -> None:
+    """Bring the inventory of this host in line with its disk."""
+    with LOCAL_LOCK:
+        with db() as connection:
+            known = {row["run_id"]: row for row in connection.execute(
+                "SELECT * FROM application_backups WHERE slug=? AND target_id IS NULL", (slug,)
+            ).fetchall()}
+        present = applications.stored_runs(slug)
+        seen: list[tuple[str, dict[str, Any]]] = []
+        for run_id in present:
+            if run_id in known and known[run_id]["state"] == "deleting":
+                # Whatever is left of it, its deletion has begun and gets finished.
+                continue
+            marker = applications.read_marker(slug, run_id)
+            entry: dict[str, Any] = {"state": "stored" if marker else "incomplete"}
+            if marker:
+                entry["completed_at"] = datetime.fromtimestamp(marker["completed_at"], timezone.utc).isoformat()
+            before = known.get(run_id)
+            if not marker or not before or before["state"] != "stored" or before["size_bytes"] is None:
+                try:
+                    files = local_files(slug, run_id)
+                except FileNotFoundError:
+                    continue
+                entry.update(size=sum(files.values()), files=len(files))
+            seen.append((run_id, entry))
+        with db() as connection:
+            for run_id, entry in seen:
+                record(connection, slug, run_id, None, **entry)
+            # A local backup that is gone was moved or expired; there is nothing to show for it.
+            for run_id in set(known) - set(present):
+                connection.execute(
+                    "DELETE FROM application_backups WHERE slug=? AND run_id=? AND target_id IS NULL", (slug, run_id)
+                )
+
+
+def local_slugs() -> list[str]:
+    """Name every application with a folder on this host, removed ones included."""
+    try:
+        return sorted(
+            entry.name for entry in os.scandir(HOME_ROOT / applications.APPLICATION_STORE)
+            if applications.SLUG_RE.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)
+        )
+    except FileNotFoundError:
+        return []
+
+
+def marker_time(storage: StorageAdapter, slug: str, run_id: str) -> str | None:
+    """Read from a marker on a target when its backup was finished; None if it signs nothing off."""
+    try:
+        payload = json.loads(storage.read_file(f"{slug}/{run_id}/{applications.MARKER}"))
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or payload.get("status") != "ok" or payload.get("run_id") != run_id:
+        return None
+    finished = parsed_timestamp(payload.get("finished_at"))
+    return min(finished, datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat() if finished else None
+
+
+def load_target(target_id: int) -> sqlite3.Row | None:
+    with db() as connection:
+        return connection.execute("SELECT * FROM storage_targets WHERE id=?", (target_id,)).fetchone()
+
+
+def reindex_target(target: sqlite3.Row) -> bool:
+    """Read a target and bring its part of the inventory in line; return whether that worked.
+
+    An unreachable target changes nothing in the inventory: not seeing a backup
+    is only news if the target answered.
+    """
+    target_id = int(target["id"])
+    try:
+        with connect(target, applications.APPLICATION_STOP) as storage:
+            runs: dict[tuple[str, str], dict[str, int]] = {}
+            for path, size in storage.list_files().items():
+                slug, _, rest = path.partition("/")
+                run_id, _, name = rest.partition("/")
+                if name and applications.SLUG_RE.fullmatch(slug) and applications.RUN_RE.fullmatch(run_id):
+                    runs.setdefault((slug, run_id), {})[name] = size
+            with db() as connection:
+                known = {(row["slug"], row["run_id"]): row for row in connection.execute(
+                    "SELECT * FROM application_backups WHERE target_id=?", (target_id,)
+                ).fetchall()}
+            seen: list[tuple[str, str, dict[str, Any]]] = []
+            for (slug, run_id), files in runs.items():
+                before = known.get((slug, run_id))
+                if before and before["state"] == "deleting":
+                    continue
+                entry: dict[str, Any] = {"state": "stored", "size": sum(files.values()), "files": len(files)}
+                if applications.MARKER not in files:
+                    entry.update(state="incomplete", note="Abschlussmarkierung fehlt")
+                elif not before or not before["completed_at"]:
+                    entry["completed_at"] = marker_time(storage, slug, run_id)
+                    if not entry["completed_at"]:
+                        entry.update(state="incomplete", note="Abschlussmarkierung ist ungültig")
+                elif before["size_bytes"] is not None and (
+                    entry["files"] < before["file_count"] or entry["size"] < before["size_bytes"]
+                ):
+                    entry.update(
+                        state="incomplete", size=None, files=None,
+                        note=f"Nur noch {entry['files']} von {before['file_count']} Dateien, "
+                             f"{format_size(entry['size'])} von {format_size(before['size_bytes'])}",
+                    )
+                seen.append((slug, run_id, entry))
+    except StorageStopped:
+        return False
+    except Exception as exc:
+        LOG.warning("Speicherziel %s nicht indiziert: %s", target["name"], exc)
+        finish_index(target_id, "error", readable(exc))
+        return False
+    with db() as connection:
+        for slug, run_id, entry in seen:
+            record(connection, slug, run_id, target_id, **entry)
+        for (slug, run_id), before in known.items():
+            if (slug, run_id) in runs:
+                continue
+            if before["state"] == "deleting":
+                connection.execute("DELETE FROM application_backups WHERE id=?", (before["id"],))
+            else:
+                connection.execute(
+                    "UPDATE application_backups SET state='missing',note='Am Ziel nicht mehr gefunden' WHERE id=?",
+                    (before["id"],),
+                )
+    complete = sum(entry["state"] == "stored" for _slug, _run_id, entry in seen)
+    missing = sum(key not in runs and row["state"] != "deleting" for key, row in known.items())
+    finish_index(target_id, "ok", f"{complete} vollständige Backups"
+                 + (f", {len(seen) - complete} unvollständig" if len(seen) > complete else "")
+                 + (f", {missing} fehlen" if missing else ""))
+    return True
+
+
+def finish_index(target_id: int, status: str, message: str) -> None:
+    with db() as connection:
+        connection.execute(
+            "UPDATE storage_targets SET last_index_at=?,last_index_status=?,last_index_message=?,reindex_requested=0 "
+            "WHERE id=?",
+            (now_iso(), status, message[:500], target_id),
+        )
+
+
+def remove_local(slug: str, run_id: str) -> None:
+    descriptor = os.open(applications.application_directory(slug), applications.DIRECTORY_FLAGS)
+    try:
+        # The marker goes first: what an interrupted deletion leaves is no backup.
+        folder = os.open(run_id, applications.DIRECTORY_FLAGS, dir_fd=descriptor)
+        try:
+            os.unlink(applications.MARKER, dir_fd=folder)
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(folder)
+        # Through the descriptor: the account could swap a folder for a link.
+        shutil.rmtree(run_id, dir_fd=descriptor)
+    except FileNotFoundError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
+def seal(descriptor: int, prefix: str = "") -> dict[str, int]:
+    """Take a finished backup over from the account of its server and list its files with their sizes.
+
+    The copy to a target runs as root and opens the files by name. Until the
+    folders belong to root, the account could put a link to any file of this
+    host in their place. Each folder is taken over before it is read, so nothing
+    can be added behind the walk; a link that is already there ends it.
+    """
+    if prefix.count("/") > DEEPEST_FOLDER:
+        raise StorageError(f"Das Backup ist tiefer verschachtelt als {DEEPEST_FOLDER} Ordner")
+    os.fchown(descriptor, os.geteuid(), os.getegid())
+    os.fchmod(descriptor, 0o700)
+    found: dict[str, int] = {}
+    for name in os.listdir(descriptor):
+        details = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        if applications.statlib.S_ISDIR(details.st_mode):
+            folder = os.open(name, applications.DIRECTORY_FLAGS, dir_fd=descriptor)
+            try:
+                found.update(seal(folder, f"{prefix}{name}/"))
+            finally:
+                os.close(folder)
+        elif applications.statlib.S_ISREG(details.st_mode) and details.st_nlink == 1:
+            os.chown(name, os.geteuid(), os.getegid(), dir_fd=descriptor, follow_symlinks=False)
+            found[prefix + name] = details.st_size
+        else:
+            raise StorageError(f"Das Backup enthält einen Link oder eine Sonderdatei: {prefix}{name}")
+    return found
+
+
+def sealed_folder(slug: str, run_id: str) -> int:
+    """Open the folder of a run without following a link and return its descriptor."""
+    store = os.open(applications.application_directory(slug), applications.DIRECTORY_FLAGS)
+    try:
+        return os.open(run_id, applications.DIRECTORY_FLAGS, dir_fd=store)
+    finally:
+        os.close(store)
+
+
+def transfer(slug: str, run_id: str, target: sqlite3.Row) -> None:
+    """Move one finished backup to a target and delete the local one once the copy is proven."""
+    key = "slug=? AND run_id=? AND target_id IS NULL"
+    with db() as connection:
+        connection.execute(
+            f"UPDATE application_backups SET transfer_status='running',transfer_at=? WHERE {key}",
+            (now_iso(), slug, run_id),
+        )
+        row = connection.execute(f"SELECT * FROM application_backups WHERE {key}", (slug, run_id)).fetchone()
+    try:
+        folder = sealed_folder(slug, run_id)
+        try:
+            expected = seal(folder)
+            # By descriptor: the account still owns the parent and could swap the folder itself.
+            source = f"/proc/{os.getpid()}/fd/{folder}"
+            with connect(target, applications.APPLICATION_STOP) as storage:
+                arrived = store_folder(storage, source, f"{slug}/{run_id}", applications.MARKER, expected)
+        finally:
+            os.close(folder)
+        with db() as connection:
+            record(
+                connection, slug, run_id, int(target["id"]), "stored", completed_at=row["completed_at"],
+                size=sum(arrived.values()), files=len(arrived),
+            )
+            connection.execute(f"UPDATE application_backups SET state='deleting' WHERE {key}", (slug, run_id))
+        remove_local(slug, run_id)
+        with db() as connection:
+            connection.execute(f"DELETE FROM application_backups WHERE {key}", (slug, run_id))
+        LOG.info("Applikations-Backup %s/%s nach %s ausgelagert", slug, run_id, target["name"])
+    except Exception as exc:
+        stopped = isinstance(exc, StorageStopped)
+        if not stopped:
+            LOG.warning("Applikations-Backup %s/%s nicht ausgelagert: %s", slug, run_id, exc)
+        with db() as connection:
+            connection.execute(
+                f"UPDATE application_backups SET transfer_status=?,transfer_error=? WHERE {key}",
+                ("" if stopped else "failed", "" if stopped else readable(exc), slug, run_id),
+            )
+
+
+def move_finished(application: sqlite3.Row) -> None:
+    """Move every finished local backup of an application to its target."""
+    if not application["effective_target_id"]:
+        return
+    target = load_target(application["effective_target_id"])
+    with db() as connection:
+        waiting = [row["run_id"] for row in connection.execute(
+            "SELECT run_id FROM application_backups WHERE slug=? AND target_id IS NULL AND state='stored' ORDER BY run_id",
+            (application["slug"],),
+        ).fetchall()]
+    for run_id in waiting:
+        if applications.APPLICATION_STOP.is_set():
+            return
+        transfer(application["slug"], run_id, target)
+
+
+def expired_backups(application: sqlite3.Row, now: datetime) -> list[sqlite3.Row]:
+    """Return the complete backups of an application that outlived its retention, wherever they lie."""
+    with db() as connection:
+        rows = connection.execute(
+            "SELECT * FROM application_backups WHERE slug=? AND state='stored' ORDER BY run_id DESC",
+            (application["slug"],),
+        ).fetchall()
+    newest = sorted({row["run_id"] for row in rows}, reverse=True)
+    kept = set(newest[:max(1, int(application["effective_minimum_backups"]))])
+    cutoff = now - timedelta(days=int(application["effective_retention_days"]))
+    return [
+        row for row in rows
+        if row["run_id"] not in kept and row["completed_at"] and parsed_timestamp(row["completed_at"]) < cutoff
+    ]
+
+
+def apply_retention(application: sqlite3.Row, fresh: set[int], now: datetime | None = None) -> int:
+    """Delete what outlived the retention of an application and return how much that was.
+
+    The newest complete backups stay whatever their age. Before anything goes,
+    every target involved is read anew (``fresh`` names those that were): the
+    backups that are meant to stay have to exist.
+    """
+    if not application["cleanup_enabled"]:
+        return 0
+    now = now or datetime.now(timezone.utc)
+    slug = str(application["slug"])
+    expired = expired_backups(application, now)
+    if expired:
+        with db() as connection:
+            involved = {row["target_id"] for row in connection.execute(
+                "SELECT DISTINCT target_id FROM application_backups WHERE slug=? AND state='stored' "
+                "AND target_id IS NOT NULL", (slug,),
+            ).fetchall()}
+        for target_id in involved - fresh:
+            if not reindex_target(load_target(target_id)):
+                return 0
+            fresh.add(target_id)
+        expired = expired_backups(application, now)
+    with db() as connection:
+        # Left over from a deletion that was interrupted, and runs that never got finished.
+        expired += connection.execute(
+            "SELECT * FROM application_backups WHERE slug=? AND state='deleting'", (slug,)
+        ).fetchall()
+        if not applications.open_run(connection, application["id"]):
+            expired += connection.execute(
+                "SELECT * FROM application_backups WHERE slug=? AND state='incomplete' AND target_id IS NULL "
+                # One that was complete before is damaged, not unfinished; a person decides on it.
+                "AND completed_at IS NULL AND first_seen_at<?", (slug, (now - timedelta(hours=INCOMPLETE_HOURS)).isoformat()),
+            ).fetchall()
+        # A backup that vanished stays visible for as long as it should have existed.
+        connection.execute(
+            "DELETE FROM application_backups WHERE slug=? AND state='missing' AND completed_at<?",
+            (slug, (now - timedelta(days=int(application["effective_retention_days"]))).isoformat()),
+        )
+    for row in expired:
+        remove_backup(row)
+    if expired:
+        LOG.info("Applikation %s: %d abgelaufene Backups entfernt", slug, len(expired))
+    return len(expired)
+
+
+def remove_backup(row: sqlite3.Row) -> None:
+    with db() as connection:
+        connection.execute("UPDATE application_backups SET state='deleting' WHERE id=?", (row["id"],))
+    if row["target_id"] is None:
+        remove_local(row["slug"], row["run_id"])
+    else:
+        with connect(load_target(row["target_id"]), applications.APPLICATION_STOP) as storage:
+            remove_folder(storage, f"{row['slug']}/{row['run_id']}", applications.MARKER)
+    with db() as connection:
+        connection.execute("DELETE FROM application_backups WHERE id=?", (row["id"],))
+
+
+def reindex_due(target: sqlite3.Row) -> bool:
+    last = parsed_timestamp(target["last_index_at"])
+    if target["reindex_requested"] or not last:
+        return True
+    # A target that did not answer is asked again every hour.
+    hours = target["reindex_hours"] if target["last_index_status"] == "ok" else 1
+    return datetime.now(timezone.utc) - last >= timedelta(hours=hours, minutes=-5)
+
+
+def usable(target: sqlite3.Row) -> bool:
+    """Tell whether everything is there to talk to a target."""
+    try:
+        return not adapter_of(target).pinned or bool(str(target["pin"]).strip())
+    except StorageError:
+        return False
+
+
+def index_all() -> dict[str, str]:
+    """Refresh the inventory of this host and name the applications whose folder could not be read.
+
+    Each folder belongs to a server; one that is broken must not hide the others.
+    """
+    failed: dict[str, str] = {}
+    for slug in local_slugs():
+        try:
+            index_local(slug)
+        except Exception as exc:
+            LOG.warning("Applikations-Backups von %s nicht lesbar: %s", slug, exc)
+            failed[slug] = readable(exc)
+    return failed
+
+
+def finish_deletions() -> None:
+    """Complete local deletions that were interrupted, also of applications that are gone by now."""
+    with db() as connection:
+        rows = connection.execute(
+            "SELECT * FROM application_backups WHERE state='deleting' AND target_id IS NULL"
+        ).fetchall()
+    for row in rows:
+        try:
+            remove_backup(row)
+        except OSError as exc:
+            LOG.warning("Applikations-Backup %s/%s nicht gelöscht: %s", row["slug"], row["run_id"], exc)
+
+
+def current(application_id: int) -> sqlite3.Row | None:
+    """Load an application anew: a transfer takes hours, and its settings may have changed meanwhile."""
+    with db() as connection:
+        return applications.load_application(connection, application_id)
+
+
+def housekeeping() -> None:
+    """Refresh the inventory, move finished backups on and apply every retention."""
+    index_all()
+    finish_deletions()
+    with db() as connection:
+        ids = [row["id"] for row in connection.execute("SELECT id FROM applications ORDER BY id").fetchall()]
+        targets = connection.execute("SELECT * FROM storage_targets ORDER BY id").fetchall()
+        connection.execute(
+            "DELETE FROM application_runs WHERE status IN ('success','failure') AND id NOT IN ("
+            "SELECT id FROM (SELECT id,ROW_NUMBER() OVER (PARTITION BY application_id ORDER BY id DESC) AS n "
+            "FROM application_runs) WHERE n<=?)",
+            (RUNS_KEPT,),
+        )
+    for application_id in ids:
+        try:
+            if application := current(application_id):
+                move_finished(application)
+        except Exception:
+            LOG.exception("Auslagerung der Applikation %s fehlgeschlagen", application_id)
+        if applications.APPLICATION_STOP.is_set():
+            return
+    fresh: set[int] = set()
+    for target in targets:
+        if usable(target) and reindex_due(target) and reindex_target(target):
+            fresh.add(int(target["id"]))
+        if applications.APPLICATION_STOP.is_set():
+            return
+    for application_id in ids:
+        application = current(application_id)
+        if not application:
+            continue
+        error = ""
+        try:
+            apply_retention(application, fresh)
+        except StorageStopped:
+            return
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {readable(exc)}"[:500]
+            LOG.exception("Aufbewahrung der Applikation %s fehlgeschlagen", application["slug"])
+        with db() as connection:
+            connection.execute("UPDATE applications SET storage_error=? WHERE id=?", (error, application["id"]))
+
+
+def reset_interrupted() -> None:
+    """Forget transfers the last process did not finish; the worker starts them again."""
+    with db() as connection:
+        connection.execute("UPDATE application_backups SET transfer_status='' WHERE transfer_status='running'")
+
+
+def application_loop() -> None:
+    while not applications.APPLICATION_STOP.is_set():
+        try:
+            housekeeping()
+        except Exception:
+            LOG.exception("Applikations-Worker fehlgeschlagen")
+        applications.APPLICATION_WAKEUP.wait(HOUSEKEEPING_SECONDS)
+        applications.APPLICATION_WAKEUP.clear()
+
+
+def inventory(connection: sqlite3.Connection, where: str, *params: Any) -> list[dict[str, Any]]:
+    """Return inventory entries, newest first, with the name of the place each lies at."""
+    return [
+        {**dict(row), "place": row["target_name"] or "RAVEN-Server", "state_label": STATE_LABELS[row["state"]]}
+        for row in connection.execute(
+            "SELECT b.*,t.name AS target_name,a.id AS application_id,a.name AS application_name "
+            "FROM application_backups b LEFT JOIN storage_targets t ON t.id=b.target_id "
+            f"LEFT JOIN applications a ON a.slug=b.slug WHERE {where} ORDER BY b.run_id DESC,b.target_id", params,
+        ).fetchall()
+    ]
+
+
+def checker_application_states() -> dict[str, Any]:
+    """Return the scheduled applications so a missing backup alarms like a stale server backup.
+
+    The age comes from the inventory, not from what was reported: a backup that
+    is no longer there counts as missing. Whatever goes wrong here becomes a
+    result of its own; the servers are checked in any case.
+    """
+    try:
+        return application_states(index_all())
+    except Exception as exc:
+        LOG.exception("Stand der Applikations-Backups nicht ermittelt")
+        return {"targets": [], "applications": [{
+            "name": "INVENTAR", "server": "RAVEN", "max_age_hours": 24, "last_success_at": None, "since": now_iso(),
+            "index_error": readable(exc)[:300],
+        }]}
+
+
+def application_states(unreadable: dict[str, str]) -> dict[str, Any]:
+    with db() as connection:
+        rows = connection.execute(
+            applications.APPLICATION_QUERY
+            + "WHERE a.active=1 AND c.active=1 AND p.schedule_mode<>'manual' ORDER BY a.slug"
+        ).fetchall()
+        states = []
+        for row in rows:
+            last = connection.execute(
+                "SELECT status,message FROM application_runs WHERE application_id=? AND status IN ('success','failure') "
+                "ORDER BY id DESC LIMIT 1", (row["id"],),
+            ).fetchone()
+            newest = connection.execute(
+                "SELECT MAX(completed_at) FROM application_backups WHERE slug=? AND state='stored'", (row["slug"],)
+            ).fetchone()[0]
+            stuck = connection.execute(
+                "SELECT transfer_error FROM application_backups WHERE slug=? AND target_id IS NULL "
+                "AND transfer_error<>'' ORDER BY run_id DESC LIMIT 1", (row["slug"],),
+            ).fetchone() if row["effective_target_id"] else None
+            states.append({
+                "name": row["slug"], "server": row["client_slug"],
+                "max_age_hours": applications.maximum_age_hours(row), "last_success_at": newest,
+                "since": max(str(row["schedule_since"]), str(row["policy_since"])),
+                "last_status": last["status"] if last else None,
+                "last_message": str(last["message"] or "")[:300] if last else None,
+                "index_error": unreadable.get(row["slug"], "")[:300],
+                "transfer_error": str(stuck["transfer_error"])[:300] if stuck else None,
+            })
+        targets = [
+            {"name": row["name"], "status": row["last_index_status"], "message": row["last_index_message"][:300],
+             "last_index_at": row["last_index_at"]}
+            for row in connection.execute("SELECT * FROM storage_targets WHERE last_index_status<>'' ORDER BY name")
+        ]
+    return {"applications": states, "targets": targets}

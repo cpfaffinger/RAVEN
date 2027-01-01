@@ -1,0 +1,305 @@
+"""Storage adapters that leave the protocol to rclone: SFTP and S3.
+
+rclone speaks SFTP without needing a shell on the other side and S3 with
+multipart uploads, and compares checksums wherever the target offers them. It
+gets the connection through its environment, so no secret shows up in a command
+line or lies in a file.
+
+Another protocol rclone knows, such as WebDAV, is a subclass of RcloneAdapter
+with its fields and the rclone options they translate to.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import tempfile
+import time
+from typing import Any
+
+import mirror as mirror_module
+
+from storage import Field, StorageAdapter, StorageError, StorageStopped
+
+
+RCLONE = "/usr/bin/rclone"
+REMOTE = "raven"
+NOT_FOUND_CODES = {3, 4}
+LOG_TIME_RE = re.compile(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d ")
+QUICK_TIMEOUT = 90
+LISTING_TIMEOUT = 3600
+TRANSFER_TIMEOUT = 24 * 3600
+FLAGS = (
+    "--retries=3", "--low-level-retries=5", "--contimeout=30s", "--timeout=5m", "--stats=0", "--log-level=NOTICE",
+    # The portal runs on a small host; backups are few large files.
+    "--transfers=2", "--checkers=4", "--buffer-size=4M",
+)
+BASE_ENVIRONMENT = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "C.UTF-8", "RCLONE_CONFIG": "/dev/null"}
+MISSING_RCLONE = "rclone ist auf dem Portalserver nicht installiert"
+
+PATH_RE = re.compile(r"^/?[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,63}$")
+BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
+ENDPOINT_RE = re.compile(r"^https?://[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?$")
+REGION_RE = re.compile(r"^[a-z0-9-]{0,40}$")
+
+
+def validated_path(value: str) -> str:
+    path = value.rstrip("/")
+    if not PATH_RE.fullmatch(path) or any(part in {".", ".."} for part in path.split("/")):
+        raise ValueError("Der Zielpfad darf nur Buchstaben, Ziffern, Punkt, _ und - enthalten, zum Beispiel /srv/raven")
+    return path
+
+
+def obscured(password: str) -> str:
+    """Bring a password into the form rclone expects; it is encoding, not protection."""
+    try:
+        process = subprocess.run(
+            [RCLONE, "obscure", "-"], input=password, capture_output=True, text=True, timeout=30, check=False,
+            env=BASE_ENVIRONMENT,
+        )
+    except FileNotFoundError as exc:
+        raise StorageError(MISSING_RCLONE) from exc
+    if process.returncode != 0 or not process.stdout.strip():
+        raise StorageError("Das Passwort konnte nicht an rclone übergeben werden")
+    return process.stdout.strip()
+
+
+class RcloneAdapter(StorageAdapter):
+    """Everything about rclone that does not depend on the protocol."""
+
+    def __enter__(self) -> "RcloneAdapter":
+        self.environment = {
+            **BASE_ENVIRONMENT,
+            **{f"RCLONE_CONFIG_{REMOTE.upper()}_{name}": value for name, value in self.options().items() if value},
+        }
+        return self
+
+    def __exit__(self, *_details: object) -> None:
+        self.environment = {}
+
+    def options(self) -> dict[str, str]:
+        """Return the options of the rclone remote, TYPE included."""
+        raise NotImplementedError
+
+    def base(self) -> str:
+        """Return the folder everything lies in, as rclone names it."""
+        raise NotImplementedError
+
+    def remote(self, path: str) -> str:
+        return f"{REMOTE}:" + "/".join(part for part in (self.base(), path) if part)
+
+    def run(
+        self, *arguments: str, timeout: int = QUICK_TIMEOUT, stdin: str | None = None, missing_ok: bool = False,
+    ) -> str:
+        command = [RCLONE, *arguments, *FLAGS]
+        if self.bandwidth_mbytes:
+            command.append(f"--bwlimit={int(self.bandwidth_mbytes)}M")
+        # Files instead of pipes: a listing can outgrow a pipe while nobody reads it.
+        with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+            source.write((stdin or "").encode("utf-8"))
+            source.seek(0)
+            try:
+                process = subprocess.Popen(
+                    command, stdin=source, stdout=output, stderr=errors, env=self.environment, cwd="/",
+                )
+            except FileNotFoundError as exc:
+                raise StorageError(MISSING_RCLONE) from exc
+            try:
+                code = self.wait(process, timeout)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+            output.seek(0)
+            errors.seek(0)
+            text = output.read().decode("utf-8", "replace")
+            detail = errors.read()[-4000:].decode("utf-8", "replace")
+        if code == 0 or (missing_ok and code in NOT_FOUND_CODES):
+            return text if code == 0 else ""
+        # rclone starts each line with the time, which the inventory keeps itself.
+        lines = [LOG_TIME_RE.sub("", line).strip() for line in detail.splitlines() if line.strip()]
+        raise StorageError((lines[-1] if lines else f"rclone endete mit Status {code}")[:500])
+
+    def wait(self, process: Any, timeout: int) -> int:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                return process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+            if self.stop is not None and self.stop.is_set():
+                raise StorageStopped("Das Portal wurde während der Übertragung beendet")
+            if time.monotonic() > deadline:
+                raise StorageError(f"Keine Antwort innerhalb von {timeout} Sekunden")
+
+    def list_files(self, path: str = "") -> dict[str, int]:
+        text = self.run(
+            "lsjson", "--recursive", "--files-only", "--no-modtime", "--no-mimetype", self.remote(path),
+            timeout=LISTING_TIMEOUT, missing_ok=True,
+        )
+        try:
+            return {str(entry["Path"]): int(entry["Size"]) for entry in json.loads(text or "[]")}
+        except (ValueError, KeyError, TypeError) as exc:
+            raise StorageError("Die Auflistung des Ziels ist nicht lesbar") from exc
+
+    def read_file(self, path: str) -> str:
+        return self.run("cat", self.remote(path))
+
+    def write_file(self, path: str, content: str) -> None:
+        self.run("rcat", self.remote(path), stdin=content)
+
+    def upload_file(self, source: str, path: str) -> None:
+        self.run("copyto", "--checksum", source, self.remote(path), timeout=TRANSFER_TIMEOUT)
+
+    def upload_folder(self, source: str, path: str, exclude: str) -> None:
+        self.run("copy", "--checksum", f"--exclude=/{exclude}", source, self.remote(path), timeout=TRANSFER_TIMEOUT)
+
+    def delete_file(self, path: str) -> None:
+        self.run("deletefile", self.remote(path), missing_ok=True)
+
+    def delete_folder(self, path: str) -> None:
+        if not path.strip("/"):
+            raise StorageError("Der Ordner des Ziels selbst wird nicht gelöscht")
+        self.run("purge", self.remote(path), timeout=LISTING_TIMEOUT, missing_ok=True)
+
+
+class SftpAdapter(RcloneAdapter):
+    key = "sftp"
+    title = "SFTP über SSH"
+    help = "Jeder Server mit SSH-Zugang und SFTP. Eine Shell ist nicht nötig; mit Shell werden zusätzlich Prüfsummen verglichen. Der Ordner sollte nur diesem Konto offenstehen (chmod 700), denn die Rechte der Dateien vergibt der Zielserver."
+    pinned = True
+    fields = (
+        Field("host", "Hostname", placeholder="storage.example.com"),
+        Field("port", "SSH-Port", default="22"),
+        Field("username", "Benutzer", placeholder="raven"),
+        Field("path", "Zielordner", "Absolut oder relativ zum Startordner des Benutzers", placeholder="/srv/raven-apps"),
+        Field("login", "Anmeldung", default="key", choices=(("key", "Privater Schlüssel"), ("password", "Passwort"))),
+        Field("private_key", "Privater SSH-Schlüssel", "OpenSSH-Format, ohne Passphrase", secret=True, required=False,
+              multiline=True, placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"),
+        Field("password", "Passwort", "Nur bei Anmeldung mit Passwort", secret=True, required=False),
+    )
+
+    @classmethod
+    def validated(cls, values: dict[str, str]) -> dict[str, str]:
+        host = values["host"].lower()
+        if not mirror_module.HOST_PATTERN.fullmatch(host):
+            raise ValueError("Hostname ist ungültig")
+        if not values["port"].isascii() or not values["port"].isdigit() or not 1 <= int(values["port"]) <= 65535:
+            raise ValueError("SSH-Port ist ungültig")
+        if not USERNAME_RE.fullmatch(values["username"]):
+            raise ValueError("Benutzername ist ungültig")
+        result = {
+            "host": host, "port": str(int(values["port"])), "username": values["username"],
+            "path": validated_path(values["path"]), "login": values["login"],
+        }
+        # Only the secret in use is kept.
+        if values["login"] == "key":
+            if not values["private_key"]:
+                raise ValueError("Der private Schlüssel fehlt")
+            result["private_key"] = mirror_module.normalized_private_key(values["private_key"])
+        else:
+            if not values["password"]:
+                raise ValueError("Das Passwort fehlt")
+            result["password"] = values["password"]
+        return result
+
+    @classmethod
+    def address(cls, values: dict[str, str]) -> str:
+        port = f":{values['port']}" if values["port"] != "22" else ""
+        return f"{values['username']}@{values['host']}{port}:{values['path']}"
+
+    @classmethod
+    def pin_subject(cls, values: dict[str, str]) -> tuple[str, ...]:
+        return values["host"], values["port"]
+
+    @classmethod
+    def fetch_pin(cls, values: dict[str, str]) -> str:
+        process = subprocess.run(
+            ["/usr/bin/ssh-keyscan", "-T", "15", "-p", values["port"], "-t", "ed25519,rsa,ecdsa", values["host"]],
+            capture_output=True, text=True, errors="replace", timeout=45, check=False,
+        )
+        try:
+            return mirror_module.normalized_host_key(process.stdout, values["host"], int(values["port"]))
+        except ValueError as exc:
+            raise StorageError(f"Hostschlüssel konnte nicht gelesen werden: {(process.stderr or str(exc)).strip()[-300:]}") from exc
+
+    def __enter__(self) -> "SftpAdapter":
+        if not self.pin.strip():
+            raise StorageError("Für dieses Ziel ist noch kein Hostschlüssel hinterlegt")
+        self.known_hosts = tempfile.NamedTemporaryFile("w", prefix="raven-known-hosts-", encoding="utf-8")
+        self.known_hosts.write(self.pin.strip() + "\n")
+        self.known_hosts.flush()
+        try:
+            super().__enter__()
+        except BaseException:
+            self.known_hosts.close()
+            raise
+        return self
+
+    def __exit__(self, *details: object) -> None:
+        super().__exit__(*details)
+        self.known_hosts.close()
+
+    def options(self) -> dict[str, str]:
+        login = (
+            {"KEY_PEM": self.values["private_key"].strip().replace("\n", "\\n")} if self.values["login"] == "key"
+            else {"PASS": obscured(self.values["password"])}
+        )
+        return {
+            "TYPE": "sftp", "HOST": self.values["host"], "PORT": self.values["port"], "USER": self.values["username"],
+            "KNOWN_HOSTS_FILE": self.known_hosts.name, **login,
+            # Some servers refuse it, and the time of a copy says nothing here.
+            "SET_MODTIME": "false",
+        }
+
+    def base(self) -> str:
+        return self.values["path"]
+
+
+class S3Adapter(RcloneAdapter):
+    key = "s3"
+    title = "S3-Bucket"
+    help = "AWS S3 und alles, was dieselbe Schnittstelle spricht, etwa Hetzner, Contabo, Wasabi, Backblaze oder MinIO. Der Bucket muss bereits bestehen."
+    fields = (
+        Field("endpoint", "Endpunkt", "Leer für AWS", required=False, placeholder="https://fsn1.your-objectstorage.com"),
+        Field("region", "Region", "Bei AWS nötig, sonst meist leer", required=False, placeholder="eu-central-1"),
+        Field("bucket", "Bucket", placeholder="raven-apps"),
+        Field("path", "Ordner im Bucket", "Leer für die oberste Ebene", required=False, placeholder="raven"),
+        Field("access_key_id", "Access Key"),
+        Field("secret_access_key", "Secret Key", secret=True),
+    )
+
+    @classmethod
+    def validated(cls, values: dict[str, str]) -> dict[str, str]:
+        endpoint, region = values["endpoint"].rstrip("/"), values["region"].lower()
+        path = values["path"].strip("/")
+        if endpoint and not ENDPOINT_RE.fullmatch(endpoint):
+            raise ValueError("Der Endpunkt muss eine Adresse wie https://s3.example.com sein; leer steht für AWS")
+        if not REGION_RE.fullmatch(region) or (not endpoint and not region):
+            raise ValueError("Region fehlt oder ist ungültig")
+        if not BUCKET_RE.fullmatch(values["bucket"]):
+            raise ValueError("Der Name des Buckets ist ungültig")
+        return {
+            "endpoint": endpoint, "region": region, "bucket": values["bucket"],
+            "path": validated_path(path) if path else "",
+            "access_key_id": values["access_key_id"], "secret_access_key": values["secret_access_key"],
+        }
+
+    @classmethod
+    def address(cls, values: dict[str, str]) -> str:
+        place = "/".join(part for part in (values["bucket"], values["path"]) if part)
+        return f"s3://{place}" + (f" ({values['endpoint']})" if values["endpoint"] else "")
+
+    def options(self) -> dict[str, str]:
+        return {
+            "TYPE": "s3", "PROVIDER": "Other" if self.values["endpoint"] else "AWS",
+            "ACCESS_KEY_ID": self.values["access_key_id"], "SECRET_ACCESS_KEY": self.values["secret_access_key"],
+            "ENDPOINT": self.values["endpoint"], "REGION": self.values["region"],
+            # A key limited to its bucket may neither ask for it nor create it.
+            "NO_CHECK_BUCKET": "true", "CHUNK_SIZE": "16M",
+        }
+
+    def base(self) -> str:
+        return "/".join(part for part in (self.values["bucket"], self.values["path"]) if part)

@@ -22,6 +22,7 @@ from core import (
     open_ssh_directory, system_account_exists, token_hash,
 )
 from auth import audit, require_user, verify_csrf
+from routes_applications import client_applications
 from rendering import checker_results, policy_mail_summary, render
 from routes_dashboard import agent_script_digest, agent_state, backup_history, backup_volume
 from workers import client_schedule_state, policy_payload
@@ -174,6 +175,7 @@ def client_detail(request: Request, client_id: int):
             raise HTTPException(404)
         schedule_state = client_schedule_state(connection, client)
         history = backup_history(connection, client_id)[client_id]
+        applications = client_applications(connection, client_id)
     result = checker_results().get(client["username"], {}).get("result", {})
     try:
         agent_payload = json.loads(client["last_payload"] or "{}")
@@ -209,6 +211,7 @@ def client_detail(request: Request, client_id: int):
             "backup_running": backup_running,
             "policy": dict(policy) if policy else None,
             "policy_paths": policy_paths,
+            "applications": applications,
             "policy_mail_summary": policy_mail_summary(policy) if policy else "unbekannt",
             "retention_summary": (
                 f"{int(policy['retention_days'])} Tage; mindestens {int(policy['minimum_snapshots_to_keep'])} Stände"

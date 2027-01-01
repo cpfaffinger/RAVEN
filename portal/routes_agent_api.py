@@ -15,6 +15,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+import applications
+
 from core import (
     CONFIG, HOST_RE, LOG, PUBLIC_KEY_RE, agent_script_asset, application_settings,
     client_already_deployed, db, install_authorized_key, json_object, now_iso, now_ts, parsed_timestamp,
@@ -231,6 +233,9 @@ async def agent_poll(request: Request):
         # The agent polls only while it holds its run lock, so nothing of this
         # host can still be running when a poll arrives.
         close_dead_run(connection, client["id"], "Agent hat den Lauf ohne Abschlussmeldung beendet")
+        applications.close_dead_runs(
+            connection, client["id"], "Agent hat den Lauf ohne Abschlussmeldung beendet"
+        )
         connection.execute(
             "UPDATE backup_commands SET status='queued',claimed_at=NULL,message='Claim timeout; erneut freigegeben' "
             "WHERE client_id=? AND status='claimed' AND claimed_at<?",
@@ -249,6 +254,12 @@ async def agent_poll(request: Request):
                 "UPDATE backup_commands SET status='claimed',claimed_at=? WHERE id=? AND status='queued'",
                 (now_iso(), command["id"]),
             )
+        # The server backup goes first; an application only gets a poll that has none.
+        # An agent that does not know applications would lose the order.
+        features = data.get("features")
+        application_run = None
+        if not command and isinstance(features, list) and applications.AGENT_FEATURE in features:
+            application_run = applications.claim_run(connection, client["id"])
         client = connection.execute("SELECT * FROM clients WHERE id=?", (client["id"],)).fetchone()
         schedule_state = client_schedule_state(connection, client)
     # The schedule travels with every poll so a policy change reaches the agent
@@ -268,6 +279,8 @@ async def agent_poll(request: Request):
             "requested_at": command["requested_at"],
             "policy": json.loads(command["policy_snapshot"]) if command["policy_snapshot"] else None,
         })
+    if application_run:
+        response["application_run"] = application_run
     script_update = agent_script_update(reported_script_sha256)
     if script_update:
         response["script_update"] = script_update
@@ -442,3 +455,140 @@ async def agent_log_upload(request: Request):
             ),
         )
     return JSONResponse({"status": "stored"})
+
+
+def own_application(connection: sqlite3.Connection, client: sqlite3.Row, data: dict[str, Any]) -> sqlite3.Row:
+    """Return the application an agent names; one of another server does not exist for it."""
+    application = applications.load_application(connection, str(data.get("application", "")).strip().lower())
+    if not application or application["client_id"] != client["id"]:
+        raise HTTPException(404, "Application not found on this server")
+    return application
+
+
+@router.post("/api/agent/applications")
+async def agent_application_list(request: Request):
+    """Name the applications of the asking server, for a call on the server itself."""
+    client = authenticated_agent(request)
+    with db() as connection:
+        rows = connection.execute(
+            applications.APPLICATION_QUERY + "WHERE a.client_id=? ORDER BY a.slug", (client["id"],)
+        ).fetchall()
+        listed = [{
+            "slug": row["slug"], "name": row["name"], "active": bool(row["active"]),
+            "schedule": applications.describe_schedule(row),
+            "sources": [
+                {"kind": item["kind"], "container": item["container"], "value": item["value"]}
+                for item in applications.load_sources(connection, row["id"])
+            ],
+            "last_success_at": connection.execute(
+                "SELECT MAX(finished_at) FROM application_runs WHERE application_id=? AND status='success'", (row["id"],)
+            ).fetchone()[0],
+        } for row in rows]
+    return JSONResponse({"applications": listed})
+
+
+@router.post("/api/agent/applications/trigger")
+async def agent_application_trigger(request: Request):
+    """Order a backup from the server itself and hand it out at once if nothing stands in its way.
+
+    ``claim`` says that the agent holds its run lock, so nothing of this host
+    runs. Otherwise, or with a server backup due, the order stays in the queue
+    and the agent's next free poll takes it.
+    """
+    client = authenticated_agent(request)
+    data = await agent_json(request)
+    claim = data.get("claim") is True
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        application = own_application(connection, client, data)
+        if claim:
+            message = "Agent hat den Lauf ohne Abschlussmeldung beendet"
+            close_dead_run(connection, client["id"], message)
+            applications.close_dead_runs(connection, client["id"], message)
+            # A poll that was handed this order has ended without starting it.
+            connection.execute(
+                "UPDATE application_runs SET status='queued',claimed_at=NULL WHERE client_id=? AND status='claimed'",
+                (client["id"],),
+            )
+        try:
+            run_id, _created = applications.request_run(connection, application, "local", via=str(client["slug"]))
+        except applications.ApplicationError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        order = applications.claim_run(connection, client["id"], application["id"]) if claim else None
+        run = connection.execute("SELECT * FROM application_runs WHERE id=?", (run_id,)).fetchone()
+        waiting = applications.server_backup_waiting(connection, client["id"])
+    audit(request, "application.trigger", str(application["slug"]), f"run={run_id} via=server:{client['slug']}")
+    return JSONResponse({
+        "run": applications.public_run(run), "application_run": order, "server_backup_waiting": waiting,
+    })
+
+
+@router.post("/api/agent/applications/runs/{run_id}/query")
+async def agent_application_query(request: Request, run_id: int):
+    """Tell a waiting call on the server how its order is doing."""
+    client = authenticated_agent(request)
+    with db() as connection:
+        run = connection.execute(
+            "SELECT * FROM application_runs WHERE id=? AND client_id=?", (run_id, client["id"])
+        ).fetchone()
+    if not run:
+        raise HTTPException(404, "Run not found")
+    return JSONResponse({"run": applications.public_run(run)})
+
+
+@router.post("/api/agent/applications/runs/{run_id}")
+async def agent_application_state(request: Request, run_id: int):
+    """Take the progress and the outcome of an application backup.
+
+    Kept apart from /api/agent/status on purpose: that one marks the server
+    itself as backed up.
+    """
+    client = authenticated_agent(request)
+    data = await agent_json(request)
+    status = str(data.get("status", ""))
+    if status not in {"running", "success", "failure"}:
+        raise HTTPException(400, "Invalid run status")
+    backup_id = str(data.get("run_id") or "") or None
+    if backup_id and not applications.RUN_RE.fullmatch(backup_id):
+        raise HTTPException(400, "Invalid run id")
+    if status == "success" and not backup_id:
+        raise HTTPException(400, "A successful run needs its id")
+    log_text = redact_agent_log(str(data.get("log_text", "")))
+    if len(log_text.encode("utf-8", "replace")) > 524_288:
+        raise HTTPException(413, "Agent log too large")
+    report = data.get("report", {})
+    report_json = json.dumps(report if isinstance(report, dict) else {}, ensure_ascii=False)
+    if len(report_json.encode("utf-8", "replace")) > 300_000:
+        raise HTTPException(413, "Agent report too large")
+    phase = str(data.get("phase") or "")[:64] or None
+    message = str(data.get("message") or "")[:2000] or None
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        run = connection.execute(
+            "SELECT * FROM application_runs WHERE id=? AND client_id=?", (run_id, client["id"])
+        ).fetchone()
+        if not run:
+            raise HTTPException(404, "Run not found")
+        if status == "running":
+            if run["status"] not in applications.OPEN_STATES:
+                raise HTTPException(409, "Run has already ended")
+            connection.execute(
+                "UPDATE application_runs SET status='running',started_at=COALESCE(started_at,?),"
+                "run_id=COALESCE(?,run_id),phase=?,message=? WHERE id=?",
+                (now_iso(), backup_id, phase, message, run_id),
+            )
+        else:
+            connection.execute(
+                "UPDATE application_runs SET status=?,started_at=COALESCE(started_at,?),finished_at=?,"
+                "run_id=COALESCE(?,run_id),phase=?,message=?,duration_seconds=?,size_bytes=?,log_text=?,"
+                "log_truncated=?,report_json=? WHERE id=?",
+                (
+                    status, now_iso(), now_iso(), backup_id, phase, message,
+                    applications.seconds(data.get("duration_seconds")),
+                    applications.whole_number(data.get("size_bytes")), log_text,
+                    bool(data.get("truncated", False)), report_json, run_id,
+                ),
+            )
+    if status == "success":
+        applications.APPLICATION_WAKEUP.set()
+    return JSONResponse({"status": "accepted"})

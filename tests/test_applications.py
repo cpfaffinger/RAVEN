@@ -1,0 +1,934 @@
+"""Application backups in the portal: schedule, orders, agent, API, pages, inventory and storage targets."""
+
+import json
+import os
+import shutil
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from portal_harness import (  # noqa: E402
+    PortalTestCase, hours_ago, portal_applications as applications, portal_core as core,
+    portal_inventory as inventory, portal_workers as workers,
+)
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import backup_check  # noqa: E402
+import backup_schedule  # noqa: E402
+import storage  # noqa: E402
+import storage_adapters  # noqa: E402
+import storage_rclone  # noqa: E402
+
+BERLIN = ZoneInfo("Europe/Berlin")
+TIMES = ("06:00", "14:00", "22:00")
+RUN = "20270101060000000"
+
+
+def run_id(days_ago: float) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days_ago)).strftime("%Y%m%d%H%M%S") + "000"
+
+
+class FolderAdapter(storage.StorageAdapter):
+    """A storage target in a local folder: shows that an adapter needs nothing else in the portal to change."""
+
+    key = "folder"
+    title = "Ordner"
+    help = "Nur für Tests"
+    fields = (storage.Field("root", "Ordner"), storage.Field("code", "Code", secret=True))
+    broken = ""
+
+    @classmethod
+    def validated(cls, values):
+        return values
+
+    @classmethod
+    def address(cls, values):
+        return values["root"]
+
+    def path(self, path):
+        if self.broken:
+            raise storage.StorageError(self.broken)
+        return Path(self.values["root"]) / path
+
+    def list_files(self, path=""):
+        root = self.path(path)
+        return {str(item.relative_to(root)): item.stat().st_size for item in root.rglob("*") if item.is_file()}
+
+    def read_file(self, path):
+        return self.path(path).read_text(encoding="utf-8")
+
+    def write_file(self, path, content):
+        self.path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.path(path).write_text(content, encoding="utf-8")
+
+    def upload_file(self, source, path):
+        self.path(path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, self.path(path))
+
+    def upload_folder(self, source, path, exclude):
+        shutil.copytree(source, self.path(path), ignore=shutil.ignore_patterns(exclude), dirs_exist_ok=True)
+
+    def delete_file(self, path):
+        self.path(path).unlink(missing_ok=True)
+
+    def delete_folder(self, path):
+        shutil.rmtree(self.path(path), ignore_errors=True)
+
+
+class ApplicationTestCase(PortalTestCase):
+    def setUp(self):
+        super().setUp()
+        self.agent = self.add_client("web")
+        self.policy = self.add_app_policy()
+        self.app_id = self.add_application()
+
+    def add_app_policy(self, **values):
+        return self.insert("application_policies", **{
+            "name": "Dreimal täglich", "schedule_mode": "times", "schedule_times": ",".join(TIMES),
+            "schedule_since": hours_ago(100), "created_at": core.now_iso(), "updated_at": core.now_iso(), **values,
+        })
+
+    def add_application(self, slug="shop", source=("mariadb", "", "shop"), **values):
+        application = self.insert("applications", **{
+            "slug": slug, "name": slug.title(), "client_id": self.agent.id, "policy_id": self.policy,
+            "schedule_since": hours_ago(100), "created_at": core.now_iso(), "updated_at": core.now_iso(), **values,
+        })
+        if source:
+            self.insert("application_sources", application_id=application, kind=source[0], container=source[1], value=source[2])
+        return application
+
+    def order(self, status="queued", application=None, **values):
+        return self.insert("application_runs", **{
+            "application_id": application or self.app_id, "client_id": self.agent.id, "reason": "manual",
+            "status": status, "requested_at": core.now_iso(), **values,
+        })
+
+    def poll(self, features=("applications",)):
+        response = self.client().post(
+            "/api/agent/poll", json={"hostname": self.agent.hostname, "features": list(features)},
+            headers=self.agent.headers,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def agent_post(self, path, status=200, agent=None, **data):
+        response = self.client().post(f"/api/agent/applications{path}", json=data, headers=(agent or self.agent).headers)
+        self.assertEqual(response.status_code, status, response.text)
+        return response.json()
+
+    def store(self, name, slug="shop", *, age_days=0.0, complete=True, root=None, size=100):
+        folder = (root or core.HOME_ROOT / "app-backups") / slug / name
+        (folder / "database").mkdir(parents=True)
+        (folder / "database" / "data.sql.zst").write_bytes(b"x" * size)
+        finished = datetime.now(timezone.utc) - timedelta(days=age_days)
+        if complete:
+            marker = folder / ".backup-ok"
+            marker.write_text(json.dumps({
+                "status": "ok", "run_id": name, "finished_at": finished.isoformat(), "logical_run_bytes": 5000,
+                "duration_seconds": 12.5,
+            }), encoding="utf-8")
+            os.utime(marker, (finished.timestamp(), finished.timestamp()))
+        return folder
+
+    def application(self, application=None):
+        with core.db() as connection:
+            return applications.load_application(connection, application or self.app_id)
+
+
+class TimesTests(unittest.TestCase):
+    def test_times_are_sorted_unique_and_padded(self):
+        self.assertEqual(backup_schedule.normalized_times("22, 6:00;14:00 06:00"), TIMES)
+
+    def test_unusable_times_are_refused(self):
+        for text in ("", "24:00", "6:60", "früh", "-1:00", "6:0x", "²:00"):
+            with self.subTest(text), self.assertRaises(ValueError):
+                backup_schedule.normalized_times(text)
+
+    def test_the_window_reaches_across_midnight(self):
+        now = datetime(2027, 1, 2, 3, 0, tzinfo=BERLIN)
+        current, following = backup_schedule.times_window(now, TIMES)
+        self.assertEqual((current.day, current.hour, following.day, following.hour), (1, 22, 2, 6))
+        self.assertEqual(backup_schedule.times_window(following, TIMES)[0], following)
+
+    def test_every_slot_comes_once_through_both_clock_changes(self):
+        for start in (datetime(2027, 3, 27, 12, tzinfo=BERLIN), datetime(2027, 10, 30, 12, tzinfo=BERLIN)):
+            with self.subTest(start):
+                moment, seen = start.astimezone(timezone.utc), []
+                for _ in range(48 * 4):
+                    slot = backup_schedule.times_window(moment.astimezone(BERLIN), TIMES)[0]
+                    if not seen or seen[-1].timestamp() != slot.timestamp():
+                        seen.append(slot)
+                    moment += timedelta(minutes=15)
+                self.assertEqual([slot.hour for slot in seen], [6, 14, 22, 6, 14, 22, 6])
+
+    def test_the_largest_gap_counts_the_night(self):
+        self.assertEqual(backup_schedule.largest_gap_hours(TIMES), 8)
+        self.assertEqual(backup_schedule.largest_gap_hours(("08:00", "12:00")), 20)
+        self.assertEqual(backup_schedule.largest_gap_hours(("08:00",)), 24)
+        self.assertEqual(backup_schedule.describe_times(TIMES), "täglich 06:00, 14:00 und 22:00")
+
+
+class ScheduleTests(ApplicationTestCase):
+    NOW = datetime(2027, 1, 10, 14, 5, tzinfo=BERLIN)
+
+    def setUp(self):
+        super().setUp()
+        self.execute("UPDATE applications SET schedule_since='2027-01-01T00:00:00+00:00'")
+        self.execute("UPDATE application_policies SET schedule_since='2027-01-01T00:00:00+00:00'")
+
+    def enqueue(self, now=None):
+        applications.enqueue_due_runs(now or self.NOW)
+        return self.count("application_runs")
+
+    def test_a_due_slot_is_queued_once(self):
+        self.assertEqual(self.enqueue(), 1)
+        self.assertEqual(self.enqueue(), 1)
+        run = self.row("SELECT * FROM application_runs")
+        self.assertEqual((run["reason"], run["status"]), ("schedule", "queued"))
+        self.assertEqual(run["due_at"], "2027-01-10T13:00:00+00:00")
+
+    def test_a_failed_slot_is_not_repeated_but_the_next_one_comes(self):
+        self.enqueue()
+        self.execute("UPDATE application_runs SET status='failure'")
+        self.assertEqual(self.enqueue(self.NOW + timedelta(hours=1)), 1)
+        self.assertEqual(self.enqueue(self.NOW + timedelta(hours=8)), 2)
+
+    def test_a_new_schedule_waits_for_its_first_time(self):
+        for table in ("applications", "application_policies"):
+            with self.subTest(table):
+                self.execute(f"UPDATE {table} SET schedule_since='2027-01-10T13:02:00+00:00'")
+                self.assertEqual(self.enqueue(), 0)
+                self.execute(f"UPDATE {table} SET schedule_since='2027-01-01T00:00:00+00:00'")
+        self.assertEqual(self.enqueue(), 1)
+
+    def test_a_manual_backup_after_the_slot_covers_it(self):
+        self.order("success", started_at="2027-01-10T13:01:00+00:00")
+        self.assertEqual(self.enqueue(), 1)
+        self.execute("UPDATE application_runs SET started_at='2027-01-10T12:59:00+00:00'")
+        self.assertEqual(self.enqueue(), 2)
+
+    def test_what_cannot_or_shall_not_run_is_left_alone(self):
+        for change, undo in (
+            ("UPDATE applications SET active=0", "UPDATE applications SET active=1"),
+            ("UPDATE application_policies SET schedule_mode='manual'", "UPDATE application_policies SET schedule_mode='times'"),
+            ("UPDATE application_sources SET kind='exclude'", "UPDATE application_sources SET kind='mariadb'"),
+            ("UPDATE clients SET agent_token_hash=NULL", "UPDATE clients SET agent_token_hash='x'"),
+        ):
+            with self.subTest(change):
+                self.execute(change)
+                self.assertEqual(self.enqueue(), 0)
+                self.execute(undo)
+        self.assertEqual(self.enqueue(), 1)
+
+    def test_one_broken_policy_does_not_stop_the_others(self):
+        broken = self.add_app_policy(name="kaputt", schedule_times="99:99")
+        self.add_application("broken", policy_id=broken)
+        self.execute("UPDATE applications SET schedule_since='2027-01-01T00:00:00+00:00'")
+        self.assertEqual(self.enqueue(), 1)
+
+    def test_an_interval_is_a_schedule_as_well(self):
+        self.execute("UPDATE application_policies SET schedule_mode='interval',interval_hours=12,schedule_hour=1")
+        self.enqueue()
+        self.assertEqual(self.row("SELECT due_at FROM application_runs")["due_at"], "2027-01-10T12:00:00+00:00")
+
+
+class PollTests(ApplicationTestCase):
+    def test_an_order_comes_with_everything_the_agent_needs(self):
+        self.insert("application_sources", application_id=self.app_id, kind="path", value="/srv/shop")
+        self.insert("application_sources", application_id=self.app_id, kind="path", value="/opt/shop")
+        self.insert("application_sources", application_id=self.app_id, kind="exclude", value="cache")
+        run = self.order()
+        answer = self.poll()
+        order = answer["application_run"]
+        self.assertEqual(answer["action"], "none")
+        self.assertEqual((order["id"], order["application"]["slug"]), (run, "shop"))
+        self.assertEqual(order["target"], str(core.HOME_ROOT / "app-backups" / "shop"))
+        self.assertTrue((core.HOME_ROOT / "app-backups" / "shop").is_dir())
+        self.assertEqual(order["sources"][0], {"kind": "mariadb", "container": "", "value": "shop"})
+        self.assertEqual({item.get("target_name") for item in order["sources"][1:]}, {"shop", "shop-2"})
+        self.assertEqual(order["exclude_patterns"], ["cache"])
+        self.assertEqual(self.row("SELECT status FROM application_runs")["status"], "claimed")
+
+    def test_an_agent_that_does_not_know_applications_gets_none(self):
+        self.order()
+        self.assertNotIn("application_run", self.poll(features=()))
+        self.assertEqual(self.row("SELECT status FROM application_runs")["status"], "queued")
+
+    def test_the_server_backup_goes_first(self):
+        command = self.add_command(self.agent.id)
+        self.order()
+        answer = self.poll()
+        self.assertEqual(answer["action"], "backup")
+        self.assertNotIn("application_run", answer)
+        self.execute("UPDATE backup_commands SET status='running' WHERE id=?", command)
+        self.execute("UPDATE clients SET last_event='started'")
+        with core.db() as connection:
+            self.assertIsNone(applications.claim_run(connection, self.agent.id))
+        self.execute("UPDATE backup_commands SET status='success'")
+        self.execute("UPDATE clients SET last_event='success'")
+        self.assertIn("application_run", self.poll())
+
+    def test_a_store_that_cannot_be_made_ends_only_its_own_order(self):
+        other = self.add_application("other")
+        self.order()
+        self.order(application=other)
+        (core.HOME_ROOT / "app-backups").mkdir()
+        (core.HOME_ROOT / "app-backups" / "shop").symlink_to("/etc")
+        self.assertEqual(self.poll()["application_run"]["application"]["slug"], "other")
+        run = self.row("SELECT * FROM application_runs WHERE application_id=?", self.app_id)
+        self.assertEqual(run["status"], "failure")
+        self.assertIn("Zielordner", run["message"])
+
+    def test_an_order_that_never_started_is_handed_out_again(self):
+        run = self.order("claimed", claimed_at=hours_ago(1))
+        self.assertEqual(self.poll()["application_run"]["id"], run)
+
+    def test_a_lost_report_is_settled_by_what_lies_on_disk(self):
+        self.store(RUN)
+        found = self.order("running", run_id=RUN, started_at=hours_ago(1))
+        lost = self.order("running", run_id="20270101060000001", started_at=hours_ago(1), application=self.add_application("other"))
+        self.poll()
+        self.assertEqual(self.row("SELECT status,size_bytes FROM application_runs WHERE id=?", found),
+                         {"status": "success", "size_bytes": 5000})
+        self.assertEqual(self.row("SELECT status FROM application_runs WHERE id=?", lost)["status"], "failure")
+
+
+class AgentRunTests(ApplicationTestCase):
+    def test_a_run_from_start_to_success_leaves_the_server_backup_alone(self):
+        before = self.row("SELECT last_event,last_success_at,last_payload FROM clients WHERE id=?", self.agent.id)
+        run = self.order("claimed")
+        self.report(run, status="running", run_id=RUN, phase="start")
+        self.assertEqual(self.row("SELECT status FROM application_runs")["status"], "running")
+        self.report(run, status="success", run_id=RUN, size_bytes=77, duration_seconds=3.5, message="fertig",
+                    log_text="password=geheim123", report={"databases": ["shop"]})
+        row = self.row("SELECT * FROM application_runs")
+        self.assertEqual((row["status"], row["size_bytes"], row["duration_seconds"]), ("success", 77, 3.5))
+        self.assertNotIn("geheim123", row["log_text"])
+        self.assertEqual(
+            before, self.row("SELECT last_event,last_success_at,last_payload FROM clients WHERE id=?", self.agent.id))
+        self.assertEqual(self.count("status_events"), 0)
+        self.report(run, expected=409, status="running")
+
+    def report(self, run, expected=200, agent=None, **data):
+        response = self.client().post(
+            f"/api/agent/applications/runs/{run}", json=data, headers=(agent or self.agent).headers)
+        self.assertEqual(response.status_code, expected, response.text)
+        return response.json()
+
+    def test_unusable_reports_are_refused(self):
+        run = self.order("claimed")
+        self.report(run, 400, status="fertig")
+        self.report(run, 400, status="success")
+        self.report(run, 400, status="running", run_id="../../etc")
+        self.report(run, 404, agent=self.add_client("other"), status="running")
+        self.report(999, 404, status="running")
+
+    def test_a_server_sees_only_its_own_applications(self):
+        other = self.add_client("other")
+        self.assertEqual([item["slug"] for item in self.agent_post("")["applications"]], ["shop"])
+        self.assertEqual(self.agent_post("", agent=other)["applications"], [])
+        self.agent_post("/trigger", 404, agent=other, application="shop")
+
+    def test_a_call_on_the_server_starts_at_once(self):
+        answer = self.agent_post("/trigger", application="shop", claim=True)
+        self.assertEqual(answer["application_run"]["id"], answer["run"]["id"])
+        self.assertEqual(self.row("SELECT reason,status FROM application_runs"), {"reason": "local", "status": "claimed"})
+        self.assertEqual(self.agent_post(f"/runs/{answer['run']['id']}/query")["run"]["status"], "claimed")
+        audit = self.row("SELECT * FROM audit_log WHERE action='application.trigger'")
+        self.assertIn("server:web", audit["details"])
+
+    def test_a_call_waits_behind_the_server_backup(self):
+        self.add_command(self.agent.id)
+        answer = self.agent_post("/trigger", application="shop", claim=True)
+        self.assertIsNone(answer["application_run"])
+        self.assertTrue(answer["server_backup_waiting"])
+        self.assertEqual(answer["run"]["status"], "queued")
+
+    def test_a_call_without_the_lock_only_queues(self):
+        self.execute("UPDATE clients SET last_event='started'")
+        answer = self.agent_post("/trigger", application="shop")
+        self.assertIsNone(answer["application_run"])
+        self.assertEqual(self.row("SELECT last_event FROM clients")["last_event"], "started")
+        self.assertEqual(self.agent_post("/trigger", application="shop")["run"]["id"], answer["run"]["id"])
+
+    def test_an_application_without_sources_is_refused(self):
+        self.execute("DELETE FROM application_sources")
+        self.assertIn("keine Quelle", self.agent_post("/trigger", 409, application="shop")["detail"])
+
+    def test_silent_runs_are_released(self):
+        self.order("running", started_at=hours_ago(49), run_id=RUN)
+        applications.release_silent_runs(48)
+        self.assertEqual(self.row("SELECT status FROM application_runs")["status"], "failure")
+
+
+class ApiTests(ApplicationTestCase):
+    def setUp(self):
+        super().setUp()
+        self.other = self.add_application("other")
+        self.all = self.token("alles")
+        self.scoped = self.token("nur-shop", application_id=self.app_id)
+
+    def token(self, name, **values):
+        self.insert("api_tokens", name=name, token_hash=core.token_hash(name), created_at=core.now_iso(), **values)
+        return {"Authorization": f"Bearer {name}"}
+
+    def test_every_call_needs_a_token(self):
+        client = self.client()
+        for path in ("/applications", "/applications/shop", "/applications/shop/backups", "/backups/1"):
+            for headers in ({}, {"Authorization": "Bearer falsch"}, {"Authorization": "Basic alles"}):
+                with self.subTest(path):
+                    self.assertEqual(client.get(f"/api/v1{path}", headers=headers).status_code, 401)
+
+    def test_a_backup_is_ordered_and_followed(self):
+        client = self.client()
+        answer = client.post("/api/v1/applications/shop/backups", headers=self.all)
+        self.assertEqual(answer.status_code, 202)
+        self.assertTrue(answer.json()["created"])
+        run = answer.json()["backup"]["id"]
+        self.assertEqual(answer.headers["location"], f"/api/v1/backups/{run}")
+        self.assertFalse(client.post("/api/v1/applications/shop/backups", headers=self.all).json()["created"])
+        self.assertEqual(self.row("SELECT reason,requested_via FROM application_runs"), {"reason": "api", "requested_via": "alles"})
+        self.store(RUN)
+        inventory.index_local("shop")
+        self.execute("UPDATE application_runs SET status='success',run_id=?", RUN)
+        state = client.get(f"/api/v1/backups/{run}", headers=self.scoped).json()
+        self.assertTrue(state["finished"])
+        self.assertEqual(state["stored_at"][0]["place"], "local")
+        listed = client.get("/api/v1/applications/shop/backups", headers=self.all).json()
+        self.assertEqual(listed["inventory"][0]["backup_id"], RUN)
+        self.assertIsNotNone(self.row("SELECT last_used_at FROM api_tokens WHERE name='alles'")["last_used_at"])
+
+    def test_a_limited_token_sees_nothing_else(self):
+        client = self.client()
+        run = self.order(application=self.other)
+        self.assertEqual([item["slug"] for item in client.get("/api/v1/applications", headers=self.scoped).json()["applications"]], ["shop"])
+        self.assertEqual(client.get("/api/v1/applications/other", headers=self.scoped).status_code, 404)
+        self.assertEqual(client.post("/api/v1/applications/other/backups", headers=self.scoped).status_code, 404)
+        self.assertEqual(client.get(f"/api/v1/backups/{run}", headers=self.scoped).status_code, 404)
+        self.assertEqual(client.get("/api/v1/applications/other", headers=self.all).status_code, 200)
+
+
+class PageTests(ApplicationTestCase):
+    def setUp(self):
+        super().setUp()
+        self.admin = self.session("admin")
+        self.viewer = self.session("viewer")
+
+    def test_an_application_is_set_up_through_the_pages(self):
+        response = self.admin.submit(
+            "/applications/policies", name="Achtstündlich", schedule_mode="times", schedule_times="22, 6, 14",
+            cleanup_enabled="on", retention_days=5, minimum_backups_to_keep=2,
+        )
+        self.assertEqual(response.status_code, 303, response.text)
+        policy = self.row("SELECT * FROM application_policies WHERE name='Achtstündlich'")
+        self.assertEqual(policy["schedule_times"], ",".join(TIMES))
+        response = self.admin.submit("/applications", name="Go", slug="goactive", client_id=self.agent.id, policy_id=policy["id"])
+        self.assertEqual(response.status_code, 303, response.text)
+        application = self.row("SELECT * FROM applications WHERE slug='goactive'")
+        self.assertEqual((core.HOME_ROOT / "app-backups" / "goactive").stat().st_mode & 0o777, 0o700)
+        for form in ({"kind": "mariadb", "value": "www_go"}, {"kind": "postgresql", "value": "*", "container": "db-1"},
+                     {"kind": "path", "value": "/srv/go/"}, {"kind": "volume", "value": "go_data"},
+                     {"kind": "container", "value": "go-web"}, {"kind": "exclude", "value": "cache"}):
+            self.assertEqual(self.admin.submit(f"/applications/{application['id']}/sources", **form).status_code, 303)
+        self.assertEqual(self.count("application_sources", "application_id=?", application["id"]), 6)
+        for form, status in (({"kind": "mariadb", "value": "www_go"}, 409), ({"kind": "mariadb", "value": "a/b"}, 400),
+                             ({"kind": "mariadb", "value": "-x"}, 400), ({"kind": "path", "value": "etc"}, 400),
+                             ({"kind": "volume", "value": "../x"}, 400), ({"kind": "db", "value": "x"}, 400)):
+            with self.subTest(form):
+                self.assertEqual(self.admin.submit(f"/applications/{application['id']}/sources", **form).status_code, status)
+        for tab in ("overview", "sources", "settings"):
+            self.assertEqual(self.admin.get(f"/applications/{application['id']}?tab={tab}").status_code, 200)
+
+    def test_every_page_renders_for_both_roles(self):
+        self.store(RUN)
+        run = self.order("success", run_id=RUN, report_json='{"databases": 1}', size_bytes=5)
+        for path in ("/applications", "/applications?tab=policies", "/applications?tab=targets", "/applications?tab=api",
+                     f"/applications/{self.app_id}", f"/applications/policies/{self.policy}", f"/applications/runs/{run}",
+                     f"/applications/policies/{self.policy}?tab=settings", f"/clients/{self.agent.id}",
+                     "/?activity=application"):
+            for name, session in (("admin", self.admin), ("viewer", self.viewer)):
+                with self.subTest(path, role=name):
+                    self.assertEqual(session.get(path).status_code, 200)
+        self.assertIn(RUN, self.viewer.get(f"/applications/{self.app_id}").text)
+        self.assertNotIn("API-Token", self.viewer.get("/applications?tab=api").text)
+
+    def test_a_viewer_may_start_a_backup(self):
+        response = self.viewer.submit(f"/applications/{self.app_id}/backup")
+        self.assertEqual(response.status_code, 303)
+        run = self.row("SELECT * FROM application_runs")
+        self.assertEqual((run["reason"], run["requested_by"]), ("manual", self.viewer.user_id))
+        self.viewer.submit(f"/applications/{self.app_id}/backup")
+        self.assertEqual(self.count("application_runs"), 1)
+
+    def test_a_changed_schedule_starts_anew_and_a_changed_name_does_not(self):
+        form = {"name": "Neu", "schedule_mode": "times", "schedule_times": "06:00,14:00,22:00", "schedule_hour": 0,
+                "schedule_minute": 0, "interval_hours": 12}
+        since = self.row("SELECT schedule_since FROM application_policies")["schedule_since"]
+        applications.APPLICATION_WAKEUP.clear()
+        self.admin.submit(f"/applications/policies/{self.policy}", **form)
+        self.assertEqual(self.row("SELECT schedule_since FROM application_policies")["schedule_since"], since)
+        self.assertTrue(applications.APPLICATION_WAKEUP.is_set())
+        self.admin.submit(f"/applications/policies/{self.policy}", **{**form, "schedule_times": "07:00"})
+        self.assertGreater(self.row("SELECT schedule_since FROM application_policies")["schedule_since"], since)
+
+    def test_an_application_overrides_its_policy(self):
+        self.assertEqual(self.application()["effective_retention_days"], 7)
+        self.admin.submit(f"/applications/{self.app_id}", name="Shop", policy_id=self.policy, active="on", retention_days="30")
+        self.assertEqual(self.application()["effective_retention_days"], 30)
+        self.assertEqual(self.application()["effective_minimum_backups"], 3)
+        self.assertEqual(self.admin.submit(f"/applications/{self.app_id}", name="Shop", policy_id=self.policy,
+                                           retention_days="0").status_code, 400)
+
+    def test_removing_an_application_keeps_its_backups(self):
+        folder = self.store(RUN)
+        self.assertEqual(self.admin.submit(f"/applications/policies/{self.policy}/delete").status_code, 409)
+        run = self.order("running")
+        self.assertEqual(self.admin.submit(f"/applications/{self.app_id}/delete").status_code, 409)
+        self.execute("UPDATE application_runs SET status='success' WHERE id=?", run)
+        self.assertEqual(self.admin.submit(f"/applications/{self.app_id}/delete").status_code, 303)
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(self.count("application_sources") + self.count("application_runs"), 0)
+        self.assertEqual(self.admin.submit(f"/applications/policies/{self.policy}/delete").status_code, 303)
+
+    def test_a_name_with_backups_of_another_server_is_refused(self):
+        self.store(RUN, slug="old")
+        with mock.patch.object(applications, "account_ids", return_value=(os.getuid() + 1, os.getgid())):
+            response = self.admin.submit("/applications", name="Old", slug="old", client_id=self.agent.id, policy_id=self.policy)
+        self.assertEqual(response.status_code, 409)
+
+    def test_a_token_is_shown_once_and_can_be_revoked(self):
+        page = self.admin.submit("/applications/tokens", name="ci", application_id=str(self.app_id))
+        self.assertEqual(page.status_code, 200)
+        raw = page.text.split('id="api-token"')[1].split('value="')[1].split('"')[0]
+        headers = {"Authorization": f"Bearer {raw}"}
+        self.assertEqual(self.client().get("/api/v1/applications/shop", headers=headers).status_code, 200)
+        self.assertNotIn(raw, self.admin.get("/applications?tab=api").text)
+        token = self.row("SELECT id FROM api_tokens")["id"]
+        self.assertEqual(self.admin.submit(f"/applications/tokens/{token}/delete").status_code, 303)
+        self.assertEqual(self.client().get("/api/v1/applications/shop", headers=headers).status_code, 401)
+
+
+class RetentionTests(ApplicationTestCase):
+    def places(self):
+        return {(row["run_id"], row["target_id"]): row["state"] for row in self.rows("SELECT * FROM application_backups")}
+
+    def test_only_what_is_old_and_beyond_the_minimum_goes(self):
+        names = [run_id(days) for days in (1, 2, 3, 8, 9, 40)]
+        folders = [self.store(name, age_days=days) for name, days in zip(names, (1, 2, 3, 8, 9, 40))]
+        inventory.housekeeping()
+        self.assertEqual([folder.is_dir() for folder in folders], [True, True, True, False, False, False])
+        self.assertEqual(set(self.places()), {(name, None) for name in names[:3]})
+
+    def test_the_newest_stay_whatever_their_age(self):
+        folders = [self.store(run_id(days), age_days=days) for days in (50, 60, 70, 80)]
+        inventory.housekeeping()
+        self.assertEqual([folder.is_dir() for folder in folders], [True, True, True, False])
+
+    def test_nothing_goes_with_the_cleanup_off(self):
+        self.execute("UPDATE application_policies SET cleanup_enabled=0")
+        folders = [self.store(run_id(days), age_days=days) for days in (50, 60, 70, 80)]
+        inventory.housekeeping()
+        self.assertTrue(all(folder.is_dir() for folder in folders))
+
+    def test_an_unfinished_run_goes_after_two_days_unless_one_is_running(self):
+        folder = self.store(RUN, complete=False)
+        inventory.housekeeping()
+        self.assertEqual(self.places(), {(RUN, None): "incomplete"})
+        self.execute("UPDATE application_backups SET first_seen_at=?", hours_ago(49))
+        run = self.order("running")
+        inventory.housekeeping()
+        self.assertTrue(folder.is_dir())
+        self.execute("UPDATE application_runs SET status='failure' WHERE id=?", run)
+        inventory.housekeeping()
+        self.assertFalse(folder.exists())
+
+    def test_a_read_error_costs_no_backup(self):
+        folders = [self.store(run_id(days), age_days=days) for days in (3, 4, 5, 6)]
+        inventory.housekeeping()
+        self.execute("UPDATE application_backups SET first_seen_at=?", hours_ago(100))
+        self.execute("UPDATE applications SET retention_days=1,minimum_backups_to_keep=3")
+        with mock.patch.object(applications, "read_marker", side_effect=OSError(5, "EIO")):
+            inventory.housekeeping()
+            states = inventory.checker_application_states()["applications"]
+        self.assertTrue(all(folder.is_dir() for folder in folders[:3]))
+        self.assertIn("EIO", states[0]["index_error"])
+        self.assertEqual(backup_check.application_results(states, datetime.now(timezone.utc))[0].status, "ERROR")
+        (folders[0] / ".backup-ok").unlink()
+        inventory.housekeeping()
+        self.assertTrue(folders[0].is_dir())
+
+    def test_only_an_absent_marker_means_incomplete(self):
+        self.store(RUN)
+        with mock.patch.object(applications.os, "fstat", side_effect=OSError(24, "EMFILE")), self.assertRaises(OSError):
+            applications.read_marker("shop", RUN)
+        self.assertIsNone(applications.read_marker("shop", "20270101060000009"))
+
+    def test_one_broken_folder_does_not_hide_the_others(self):
+        deep = self.store(RUN, slug="other")
+        for _ in range(220):
+            deep = deep / "d"
+        deep.mkdir(parents=True)
+        self.add_application("other")
+        self.store(RUN)
+        states = {item["name"]: item for item in inventory.checker_application_states()["applications"]}
+        self.assertIn("verschachtelt", states["other"]["index_error"])
+        self.assertEqual((states["shop"]["index_error"], bool(states["shop"]["last_success_at"])), ("", True))
+        with mock.patch.object(inventory, "index_all", side_effect=RuntimeError("kaputt")):
+            self.assertEqual(inventory.checker_application_states()["applications"][0]["name"], "INVENTAR")
+
+    def test_an_interrupted_deletion_leaves_no_complete_backup(self):
+        folder = self.store(RUN)
+        inventory.housekeeping()
+        with mock.patch.object(inventory.shutil, "rmtree", side_effect=OSError("Strom weg")), self.assertRaises(OSError):
+            inventory.remove_backup(self.row("SELECT * FROM application_backups"))
+        self.assertTrue(folder.is_dir())
+        self.assertFalse((folder / ".backup-ok").exists())
+        inventory.index_local("shop")
+        self.assertEqual(self.places(), {(RUN, None): "deleting"})
+        self.execute("UPDATE application_policies SET cleanup_enabled=0")
+        inventory.housekeeping()
+        self.assertFalse(folder.exists())
+
+    def test_foreign_entries_and_links_are_left_alone(self):
+        outside = self.scratch / "outside"
+        outside.mkdir()
+        (outside / "file").write_text("x", encoding="utf-8")
+        store = core.HOME_ROOT / "app-backups" / "shop"
+        store.mkdir(parents=True)
+        (store / run_id(50)).symlink_to(outside)
+        (store / "notizen").mkdir()
+        inventory.housekeeping()
+        self.assertTrue((outside / "file").exists() and (store / "notizen").is_dir())
+        self.assertEqual(self.places(), {})
+
+
+class StorageTargetTests(ApplicationTestCase):
+    def setUp(self):
+        super().setUp()
+        self.remote = self.scratch / "remote"
+        self.remote.mkdir()
+        patcher = mock.patch.dict(storage_adapters.ADAPTERS, {"folder": FolderAdapter})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(setattr, FolderAdapter, "broken", "")
+        self.admin = self.session("admin")
+        response = self.admin.submit(
+            "/applications/targets", name="Extern", adapter="folder", field_root=str(self.remote), field_code="geheim")
+        self.assertEqual(response.status_code, 303, response.text)
+        self.target = self.row("SELECT id FROM storage_targets")["id"]
+        self.execute("UPDATE application_policies SET target_id=?", self.target)
+
+    def rows_of(self, state=None):
+        return self.rows("SELECT * FROM application_backups WHERE ? IS NULL OR state=? ORDER BY run_id", state, state)
+
+    def test_a_finished_backup_moves_to_the_target(self):
+        folder = self.store(RUN)
+        unfinished = self.store("20270101060000001", complete=False)
+        inventory.housekeeping()
+        self.assertFalse(folder.exists())
+        self.assertTrue(unfinished.exists())
+        self.assertTrue((self.remote / "shop" / RUN / ".backup-ok").is_file())
+        moved = self.rows_of("stored")
+        self.assertEqual([(row["run_id"], row["target_id"], row["file_count"]) for row in moved], [(RUN, self.target, 2)])
+        self.assertTrue(moved[0]["completed_at"])
+
+    def test_an_application_can_stay_local_or_go_elsewhere(self):
+        for override, expected in ((0, None), (None, self.target), (self.target, self.target)):
+            with self.subTest(override):
+                self.execute("UPDATE applications SET target_override=?", override)
+                self.assertEqual(self.application()["effective_target_id"], expected)
+
+    def test_a_failed_transfer_keeps_the_local_backup_and_is_repeated(self):
+        folder = self.store(RUN)
+        FolderAdapter.broken = "Platte voll"
+        inventory.housekeeping()
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(self.rows_of()[0]["transfer_error"], "Platte voll")
+        states = inventory.checker_application_states()
+        self.assertEqual(states["applications"][0]["transfer_error"], "Platte voll")
+        results = backup_check.application_results(states["applications"], datetime.now(timezone.utc))
+        self.assertEqual(results[0].status, "ERROR")
+        FolderAdapter.broken = ""
+        inventory.housekeeping()
+        self.assertFalse(folder.exists())
+        self.assertEqual(len(self.rows_of()), 1)
+
+    def test_a_copy_that_does_not_match_never_costs_the_local_one(self):
+        folder = self.store(RUN)
+        listing = FolderAdapter.list_files
+
+        def short(adapter, path=""):
+            return {name: size - 1 if name.endswith(".zst") else size for name, size in listing(adapter, path).items()}
+
+        with mock.patch.object(FolderAdapter, "list_files", short):
+            inventory.housekeeping()
+        self.assertTrue(folder.is_dir())
+        self.assertIn("nicht vollständig", self.rows_of()[0]["transfer_error"])
+
+    def test_a_complete_copy_at_the_target_is_never_overwritten(self):
+        self.store(RUN)
+        inventory.housekeeping()
+        forged = self.store(RUN, size=7)
+        inventory.housekeeping()
+        self.assertEqual((self.remote / "shop" / RUN / "database" / "data.sql.zst").stat().st_size, 100)
+        self.assertTrue(forged.is_dir())
+        self.assertIn("bereits ein anderes", self.rows("SELECT * FROM application_backups WHERE target_id IS NULL")[0]["transfer_error"])
+
+    def test_a_move_that_was_interrupted_after_the_copy_is_completed(self):
+        folder = self.store(RUN)
+        shutil.copytree(folder, self.remote / "shop" / RUN)
+        inventory.housekeeping()
+        self.assertFalse(folder.exists())
+        self.assertEqual([(row["state"], row["target_id"]) for row in self.rows_of()], [("stored", self.target)])
+
+    def test_a_link_in_a_backup_is_not_followed(self):
+        secret = self.scratch / "secret"
+        secret.write_text("geheim", encoding="utf-8")
+        folder = self.store(RUN)
+        (folder / "database" / "link").symlink_to(secret)
+        inventory.housekeeping()
+        self.assertEqual(list(self.remote.rglob("link")), [])
+        self.assertIn("Link", self.rows_of()[0]["transfer_error"])
+
+    def test_a_folder_swapped_during_the_copy_does_not_reach_the_target(self):
+        folder = self.store(RUN)
+        outside = self.scratch / "outside"
+        outside.mkdir()
+        (outside / "shadow").write_text("geheim", encoding="utf-8")
+        upload = FolderAdapter.upload_folder
+
+        def swapped(adapter, source, path, exclude):
+            folder.rename(folder.parent / "weg")
+            folder.symlink_to(outside)
+            upload(adapter, source, path, exclude)
+
+        with mock.patch.object(FolderAdapter, "upload_folder", swapped):
+            inventory.housekeeping()
+        self.assertEqual(list(self.remote.rglob("shadow")), [])
+        self.assertTrue((self.remote / "shop" / RUN / "database" / "data.sql.zst").is_file())
+        self.assertTrue((outside / "shadow").exists())
+
+    def test_an_odd_file_name_does_not_stop_the_worker(self):
+        folder = self.store(RUN)
+        (folder / os.fsdecode(b"\xff")).write_bytes(b"x")
+        self.store(RUN, slug="other")
+        self.add_application("other")
+        listing = FolderAdapter.list_files
+        with mock.patch.object(FolderAdapter, "list_files", lambda adapter, path="": {
+                name: size for name, size in listing(adapter, path).items() if name.isprintable()}):
+            inventory.housekeeping()
+        failed = self.rows("SELECT * FROM application_backups WHERE slug='shop' AND target_id IS NULL")[0]
+        self.assertEqual(failed["transfer_status"], "failed")
+        self.assertTrue((self.remote / "other" / RUN / ".backup-ok").is_file())
+
+    def test_settings_changed_during_a_transfer_count(self):
+        self.execute("UPDATE application_policies SET minimum_backups_to_keep=1")
+        for days in (1, 30):
+            self.store(run_id(days), age_days=days)
+        upload = FolderAdapter.upload_folder
+
+        def switched_off(adapter, source, path, exclude):
+            self.execute("UPDATE application_policies SET cleanup_enabled=0")
+            upload(adapter, source, path, exclude)
+
+        with mock.patch.object(FolderAdapter, "upload_folder", switched_off):
+            inventory.housekeeping()
+        self.assertEqual(len(self.rows_of("stored")), 2)
+
+    def test_a_reindex_finds_what_was_there_before(self):
+        self.store(RUN, root=self.remote)
+        self.store("20270101060000001", root=self.remote, slug="vergessen")
+        self.store("20270101060000002", root=self.remote, complete=False)
+        (self.remote / "fremd.txt").write_text("x", encoding="utf-8")
+        inventory.housekeeping()
+        self.assertEqual([(row["slug"], row["state"]) for row in self.rows_of()],
+                         [("shop", "stored"), ("vergessen", "stored"), ("shop", "incomplete")])
+        self.assertIn("vergessen", self.admin.get(f"/applications/targets/{self.target}").text)
+        self.assertIn("2 vollständige", self.row("SELECT last_index_message FROM storage_targets")["last_index_message"])
+
+    def test_a_reindex_notices_what_vanished_or_shrank(self):
+        names = [run_id(days) for days in (0.1, 0.2, 0.3)]
+        for name in names:
+            self.store(name)
+        inventory.housekeeping()
+        shutil.rmtree(self.remote / "shop" / names[0])
+        (self.remote / "shop" / names[1] / "database" / "data.sql.zst").unlink()
+        self.admin.submit(f"/applications/targets/{self.target}/reindex")
+        inventory.housekeeping()
+        states = {row["run_id"]: row["state"] for row in self.rows_of()}
+        self.assertEqual(states, {names[0]: "missing", names[1]: "incomplete", names[2]: "stored"})
+
+    def test_an_unreachable_target_changes_nothing_in_the_inventory(self):
+        self.store(RUN)
+        inventory.housekeeping()
+        FolderAdapter.broken = "keine Verbindung"
+        self.execute("UPDATE storage_targets SET reindex_requested=1")
+        inventory.housekeeping()
+        self.assertEqual([row["state"] for row in self.rows_of()], ["stored"])
+        states = inventory.checker_application_states()
+        result = backup_check.storage_target_results(states["targets"])[0]
+        self.assertEqual((result.user, result.status), ("STORAGE_Extern", "ERROR"))
+
+    def test_the_retention_reaches_the_target(self):
+        names = [run_id(days) for days in (1, 2, 3, 30)]
+        for name, days in zip(names, (1, 2, 3, 30)):
+            self.store(name, age_days=days)
+        inventory.housekeeping()
+        self.assertEqual(sorted(path.name for path in (self.remote / "shop").iterdir()), sorted(names[:3]))
+
+    def test_nothing_expires_while_the_target_does_not_answer(self):
+        self.execute("UPDATE application_policies SET retention_days=3650")
+        names = [run_id(days) for days in (1, 2, 3, 30)]
+        for name, days in zip(names, (1, 2, 3, 30)):
+            self.store(name, age_days=days)
+        inventory.housekeeping()
+        self.execute("UPDATE application_policies SET retention_days=7")
+        FolderAdapter.broken = "weg"
+        inventory.housekeeping()
+        self.assertEqual(len(self.rows_of("stored")), 4)
+        # Two of the newest are gone at the target, so the old one is one of the three that stay.
+        FolderAdapter.broken = ""
+        shutil.rmtree(self.remote / "shop" / names[0])
+        inventory.housekeeping()
+        self.assertTrue((self.remote / "shop" / names[3]).is_dir())
+
+    def test_a_secret_stays_when_left_empty_and_is_never_shown(self):
+        page = self.admin.get(f"/applications/targets/{self.target}?tab=settings").text
+        self.assertNotIn("geheim", page.replace("Geheimes", "").replace("geheimes", ""))
+        self.admin.submit(f"/applications/targets/{self.target}", name="Extern", field_root=str(self.remote), field_code="")
+        target = self.row("SELECT * FROM storage_targets")
+        self.assertEqual(storage_adapters.target_values(target)["code"], "geheim")
+        self.assertNotIn("geheim", target["values_ciphertext"])
+
+    def test_the_connection_is_probed_without_leaving_anything(self):
+        response = self.admin.submit(f"/applications/targets/{self.target}/test")
+        self.assertIn("Ordnung", self.admin.get(response.headers["location"]).text)
+        self.assertEqual(list(self.remote.iterdir()), [])
+
+    def test_a_target_in_use_cannot_be_removed(self):
+        self.assertEqual(self.admin.submit(f"/applications/targets/{self.target}/delete").status_code, 409)
+        self.execute("UPDATE application_policies SET target_id=NULL")
+        self.store(RUN, root=self.remote)
+        inventory.housekeeping()
+        self.assertEqual(self.admin.submit(f"/applications/targets/{self.target}/delete").status_code, 303)
+        self.assertEqual(self.count("application_backups"), 0)
+        self.assertTrue((self.remote / "shop" / RUN).is_dir())
+
+    def test_the_form_follows_the_adapter(self):
+        for key in ("sftp", "s3", "folder"):
+            page = self.admin.get(f"/applications/targets/new?adapter={key}").text
+            for field in storage_adapters.ADAPTERS[key].fields:
+                self.assertIn(f'name="field_{field.key}"', page)
+
+
+class RcloneAdapterTests(unittest.TestCase):
+    KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----"
+
+    def sftp(self, **values):
+        return storage_adapters.checked_values(storage_rclone.SftpAdapter, {
+            "host": "Box.example.com", "username": "u1-sub2", "path": "/srv/raven/", "login": "key",
+            "private_key": self.KEY, **values,
+        })
+
+    def s3(self, **values):
+        return storage_adapters.checked_values(storage_rclone.S3Adapter, {
+            "endpoint": "https://s3.example.com/", "bucket": "raven-apps", "path": "/a/b/", "access_key_id": "AK",
+            "secret_access_key": "SK", **values,
+        })
+
+    def test_values_are_normalised(self):
+        values = self.sftp()
+        self.assertEqual((values["host"], values["port"], values["path"]), ("box.example.com", "22", "/srv/raven"))
+        self.assertNotIn("password", values)
+        self.assertEqual(storage_rclone.SftpAdapter.address(values), "u1-sub2@box.example.com:/srv/raven")
+        self.assertEqual(storage_rclone.S3Adapter.address(self.s3()), "s3://raven-apps/a/b (https://s3.example.com)")
+
+    def test_unusable_values_are_refused(self):
+        for change in ({"host": "a b"}, {"port": "0"}, {"port": "²"}, {"path": "/"}, {"path": "../x"}, {"path": "/a b"},
+                       {"username": "-x"}, {"private_key": "x"}, {"login": "password"}, {"login": "x"}):
+            with self.subTest(change), self.assertRaises(ValueError):
+                self.sftp(**change)
+        for change in ({"endpoint": "s3.example.com"}, {"endpoint": ""}, {"bucket": "A"}, {"path": "a/../b"},
+                       {"secret_access_key": ""}, {"access_key_id": "a\nb"}):
+            with self.subTest(change), self.assertRaises(ValueError):
+                self.s3(**change)
+
+    def test_secrets_travel_in_the_environment_only(self):
+        seen = []
+
+        def popen(command, **kwargs):
+            seen.append((command, kwargs["env"]))
+            kwargs["stdout"].write(b"[]")
+            return mock.Mock(wait=mock.Mock(return_value=0), poll=mock.Mock(return_value=0))
+
+        with mock.patch.object(storage_rclone.subprocess, "Popen", side_effect=popen):
+            with storage_rclone.S3Adapter(self.s3(), bandwidth_mbytes=8) as adapter:
+                adapter.list_files("shop")
+            with storage_rclone.SftpAdapter(self.sftp(), pin="box ssh-ed25519 AAAA") as adapter:
+                adapter.delete_folder("shop/1")
+                with self.assertRaises(storage.StorageError):
+                    adapter.delete_folder("")
+        self.assertIn("raven:raven-apps/a/b/shop", seen[0][0])
+        self.assertIn("--bwlimit=8M", seen[0][0])
+        self.assertIn("raven:/srv/raven/shop/1", seen[1][0])
+        self.assertEqual(seen[0][1]["RCLONE_CONFIG_RAVEN_SECRET_ACCESS_KEY"], "SK")
+        for command, _environment in seen:
+            self.assertFalse([part for part in command if "SK" in part or "PRIVATE" in part])
+
+    def test_a_failure_is_told_without_the_clock_of_rclone(self):
+        def popen(command, **kwargs):
+            kwargs["stderr"].write("2027/01/01 12:00:00 NOTICE: erst\n2027/01/01 12:00:01 Failed to copy: voll\n".encode())
+            return mock.Mock(wait=mock.Mock(return_value=1), poll=mock.Mock(return_value=1))
+
+        with mock.patch.object(storage_rclone.subprocess, "Popen", side_effect=popen), \
+                storage_rclone.S3Adapter(self.s3()) as adapter, self.assertRaises(storage.StorageError) as caught:
+            adapter.list_files("shop")
+        self.assertEqual(str(caught.exception), "Failed to copy: voll")
+
+    def test_without_a_pinned_key_nothing_is_sent(self):
+        with self.assertRaises(storage.StorageError), storage_rclone.SftpAdapter(self.sftp()):
+            pass
+
+
+class CheckerTests(ApplicationTestCase):
+    NOW = datetime(2027, 1, 10, 12, 0, tzinfo=timezone.utc)
+
+    def judge(self, **values):
+        return backup_check.application_results([{
+            "name": "shop", "server": "web", "max_age_hours": 12, "last_success_at": None,
+            "since": "2027-01-10T00:30:00+00:00", "last_status": None, "last_message": None, **values,
+        }], self.NOW)[0]
+
+    def test_age_and_outcome_decide(self):
+        self.assertEqual(self.judge().status, "OK")
+        self.assertEqual(self.judge(since="2027-01-09T23:00:00+00:00").status, "STALE")
+        self.assertEqual(self.judge(last_success_at="2027-01-10T11:00:00+00:00").status, "OK")
+        self.assertEqual(self.judge(last_success_at="2027-01-09T11:00:00+00:00").status, "STALE")
+        self.assertEqual(self.judge(last_success_at="2027-01-10T11:00:00+00:00", last_status="failure").status, "ERROR")
+
+    def test_the_states_come_from_what_exists(self):
+        self.order("success", finished_at=core.now_iso())
+        state = inventory.checker_application_states()["applications"][0]
+        self.assertIsNone(state["last_success_at"])
+        self.assertEqual(state["max_age_hours"], 12)
+        self.store(RUN)
+        self.assertIsNotNone(inventory.checker_application_states()["applications"][0]["last_success_at"])
+        self.execute("UPDATE applications SET active=0")
+        self.assertEqual(inventory.checker_application_states()["applications"], [])
+
+    def test_the_scheduler_keeps_going_when_the_applications_fail(self):
+        stop = mock.Mock(wait=mock.Mock(side_effect=[False, True]))
+        self.patch(workers, "SCHEDULER_STOP", new=stop)
+        self.patch(applications, "enqueue_due_runs", side_effect=RuntimeError("kaputt"))
+        workers.scheduler_loop()
+        self.assertEqual(stop.wait.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

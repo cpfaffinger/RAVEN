@@ -13,6 +13,8 @@ RAVEN verbindet ein TLS-geschütztes Verwaltungsportal mit einem schlanken Pytho
 - PostgreSQL-Dumps lokaler Cluster und automatisch erkannter Docker-Container einschließlich Rollen, auf jedem Port und Socket
 - geprüfte Online-Dumps aller SQLite-Datenbanken in den gesicherten Ordnern und Volumes
 - Docker-Volumes als eigene Archive; neue Volumes sind ohne Zutun dabei
+- Applikations-Backups einzelner Datenbanken, Ordner, Container und Volumes zu festen Zeiten, mit eigener Aufbewahrung und Start per Web, API oder am Server
+- Auslagerung fertiger Applikations-Backups auf SFTP- und S3-Speicher mit eigenem Inventar und Re-Index
 - zentrales Scheduling mit zufälligem Startversatz, Laufstatus, Protokolle, Rotation und Speicherwarnungen
 - Erkennung unveränderter Sicherungen über SHA-256-Prüfsummen statt über die Byte-Größe
 - Backup Explorer für Verzeichnisse, Zstandard-Archive und einzelne Downloads
@@ -238,6 +240,81 @@ Jeder registrierte Server bekommt bei jeder Prüfung ein Ergebnis, auch wenn sei
 Auch die Rotation vollständiger datierter Backup-Ordner wird je Policy verwaltet. Eine Policy legt fest, ob das automatische Cleanup aktiv ist, nach wie vielen Tagen vollständige Stände ablaufen und wie viele der neuesten vollständigen Stände unabhängig vom Alter mindestens erhalten bleiben. `current/`-Spiegel werden nie durch diese Retention entfernt. Die globalen Sicherheitsfristen in `backup-check.toml` gelten weiterhin für unvollständige Läufe und historische Legacy-Dateien; bei direktem Standalone-Betrieb des Checkers dienen `snapshot_retention_days` und `minimum_snapshots_to_keep` als Fallback. Im Portalbetrieb räumt das Cleanup nur Konten auf, die im Portal eine Policy haben; das Home eines entfernten Servers bleibt vollständig liegen. Im Standalone-Betrieb nimmt ein Eintrag unter `[monitor].ignore` ein Konto auch vom Cleanup aus.
 
 Die Übersicht zeigt den freien, belegten und gesamten Speicher des Dateisystems, auf dem der Backup-Home-Root liegt, einschließlich der konfigurierten Alarmgrenze. Zusätzlich misst ein Portal-Worker stündlich den gesamten belegten Platz jedes einzelnen `backup_*`-Homes. Dieser Wert umfasst alle datierten Stände, `current/`, Metadaten und Logs und kann über den Tabellenkopf sortiert oder von einem Administrator sofort neu gemessen werden. Er ist deshalb bewusst vom Volumen des letzten Backup-Laufs getrennt.
+
+## Applikations-Backups
+
+Neben dem Backup des ganzen Servers sichert RAVEN einzelne Applikationen öfter: eine Datenbank, einen Webordner, Docker-Container, Docker-Volumes oder jede Kombination daraus. Grundlage bleibt das Server-Backup. Eine Applikation gehört immer zu einem onboardeten Server und läuft über denselben Agenten, aber als eigener Lauf, mit eigener Policy, eigener Ablage und eigener Aufbewahrung.
+
+Verwaltet wird das unter **Applikationen**:
+
+1. **Policy** anlegen: feste Uhrzeiten (etwa `06:00, 14:00, 22:00`), ein Intervall in Stunden oder nur auf Anforderung, dazu Aufbewahrung, Mails und Speicherziel. Uhrzeiten gelten in der Zeitzone des RAVEN-Servers.
+2. **Applikation** anlegen und einem Server zuordnen. Die Kennung (`goactive`) bestimmt den Ordner und lässt sich nicht mehr ändern. Aufbewahrung und Speicherziel der Policy kann jede Applikation überschreiben.
+3. **Quellen** hinzufügen:
+
+| Quelle | Was gesichert wird |
+| --- | --- |
+| MariaDB/MySQL | eine Datenbank oder `*` für alle samt Benutzern, am Server selbst oder in einem Container |
+| PostgreSQL | eine Datenbank oder `*`, dazu Rollen und Konfiguration der Instanz |
+| Ordner | `tar.zst`; SQLite-Datenbanken darin zusätzlich als geprüfter Dump |
+| Docker-Volume | `tar.zst` mit Besitzern, Rechten und ACLs |
+| Docker-Container | seine Konfiguration (`docker inspect`), alle seine Volumes und alle Datenbanken, die in ihm laufen; eingehängte Ordner als eigene Quelle aufnehmen |
+| Ausschluss | Muster wie in den Policies der Server |
+
+**Vollständig oder gar nicht:** Das Server-Backup sichert, was es findet. Eine Applikation nennt ihre Teile. Fehlt eine Datenbank, ein Ordner, ein Volume oder ein Container, schlägt der Lauf fehl, und die Policy meldet das per Mail.
+
+**Das Server-Backup hat Vorrang.** Läuft es oder wartet es auf seinen Start, bleibt ein Applikations-Backup in der Warteschlange und startet danach von selbst. Auf einem Server läuft immer nur ein Backup. Ein schon laufendes Applikations-Backup wird nicht abgebrochen; das Server-Backup folgt dann mit dem nächsten Abruf. Ein verpasster Termin wird einmal nachgeholt, ein gescheiterter Termin nicht wiederholt.
+
+### Backup von Hand starten
+
+- **Weboberfläche:** „Backup jetzt starten“ auf der Seite der Applikation, für Administratoren und Viewer.
+- **Auf dem Server selbst**, etwa durch einen anderen Agenten vor einem Update:
+
+  ```bash
+  python3 /root/backup --list-applications
+  python3 /root/backup --application goactive          # Exit 0 fertig, 2 Fehler, 3 eingereiht
+  python3 /root/backup --application goactive --wait   # wartet auch auf einen eingereihten Auftrag
+  ```
+
+- **API** mit einem Token aus **Applikationen → API**, wahlweise auf eine Applikation beschränkt:
+
+  ```bash
+  curl -X POST -H "Authorization: Bearer $TOKEN" https://backup.example.com:49180/api/v1/applications/goactive/backups
+  curl -H "Authorization: Bearer $TOKEN" https://backup.example.com:49180/api/v1/backups/<id>
+  ```
+
+  Außerdem gibt es `GET /api/v1/applications`, `GET /api/v1/applications/<kennung>` und `GET /api/v1/applications/<kennung>/backups` mit Läufen und Inventar.
+
+### Ablage und Aufbewahrung
+
+Applikations-Backups liegen getrennt von den Servern unter `/home/app-backups/<kennung>/<lauf-id>/`. Der Ordner gehört dem Konto des Servers, damit sein Agent hineinschreiben kann. Der Aufbau entspricht dem eines Server-Laufs (`database/`, `mariadb/`, `postgresql/`, `filesystem/`, `volumes/`, `sqlite/`, dazu `containers/`). Nur Läufe mit `.backup-ok` zählen. Abgelaufene Stände löscht das Portal; die neuesten vollständigen Stände bleiben bis zur eingestellten Mindestzahl, egal wie alt sie sind. Spiegelserver und Backup Explorer erfassen nur `backup_*` und damit keine Applikations-Backups.
+
+Der Checker führt jede Applikation mit Zeitplan als `APP_<kennung>` und alarmiert, wenn der letzte Stand älter ist als das Anderthalbfache des größten Abstands zwischen zwei Terminen, wenn der letzte Lauf scheiterte oder wenn die Auslagerung hängt.
+
+### Speicherziele
+
+Fertige Applikations-Backups kann RAVEN auf ein anderes System verschieben. Der RAVEN-Server ist dann nur Zwischenspeicher: Nach dem Lauf kopiert er den Stand zum Ziel, vergleicht dort Dateien und Größen und löscht erst danach die eigene Kopie. Scheitert das, bleibt der Stand lokal liegen, und der nächste Durchgang (stündlich) versucht es erneut.
+
+| Adapter | Ziel |
+| --- | --- |
+| `sftp` | jeder Server mit SSH und SFTP, per Schlüssel oder Passwort, mit gepinntem Hostschlüssel |
+| `s3` | AWS S3 und kompatible Speicher; der Bucket muss bestehen |
+
+RAVEN führt ein **Inventar** aller Stände und liest jedes Ziel regelmäßig neu ein (Standard: alle 24 Stunden, jederzeit von Hand). Der Re-Index erkennt fehlende und beschädigte Stände und nimmt auf, was schon am Ziel lag. Ist ein Ziel nicht erreichbar, ändert sich am Inventar nichts. Die Aufbewahrung gilt über alle Orte hinweg; vor jedem Löschen wird das Ziel neu gelesen.
+
+Zugangsdaten liegen verschlüsselt in SQLite und gehen nur über die Umgebung an `rclone`, nie über die Kommandozeile. Die Backups selbst sind am Ziel **nicht zusätzlich verschlüsselt**. Bei SFTP bestimmt der Zielserver die Dateirechte; der Ordner sollte nur dem verwendeten Konto offenstehen (`chmod 700`).
+
+**Neuen Adapter ergänzen:** eine Klasse nach dem Interface `StorageAdapter` in `portal/storage.py` schreiben und in `portal/storage_adapters.py` eintragen. Sie nennt ihre Felder und setzt sieben Operationen um (auflisten, lesen, schreiben, Datei und Ordner hochladen, Datei und Ordner löschen). Formular, Verschlüsselung, Übertragung, Inventar und Aufbewahrung kommen ohne Änderung damit zurecht. Für alles, was `rclone` spricht (WebDAV, SMB, Azure), reicht eine Unterklasse von `RcloneAdapter`.
+
+### Applikation wiederherstellen
+
+Liegt der Stand auf einem Speicherziel, den ganzen Laufordner zuerst zurückkopieren. Danach gelten dieselben Schritte wie bei einem Server-Lauf, zuerst immer in eine Probedatenbank:
+
+```bash
+cd /home/app-backups/goactive/<lauf-id>/database/www_goactive_at
+mariadb -e 'CREATE DATABASE probe'
+zstdcat schema.sql.zst | mariadb probe
+zstdcat data.sql.zst | mariadb probe      # bei großen Datenbanken stattdessen die Dateien unter tables/
+```
 
 ## Spiegelserver
 

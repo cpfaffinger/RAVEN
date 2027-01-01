@@ -35,18 +35,21 @@ import backup_check  # noqa: E402
 PUBLIC_PAGES = {"/livez", "/readyz", "/healthz", "/login", "/favicon.ico"}
 PAGES_FOR_EVERY_USER = {
     "/", "/manual", "/account", "/checker", "/policies", "/policies/{policy_id}", "/clients/{client_id}",
+    "/applications", "/applications/{application_id}", "/applications/policies/{policy_id}", "/applications/runs/{run_id}",
 }
 ADMIN_PAGES = (
     "/users", "/mirrors", "/snapshots", "/snapshots/accounts", "/snapshots/targets/new", "/processes", "/settings/smtp", "/settings/application",
-    "/certificates", "/clients/new", "/explorer",
+    "/certificates", "/clients/new", "/explorer", "/applications/new", "/applications/targets/new",
 )
 LOGIN_POSTS = {"/login", "/login/passkey/options", "/login/passkey"}
 POSTS_FOR_EVERY_USER = {
     "/logout", "/account/passkeys/options", "/account/passkeys", "/account/passkeys/{credential_id}/delete",
+    # Adds a backup and changes nothing else.
+    "/applications/{application_id}/backup",
 }
 # These take JSON from the passkey script, so the token travels in a header.
 CSRF_HEADER_POSTS = {"/account/passkeys/options", "/account/passkeys"}
-AGENT_POST_PREFIXES = ("/api/agent/", "/api/onboard/")
+AGENT_POST_PREFIXES = ("/api/agent/", "/api/onboard/", "/api/v1/")
 LATE_REPORT = "Agent hat sich seit 48 Stunden nicht gemeldet"
 
 
@@ -85,7 +88,7 @@ class AnonymousAccessTests(PortalTestCase):
     def test_every_page_outside_the_public_ones_redirects_to_login(self):
         client = self.client()
         for route in routes("GET"):
-            if route.path in PUBLIC_PAGES or route.path == "/bootstrap":
+            if route.path in PUBLIC_PAGES or route.path == "/bootstrap" or route.path.startswith("/api/v1/"):
                 continue
             with self.subTest(route.path):
                 response = client.get(concrete_path(route), params=required_query(route))
@@ -137,7 +140,7 @@ class RoleTests(PortalTestCase):
         self.admin = self.session("admin")
 
     def test_a_viewer_reaches_the_pages_open_to_every_user(self):
-        for path in ("/", "/manual", "/account", "/checker", "/policies",
+        for path in ("/", "/manual", "/account", "/checker", "/policies", "/applications",
                      f"/policies/{self.default_policy_id()}", f"/clients/{self.agent.id}"):
             with self.subTest(path):
                 self.assertEqual(self.viewer.get(path).status_code, 200)
@@ -150,7 +153,7 @@ class RoleTests(PortalTestCase):
 
     def test_every_other_page_is_forbidden_for_a_viewer(self):
         for route in routes("GET"):
-            if route.path in PAGES_FOR_EVERY_USER | PUBLIC_PAGES or route.path == "/bootstrap":
+            if route.path in PAGES_FOR_EVERY_USER | PUBLIC_PAGES or route.path == "/bootstrap" or route.path.startswith("/api/v1/"):
                 continue
             with self.subTest(route.path):
                 response = self.viewer.get(concrete_path(route), params=required_query(route))
@@ -1677,6 +1680,7 @@ class StartupTests(MirrorScheduleTestCase):
         app.startup()
         threads = [
             app.SCHEDULER_THREAD, app.CHECKER_THREAD, app.MIRROR_THREAD, app.SNAPSHOT_THREAD, app.STORAGE_THREAD,
+            app.APPLICATION_THREAD,
         ]
         self.assertEqual({thread.name for thread in threads}, WORKER_THREADS)
         app.shutdown()

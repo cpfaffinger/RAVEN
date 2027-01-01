@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% from "macros.html" import tabs %}
+{% from "forms.html" import option %}
+{% from "application_macros.html" import backup_table, source_list %}
+{% block title %}{{ application.name }} · RAVEN{% endblock %}
+{% block content %}
+{% set admin = user.role == 'admin' %}
+{% set tab = page_tab(request, ['overview', 'sources', 'settings'] if admin else ['overview', 'sources']) %}
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/applications">Applikationen</a></p><div class="title-line"><h1>{{ application.name }}</h1>{% if not application.active %}<span class="status stale">Pausiert</span>{% elif application.latest %}<span class="status {{ application.latest.status }}">{{ application.latest.status|status_label }}</span>{% endif %}</div><p class="muted">Auf <a href="/clients/{{ application.client_id }}">{{ application.client_slug }}</a> · Kennung <code>{{ application.slug }}</code>{% if application.description %} · {{ application.description }}{% endif %}</p></div>
+<div class="page-actions"><form method="post" action="/applications/{{ application.id }}/backup"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="primary" {% if open_run or not application.sources or not application.agent_token_hash %}disabled{% endif %}>{{ ('Backup: ' ~ open_run.status|status_label) if open_run else 'Backup jetzt starten' }}</button></form></div></div>
+{% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
+{% if not application.sources %}<div class="alert warning">Es ist noch nicht festgelegt, was gesichert wird.{% if admin %} <a href="?tab=sources">Quellen hinzufügen</a>{% endif %}</div>{% endif %}
+{% if application.storage_error %}<div class="alert warning"><strong>Aufräumen fehlgeschlagen.</strong> {{ application.storage_error }}</div>{% endif %}
+{% if open_run %}<div class="callout" {% if tab == 'overview' %}data-reload-seconds="10"{% endif %}><strong>{% if open_run.status == 'running' %}Backup läuft seit {{ open_run.started_at|stamp }}.{% elif server_backup_waiting %}Das Backup des ganzen Servers geht vor; danach startet dieses.{% else %}Der Agent holt den Auftrag innerhalb einer Minute ab.{% endif %}</strong></div>{% endif %}
+{{ tabs(tab, [('overview', 'Übersicht'), ('sources', 'Quellen', application.sources|length)] + ([('settings', 'Einstellungen')] if admin else [])) }}
+
+{% if tab == 'overview' %}
+<section class="facts">
+  <div><span class="fact-label">Letztes Backup</span><strong>{{ application.success.finished_at|ago if application.success else 'noch keines' }}</strong><small>{{ application.success.finished_at|stamp if application.success }}</small></div>
+  <div><span class="fact-label">Nächstes Backup</span><strong>{{ application.next_slot.strftime('%d.%m.%Y %H:%M') if application.next_slot else '–' }}</strong><small>{{ application.schedule }}</small></div>
+  <div><span class="fact-label">Im Inventar</span><strong>{{ backups|selectattr('state', 'equalto', 'stored')|map(attribute='run_id')|unique|list|length }} Stände</strong><small>{{ stored_size|size }}</small></div>
+  <div><span class="fact-label">Aufbewahrung</span><strong>{{ application.retention }}</strong><small>Policy <a href="/applications/policies/{{ application.policy_id }}">{{ application.policy_name }}</a></small></div>
+  <div><span class="fact-label">Ablage</span><strong>{{ application.target or 'RAVEN-Server' }}</strong><small>{% if application.target %}über <code>{{ directory }}</code>{% else %}<code>{{ directory }}</code>{% endif %}</small></div>
+</section>
+<section class="panel"><div class="panel-head"><h2>Was gesichert wird</h2></div><p>{{ source_list(application.sources) }}</p></section>
+<section class="panel"><div class="panel-head"><h2>Vorhandene Backups</h2><span class="muted">Aus dem Inventar von RAVEN</span></div>{{ backup_table(backups) }}</section>
+<section class="panel"><div class="panel-head"><h2>Läufe</h2><span class="muted">Letzte 50</span></div><div class="table-wrap"><table><thead><tr><th>Lauf</th><th>Angefordert</th><th>Auslöser</th><th>Status</th><th>Dauer</th><th>Größe</th><th>Ergebnis</th></tr></thead><tbody>{% for run in runs %}<tr><td><a href="/applications/runs/{{ run.id }}">#{{ run.id }}</a></td><td>{{ run.requested_at|stamp }}</td><td>{{ reasons[run.reason] }}<small>{{ run.requested_by_name or run.requested_via }}</small></td><td><span class="status {{ run.status }}">{{ run.status|status_label }}</span></td><td>{{ run.duration_seconds|duration }}</td><td>{{ run.size_bytes|size }}</td><td>{{ run.message or '–' }}</td></tr>{% else %}<tr><td colspan="7" class="empty">Noch keine Läufe.</td></tr>{% endfor %}</tbody></table></div></section>
+
+{% elif tab == 'sources' %}
+<section class="panel"><div class="table-wrap flush-top"><table><thead><tr><th>Art</th><th>Name oder Pfad</th><th>Ort</th><th></th></tr></thead><tbody>{% for item in application.sources %}<tr><td>{{ labels[item.kind] }}</td><td>{% if item.value == '*' %}alle Datenbanken{% else %}<code>{{ item.value }}</code>{% endif %}</td><td>{% if item.kind in ['mariadb', 'postgresql'] %}{{ ('Container ' ~ item.container) if item.container else 'Server selbst' }}{% endif %}</td><td class="col-actions">{% if admin %}<form method="post" action="/applications/{{ application.id }}/sources/{{ item.id }}/delete"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Entfernen</button></form>{% endif %}</td></tr>{% else %}<tr><td colspan="4" class="empty">Noch keine Quelle.</td></tr>{% endfor %}</tbody></table></div></section>
+{% if admin %}{% macro source_form(kind, title, hint, label, placeholder, container=false) %}
+<form method="post" action="/applications/{{ application.id }}/sources" class="setting"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="kind" value="{{ kind }}"><div><h2>{{ title }}</h2><p class="muted">{{ hint }}</p></div><div class="setting-body">{% if container %}<label>In Docker-Container<small>Leer, wenn die Datenbank direkt am Server läuft</small><input name="container" maxlength="128" placeholder="app-db"></label>{% endif %}<div class="inline-form"><label>{{ label }}<input name="value" maxlength="300" required placeholder="{{ placeholder }}"></label><button class="secondary">Hinzufügen</button></div></div></form>
+{% endmacro %}
+<section class="panel settings">
+  {{ source_form('mariadb', 'MariaDB oder MySQL', 'Schema, Routinen und Daten einer Datenbank. * nimmt alle der Instanz.', 'Datenbank', 'www_goactive_at', true) }}
+  {{ source_form('postgresql', 'PostgreSQL', 'Konsistenter Dump einer Datenbank. * nimmt alle der Instanz.', 'Datenbank', 'app', true) }}
+  {{ source_form('path', 'Ordner', 'Web- oder Datenverzeichnis als Archiv. SQLite-Dateien darin werden zusätzlich als Dump gesichert.', 'Absoluter Pfad', '/home/dockerweb/www_goactive_at') }}
+  {{ source_form('volume', 'Docker-Volume', 'Ein benanntes Volume als Archiv.', 'Volume', 'app_data') }}
+  {{ source_form('container', 'Docker-Container', 'Definition des Containers, seine benannten Volumes und die Datenbanken darin. Eingebundene Ordner des Servers als eigene Quelle eintragen.', 'Container', 'app-web') }}
+  {{ source_form('exclude', 'Ausschluss', 'Gilt für Ordner und Volumes dieser Applikation. Mit / am Anfang ein absoluter Pfad, ohne trifft er Namen in jeder Tiefe.', 'Muster', 'cache') }}
+</section>{% endif %}
+
+{% else %}
+<form method="post" action="/applications/{{ application.id }}" class="panel settings"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+  <div class="setting"><div><h2>Bezeichnung</h2></div><div class="setting-body"><label>Name<input name="name" value="{{ application.name }}" minlength="2" maxlength="80" required></label><label>Beschreibung<input name="description" value="{{ application.description }}" maxlength="1000"></label></div></div>
+  <div class="setting"><div><h2>Zeitplan</h2><p class="muted">Eine neue Policy gilt ab ihrem nächsten Termin.</p></div><div class="setting-body"><label>Policy<select name="policy_id">{% for policy in policies %}<option value="{{ policy.id }}"{% if policy.id == application.policy_id %} selected{% endif %}>{{ policy.name }} · {{ policy.schedule }}</option>{% endfor %}</select></label><div class="options">{{ option('active', 'Nach Zeitplan sichern', application.active, 'Ausgeschaltet gibt es nur noch Backups auf Anforderung und keinen Alarm') }}</div></div></div>
+  <div class="setting"><div><h2>Eigene Aufbewahrung</h2><p class="muted">Leer übernimmt die Werte der Policy.</p></div><div class="setting-body"><div class="form-grid"><label>Frist in Tagen<input type="number" name="retention_days" min="1" max="3650" value="{{ application.retention_days if application.retention_days is not none }}"></label><label>Mindestens behaltene Stände<input type="number" name="minimum_backups_to_keep" min="1" max="100" value="{{ application.minimum_backups_to_keep if application.minimum_backups_to_keep is not none }}"></label></div></div></div>
+  <div class="setting"><div><h2>Ablage</h2><p class="muted">Fertige Backups, die noch auf dem RAVEN-Server liegen, wandern mit zu einem neuen Ziel. Was schon ausgelagert ist, bleibt, wo es ist.</p></div><div class="setting-body"><label>Speicherziel<select name="target"><option value="policy">wie in der Policy</option><option value="0"{% if application.target_override == 0 %} selected{% endif %}>RAVEN-Server</option>{% for target in targets %}<option value="{{ target.id }}"{% if target.id == application.target_override %} selected{% endif %}>{{ target.name }}</option>{% endfor %}</select></label></div></div>
+  <div class="setting-actions"><button class="primary">Applikation speichern</button></div>
+</form>
+<section class="panel settings"><div class="setting danger-row"><div><h2>Applikation entfernen</h2><p class="muted">Zeitplan und Laufhistorie verschwinden. Vorhandene Backups bleiben liegen und werden nicht mehr aufgeräumt.</p></div><div class="setting-body"><form method="post" action="/applications/{{ application.id }}/delete" data-confirm="Applikation „{{ application.name }}“ wirklich aus dem Portal entfernen?"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger" {% if open_run and open_run.status != 'queued' %}disabled{% endif %}>Applikation entfernen</button></form></div></div></section>
+{% endif %}
+{% endblock %}

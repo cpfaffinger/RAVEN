@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% from "macros.html" import tabs %}
+{% from "application_macros.html" import policy_fields %}
+{% block title %}{{ policy.name }} · RAVEN{% endblock %}
+{% block content %}
+{% set admin = user.role == 'admin' %}
+{% set tab = page_tab(request, ['overview', 'settings'] if admin else ['overview']) %}
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/applications">Applikationen</a><span class="sep">/</span><a href="/applications?tab=policies">Policies</a></p><h1>{{ policy.name }}</h1>{% if policy.description %}<p class="muted">{{ policy.description }}</p>{% endif %}</div></div>
+{% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
+{% if admin %}{{ tabs(tab, [('overview', 'Übersicht'), ('settings', 'Einstellungen')]) }}{% endif %}
+{% if tab == 'overview' %}
+<section class="facts">
+  <div><span class="fact-label">Zeitplan</span><strong>{{ schedule }}</strong></div>
+  <div><span class="fact-label">Nächster Termin</span><strong>{{ next_slot.strftime('%d.%m.%Y %H:%M') if next_slot else '–' }}</strong></div>
+  <div><span class="fact-label">Aufbewahrung</span><strong>{{ retention }}</strong></div>
+  <div><span class="fact-label">Ablage</span><strong>{{ place or 'RAVEN-Server' }}</strong></div>
+  <div><span class="fact-label">Mail</span><strong>{{ ['Erfolg' if policy.mail_on_success, 'Fehler' if policy.mail_on_failure]|select|join(', ') or 'keine' }}</strong></div>
+</section>
+<section class="panel"><div class="panel-head"><h2>Applikationen mit dieser Policy</h2></div><div class="chips">{% for item in applications %}<a href="/applications/{{ item.id }}">{{ item.name }}</a>{% endfor %}</div>{% if not applications %}<p class="muted">Noch keine.</p>{% endif %}</section>
+{% else %}
+<form method="post" action="/applications/policies/{{ policy.id }}" class="panel settings"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+  {{ policy_fields(policy, interval_choices, targets) }}
+  <div class="setting-actions"><button class="primary">Policy speichern</button></div>
+</form>
+<section class="panel settings"><div class="setting danger-row"><div><h2>Policy löschen</h2><p class="muted">{% if applications %}Erst möglich, wenn keine Applikation sie mehr verwendet.{% else %}Keine Applikation verwendet sie.{% endif %}</p></div><div class="setting-body"><form method="post" action="/applications/policies/{{ policy.id }}/delete" data-confirm="Policy „{{ policy.name }}“ wirklich löschen?"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger" {% if applications %}disabled{% endif %}>Policy löschen</button></form></div></div></section>
+{% endif %}
+{% endblock %}

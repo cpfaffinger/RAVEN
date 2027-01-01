@@ -41,6 +41,7 @@
       <span class="nav-group-title">Sicherung</span>
       {{ nav_item('servers', '/', 'Server') }}
       {{ nav_item('policies', '/policies', 'Policies') }}
+      {{ nav_item('applications', '/applications', 'Applikationen') }}
       {% if user.role == 'admin' %}{{ nav_item('explorer', '/explorer', 'Backup Explorer') }}{% endif %}
     </div>
     <div class="nav-group">

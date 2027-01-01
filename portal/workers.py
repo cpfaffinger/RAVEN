@@ -19,6 +19,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import application_inventory
+import applications
 import backup_schedule
 import mirror as mirror_module
 import snapshots
@@ -543,6 +545,8 @@ def execute_checker_run(run: sqlite3.Row) -> None:
         payload_paths.append(mirrors_path)
         snapshots_path = write_run_payload("snapshots", run, checker_snapshot_states())
         payload_paths.append(snapshots_path)
+        applications_path = write_run_payload("applications", run, application_inventory.checker_application_states())
+        payload_paths.append(applications_path)
         command = [
             sys.executable,
             str(CHECKER_SCRIPT),
@@ -560,6 +564,8 @@ def execute_checker_run(run: sqlite3.Row) -> None:
             str(mirrors_path),
             "--snapshots-json-file",
             str(snapshots_path),
+            "--applications-json-file",
+            str(applications_path),
             *flags[str(run["mode"])],
         ]
         process = subprocess.run(
@@ -1511,3 +1517,9 @@ def scheduler_loop() -> None:
             enqueue_due_schedules()
         except Exception:
             LOG.exception("Zentraler Backup-Scheduler fehlgeschlagen")
+        try:
+            # After the server backups, so that one due at the same moment is queued first.
+            applications.release_silent_runs(SILENT_AGENT_HOURS)
+            applications.enqueue_due_runs()
+        except Exception:
+            LOG.exception("Scheduler der Applikations-Backups fehlgeschlagen")

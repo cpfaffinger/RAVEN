@@ -1,0 +1,52 @@
+{% from "forms.html" import clock, interval_select, option %}
+{# Fields and tables the pages of the application backups share. #}
+
+{% macro policy_fields(policy, choices, targets) -%}
+<div class="setting"><div><h2>Bezeichnung</h2></div><div class="setting-body">
+  <label>Name<input name="name" value="{{ policy.name }}" minlength="2" maxlength="80" required placeholder="Dreimal täglich"></label>
+  <label>Beschreibung<input name="description" value="{{ policy.description }}" maxlength="1000"></label>
+</div></div>
+<div class="setting"><div><h2>Zeitplan</h2><p class="muted">Ortszeit des Portals. Läuft gerade das Backup des ganzen Servers oder ist es fällig, wartet das Applikations-Backup, bis es fertig ist.</p></div><div class="setting-body">
+  <label>Art<select name="schedule_mode">{% for key, label in [('times', 'Feste Uhrzeiten'), ('interval', 'Im festen Abstand'), ('manual', 'Nur auf Anforderung')] %}<option value="{{ key }}"{% if key == policy.schedule_mode %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+  <label>Feste Uhrzeiten<small>Mit Komma getrennt, gilt täglich</small><input name="schedule_times" value="{{ policy.schedule_times|replace(',', ', ') }}" maxlength="200" placeholder="06:00, 14:00, 22:00"></label>
+  <div class="form-grid">
+    <label>Abstand<small>Nur bei „Im festen Abstand“</small>{{ interval_select(choices, policy.interval_hours) }}</label>
+    <label>Ausgehend von<small>Stunde und Minute</small>{{ clock(policy.schedule_hour, policy.schedule_minute) }}</label>
+  </div>
+</div></div>
+<div class="setting"><div><h2>Aufbewahrung</h2><p class="muted">Gilt nur für die Backups der Applikation, am Server wie am Speicherziel. Jede Applikation kann davon abweichen.</p></div><div class="setting-body">
+  <div class="options">{{ option('cleanup_enabled', 'Automatisch aufräumen', policy.cleanup_enabled) }}</div>
+  <div class="form-grid">
+    <label>Frist in Tagen<input type="number" name="retention_days" min="1" max="3650" value="{{ policy.retention_days }}" required></label>
+    <label>Mindestens behaltene Stände<small>Unabhängig vom Alter</small><input type="number" name="minimum_backups_to_keep" min="1" max="100" value="{{ policy.minimum_backups_to_keep }}" required></label>
+  </div>
+</div></div>
+<div class="setting"><div><h2>Ablage</h2><p class="muted">Jedes Backup landet zuerst auf dem RAVEN-Server. Mit einem Speicherziel wird es nach dem Abschluss dorthin verschoben.</p></div><div class="setting-body">
+  <label>Speicherziel<select name="target_id"><option value="">RAVEN-Server</option>{% for target in targets %}<option value="{{ target.id }}"{% if target.id == policy.target_id %} selected{% endif %}>{{ target.name }}</option>{% endfor %}</select></label>
+</div></div>
+<div class="setting"><div><h2>Mail</h2><p class="muted">Empfänger sind die Portal-Benutzer mit aktivierter Mailoption.</p></div><div class="setting-body options">
+  {{ option('mail_on_success', 'Bei erfolgreichem Backup', policy.mail_on_success) }}
+  {{ option('mail_on_failure', 'Bei fehlgeschlagenem Backup', policy.mail_on_failure) }}
+</div></div>
+{%- endmacro %}
+
+{# The fields come from the adapter of the target. #}
+{% macro target_fields(name, fields, bandwidth, reindex_hours, help) -%}
+<div class="setting"><div><h2>Verbindung</h2><p class="muted">{{ help }}</p><p class="muted">Alles liegt verschlüsselt, Geheimes wird nie wieder angezeigt.</p></div><div class="setting-body">
+  <label>Name<input name="name" value="{{ name }}" minlength="2" maxlength="80" required></label>
+  <div class="form-grid">{% for field in fields if not field.multiline %}<label>{{ field.label }}{% if field.stored or field.hint %}<small>{{ 'Hinterlegt; leer lassen, um den Wert beizubehalten' if field.stored else field.hint }}</small>{% endif %}{% if field.choices %}<select name="field_{{ field.key }}">{% for value, label in field.choices %}<option value="{{ value }}"{% if value == field.value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select>{% else %}<input name="field_{{ field.key }}" {% if field.secret %}type="password" autocomplete="new-password"{% else %}value="{{ field.value }}" autocomplete="off"{% endif %} maxlength="2000" placeholder="{{ field.placeholder }}"{% if field.required %} required{% endif %}>{% endif %}</label>{% endfor %}</div>
+  {% for field in fields if field.multiline %}<label>{{ field.label }}<small>{{ 'Hinterlegt; leer lassen, um den Wert beizubehalten' if field.stored else field.hint }}</small><textarea name="field_{{ field.key }}" rows="4" placeholder="{{ field.placeholder }}"{% if field.required %} required{% endif %}></textarea></label>{% endfor %}
+</div></div>
+<div class="setting"><div><h2>Betrieb</h2><p class="muted">Der Re-Index liest das Ziel und gleicht das Inventar ab: Fehlende Backups fallen auf, bereits vorhandene werden übernommen.</p></div><div class="setting-body"><div class="form-grid">
+  <label>Re-Index<small>Abstand in Stunden</small><input type="number" name="reindex_hours" min="1" max="720" value="{{ reindex_hours }}" required></label>
+  <label>Bandbreite in MB/s<small>Leer ist unbegrenzt</small><input type="number" name="bandwidth_mbytes" min="1" max="10000" value="{{ bandwidth or '' }}"></label>
+</div></div></div>
+{%- endmacro %}
+
+{% macro backup_table(backups, with_application=false) -%}
+<div class="table-wrap"><table><thead><tr><th>Backup-ID</th>{% if with_application %}<th>Applikation</th>{% endif %}<th>Abgeschlossen</th><th>Größe</th><th>Ablage</th><th>Stand</th></tr></thead><tbody>{% for item in backups %}<tr><td><code>{{ item.run_id }}</code></td>{% if with_application %}<td>{% if item.application_id %}<a href="/applications/{{ item.application_id }}">{{ item.application_name }}</a>{% else %}{{ item.slug }}<small>nicht mehr im Portal</small>{% endif %}</td>{% endif %}<td>{{ item.completed_at|stamp }}</td><td>{{ item.size_bytes|size }}<small>{{ item.file_count }} Dateien</small></td><td>{{ item.place }}</td><td><span class="status {{ {'stored': 'ok', 'missing': 'error', 'incomplete': 'stale'}.get(item.state, 'running') }}">{{ item.state_label }}</span>{% if item.transfer_status == 'running' %}<small>wird gerade ausgelagert</small>{% elif item.transfer_error %}<small>Auslagerung fehlgeschlagen: {{ item.transfer_error }}</small>{% elif item.note %}<small>{{ item.note }}</small>{% endif %}</td></tr>{% else %}<tr><td colspan="6" class="empty">Noch kein Backup im Inventar.</td></tr>{% endfor %}</tbody></table></div>
+{%- endmacro %}
+
+{% macro source_list(sources) -%}
+{% for item in sources %}{% if item.kind == 'mariadb' %}MariaDB {% elif item.kind == 'postgresql' %}PostgreSQL {% elif item.kind == 'volume' %}Volume {% elif item.kind == 'container' %}Container {% elif item.kind == 'exclude' %}ohne {% endif %}<code>{{ 'alle' if item.value == '*' else item.value }}</code>{% if item.container %} in <code>{{ item.container }}</code>{% endif %}{{ ', ' if not loop.last }}{% else %}noch keine{% endfor %}
+{%- endmacro %}

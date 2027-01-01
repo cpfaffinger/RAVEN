@@ -132,6 +132,14 @@ require_project_files() {
         "portal/routes_policies.py"
         "portal/routes_clients.py"
         "portal/routes_agent_api.py"
+        "portal/applications.py"
+        "portal/application_inventory.py"
+        "portal/storage.py"
+        "portal/storage_rclone.py"
+        "portal/storage_adapters.py"
+        "portal/routes_applications.py"
+        "portal/routes_storage.py"
+        "portal/routes_api.py"
         "portal/run.py"
         "portal/requirements.txt"
         "portal/raven.service"
@@ -164,11 +172,11 @@ install_dependencies() {
     export DEBIAN_FRONTEND=noninteractive
     /usr/bin/apt-get -o DPkg::Lock::Timeout=180 -q update
     /usr/bin/apt-get -o DPkg::Lock::Timeout=180 -y --no-install-recommends install \
-        ca-certificates certbot curl dnsutils iproute2 openssh-server openssl rsync tar ufw zstd \
+        ca-certificates certbot curl dnsutils iproute2 openssh-server openssl rclone rsync tar ufw zstd \
         python3 python3-pip python3-venv build-essential cargo libffi-dev libssl-dev pkg-config
 
     local command
-    for command in python3 curl dig ssh sshd rsync tar zstd certbot openssl systemctl; do
+    for command in python3 curl dig ssh sshd rclone rsync tar zstd certbot openssl systemctl; do
         command -v "$command" >/dev/null 2>&1 || die "Abhaengigkeit fehlt nach der Installation: ${command}"
     done
     python3 - <<'PY'
@@ -950,6 +958,14 @@ install_application() {
     install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/routes_policies.py" "$APP_DIR/routes_policies.py"
     install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/routes_clients.py" "$APP_DIR/routes_clients.py"
     install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/routes_agent_api.py" "$APP_DIR/routes_agent_api.py"
+    install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/applications.py" "$APP_DIR/applications.py"
+    install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/application_inventory.py" "$APP_DIR/application_inventory.py"
+    install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/storage.py" "$APP_DIR/storage.py"
+    install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/storage_rclone.py" "$APP_DIR/storage_rclone.py"
+    install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/storage_adapters.py" "$APP_DIR/storage_adapters.py"
+    install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/routes_applications.py" "$APP_DIR/routes_applications.py"
+    install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/routes_storage.py" "$APP_DIR/routes_storage.py"
+    install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/routes_api.py" "$APP_DIR/routes_api.py"
     install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/run.py" "$APP_DIR/run.py"
     install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/requirements.txt" "$APP_DIR/requirements.txt"
     install -o root -g root -m 0644 "${PROJECT_ROOT}/portal/README.md" "$APP_DIR/README.md"

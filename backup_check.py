@@ -87,6 +87,10 @@ def parse_args() -> argparse.Namespace:
         help="Root-only Zustand der Snapshot-Ziele aus dem Portal",
     )
     parser.add_argument(
+        "--applications-json-file",
+        help="Root-only Zustand der Applikations-Backups aus dem Portal",
+    )
+    parser.add_argument(
         "--alerts-json-file",
         help="Root-only Mailausloeser des Checkers aus dem Portal",
     )
@@ -608,6 +612,49 @@ def snapshot_results(targets: list[dict[str, Any]], now: datetime) -> list[Resul
     return results
 
 
+def application_results(applications: list[dict[str, Any]], now: datetime) -> list[Result]:
+    """Judge every scheduled application by the age of its newest complete backup and its last run."""
+    results: list[Result] = []
+    for application in applications:
+        last_success = application.get("last_success_at")
+        # Without any backup the clock starts when the schedule came into force.
+        since = datetime.fromisoformat(str(last_success or application["since"]))
+        waiting_hours = (now - since).total_seconds() / 3600
+        limit = float(application["max_age_hours"])
+        status = "OK"
+        detail = f"Applikation auf {application['server']}: " + ("Backup aktuell" if last_success else "noch kein Backup")
+        if application.get("transfer_error"):
+            status = "ERROR"
+            detail = f"Backup nicht zum Speicherziel ausgelagert: {application['transfer_error']}"
+        if application.get("last_status") == "failure":
+            status = "ERROR"
+            detail = f"letztes Applikations-Backup fehlgeschlagen: {application.get('last_message') or 'unbekannt'}"
+        elif waiting_hours > limit:
+            status = "STALE"
+            detail = f"seit {waiting_hours:.0f} h kein Applikations-Backup (Grenze {limit:g} h)"
+        if application.get("index_error"):
+            status = "ERROR"
+            detail = f"Ablage nicht lesbar: {application['index_error']}"
+        results.append(Result(
+            f"APP_{application['name']}", status, "application", last_success,
+            waiting_hours if last_success else None, detail,
+        ))
+    return results
+
+
+def storage_target_results(targets: list[dict[str, Any]]) -> list[Result]:
+    """Report every storage target that did not answer when its inventory was last read."""
+    return [
+        Result(
+            f"STORAGE_{target['name']}", "OK" if target["status"] == "ok" else "ERROR", "storage",
+            target.get("last_index_at"), None,
+            f"Speicherziel: {target['message']}" if target["status"] == "ok"
+            else f"Speicherziel nicht erreichbar: {target['message']}",
+        )
+        for target in targets
+    ]
+
+
 def evaluate(cfg: dict[str, Any], previous_state: dict[str, Any] | None = None) -> list[Result]:
     mon = cfg["monitor"]
     home_root = Path(mon.get("home_root", "/home"))
@@ -1077,6 +1124,13 @@ def main() -> int:
                 results.extend(snapshot_results(list(snapshots.get("snapshots", [])), local_now()))
             except Exception as exc:
                 results.append(Result("SNAPSHOT_CHECK", "ERROR", "replica", None, None, str(exc)))
+        if args.applications_json_file:
+            try:
+                stored = read_json_override(args.applications_json_file, "Applikations-Override-Datei")
+                results.extend(application_results(list(stored.get("applications", [])), local_now()))
+                results.extend(storage_target_results(list(stored.get("targets", []))))
+            except Exception as exc:
+                results.append(Result("APPLICATION_CHECK", "ERROR", "application", None, None, str(exc)))
         try:
             storage_result = storage_check(cfg)
             if storage_result:

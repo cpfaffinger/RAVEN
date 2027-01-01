@@ -250,3 +250,49 @@ def checker_max_age_hours(interval_hours: int, offset_minutes: int = 0) -> float
     hours = normalized_interval_hours(interval_hours)
     offset = normalized_offset_minutes(offset_minutes, hours)
     return round(hours * CHECKER_AGE_FACTOR + offset / 60, 2)
+
+
+MAX_DAILY_TIMES = 24
+
+
+def normalized_times(value: Any) -> tuple[str, ...]:
+    """Return fixed clock times such as '6, 14:00 22' as sorted, unique 'HH:MM' entries."""
+    found: set[tuple[int, int]] = set()
+    for item in str(value or "").replace(";", ",").replace(",", " ").split():
+        hour, _, minute = item.partition(":")
+        if not (hour.isascii() and hour.isdigit()) or not (minute or "0").isascii() or not (minute or "0").isdigit():
+            raise ValueError(f"Keine Uhrzeit: {item[:20]}")
+        found.add((normalized_hour(hour), normalized_minute(minute or 0)))
+    if not found:
+        raise ValueError("Mindestens eine Uhrzeit angeben, zum Beispiel 06:00, 14:00, 22:00")
+    if len(found) > MAX_DAILY_TIMES:
+        raise ValueError(f"Hoechstens {MAX_DAILY_TIMES} Uhrzeiten je Tag")
+    return tuple(f"{hour:02d}:{minute:02d}" for hour, minute in sorted(found))
+
+
+def times_window(now: datetime, times: tuple[str, ...]) -> tuple[datetime, datetime]:
+    """Return the most recent fixed time at or before ``now`` and the one after it.
+
+    The times are wall-clock times, so they stay where they are when the clocks
+    change. Moments are compared, not clock readings: an hour that exists twice
+    or not at all must neither repeat nor lose a slot.
+    """
+    slots = sorted((
+        _slot_at(now.date() + timedelta(days=day), *(int(part) for part in clock.split(":")), now.tzinfo)
+        for day in (-1, 0, 1, 2) for clock in times
+    ), key=datetime.timestamp)
+    current = max((slot for slot in slots if slot.timestamp() <= now.timestamp()), key=datetime.timestamp)
+    return current, next(slot for slot in slots if slot.timestamp() > now.timestamp())
+
+
+def largest_gap_hours(times: tuple[str, ...]) -> float:
+    """Return the longest distance between two neighbouring fixed times, across midnight too."""
+    minutes = [int(clock[:2]) * 60 + int(clock[3:]) for clock in times]
+    return max(
+        (following - current) for current, following in zip(minutes, minutes[1:] + [minutes[0] + 24 * 60])
+    ) / 60
+
+
+def describe_times(times: tuple[str, ...]) -> str:
+    """Return a short German description such as 'täglich 06:00, 14:00 und 22:00'."""
+    return "täglich " + (times[0] if len(times) == 1 else ", ".join(times[:-1]) + " und " + times[-1])

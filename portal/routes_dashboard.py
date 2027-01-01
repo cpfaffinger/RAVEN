@@ -24,8 +24,25 @@ router = APIRouter()
 
 
 ACTIVITY_LIMIT = 30
-ACTIVITY_KINDS = ("all", "backup", "checker", "mirror", "snapshot", "admin")
+ACTIVITY_KINDS = ("all", "backup", "application", "checker", "mirror", "snapshot", "admin")
 AUDIT_LABELS = {
+    "api_token.create": "API-Token erstellt",
+    "api_token.delete": "API-Token widerrufen",
+    "application.create": "Applikation angelegt",
+    "application.delete": "Applikation entfernt",
+    "application.source_add": "Quelle einer Applikation hinzugefügt",
+    "application.source_delete": "Quelle einer Applikation entfernt",
+    "application.trigger": "Applikations-Backup angefordert",
+    "application.update": "Applikation geändert",
+    "application_policy.create": "Applikations-Policy angelegt",
+    "application_policy.delete": "Applikations-Policy gelöscht",
+    "application_policy.update": "Applikations-Policy geändert",
+    "storage_target.create": "Speicherziel angelegt",
+    "storage_target.delete": "Speicherziel entfernt",
+    "storage_target.host_key": "Hostschlüssel eines Speicherziels gepinnt",
+    "storage_target.reindex": "Re-Index eines Speicherziels angefordert",
+    "storage_target.test": "Speicherziel geprüft",
+    "storage_target.update": "Speicherziel geändert",
     "backup.trigger": "Backup manuell angefordert",
     "backup.download": "Datei aus Backup geladen",
     "backup.archive_download": "Datei aus Archiv geladen",
@@ -156,6 +173,25 @@ def activity_feed(kind: str = "all", limit: int = ACTIVITY_LIMIT) -> list[dict[s
                     "subject": str(row["slug"]),
                     "detail": str(row["message"] or "Intervall noch nicht abgelaufen"),
                     "link": f"/clients/{int(row['client_id'])}",
+                })
+        if kind in {"all", "application"}:
+            for row in connection.execute(
+                "SELECT r.id,r.status,r.reason,r.finished_at,r.message,r.size_bytes,r.duration_seconds,a.name,c.slug "
+                "FROM application_runs r JOIN applications a ON a.id=r.application_id "
+                "JOIN clients c ON c.id=r.client_id WHERE r.finished_at IS NOT NULL ORDER BY r.id DESC LIMIT ?",
+                (limit,),
+            ):
+                facts = [str(row["slug"]), format_size(row["size_bytes"]) if row["size_bytes"] is not None else ""]
+                if row["status"] == "failure":
+                    facts = [str(row["slug"]), str(row["message"] or "")]
+                entries.append({
+                    "at": parsed_timestamp(row["finished_at"]),
+                    "kind": "application",
+                    "status": row["status"],
+                    "title": "Applikation gesichert" if row["status"] == "success" else "Applikations-Backup fehlgeschlagen",
+                    "subject": str(row["name"]),
+                    "detail": " · ".join(fact for fact in facts if fact),
+                    "link": f"/applications/runs/{int(row['id'])}",
                 })
         if kind in {"all", "checker"}:
             # The checker reports every hour with the same line; in the merged

@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Applikation anlegen · RAVEN{% endblock %}
+{% block content %}
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/applications">Applikationen</a></p><h1>Applikation anlegen</h1><p class="muted">Was gesichert wird, kommt im nächsten Schritt.</p></div></div>
+{% if not clients %}<section class="panel"><p class="muted">Applikationen brauchen einen Server, auf dem der RAVEN-Agent läuft. Zuerst einen Server onboarden.</p><div class="actions"><a class="secondary button" href="/">Zu den Servern</a></div></section>
+{% elif not policies %}<section class="panel"><p class="muted">Es fehlt noch eine Policy, die Zeitplan und Aufbewahrung festlegt.</p><div class="actions"><a class="primary button" href="/applications?tab=policies">Policy anlegen</a></div></section>
+{% else %}<form method="post" action="/applications" class="panel settings"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+  <div class="setting"><div><h2>Bezeichnung</h2><p class="muted">Die Kennung ist der Name des Backup-Ordners und steht in API und Befehlszeile. Sie lässt sich später nicht ändern.</p></div><div class="setting-body"><div class="form-grid"><label>Name<input name="name" minlength="2" maxlength="80" required placeholder="GoActive"></label><label>Kennung<input name="slug" required pattern="[a-z][a-z0-9_\-]{1,39}" maxlength="40" placeholder="goactive"></label></div><label>Beschreibung<input name="description" maxlength="1000"></label></div></div>
+  <div class="setting"><div><h2>Server</h2><p class="muted">Bleibt fest. Zieht die Applikation um, am neuen Server eine weitere anlegen.</p></div><div class="setting-body"><label>Server<select name="client_id" required>{% for client in clients %}<option value="{{ client.id }}"{% if client.id|string == selected_client %} selected{% endif %}>{{ client.slug }} · {{ client.source_hostname }}</option>{% endfor %}</select></label></div></div>
+  <div class="setting"><div><h2>Policy</h2><p class="muted">Zeitplan, Aufbewahrung und Ablage.</p></div><div class="setting-body"><label>Policy<select name="policy_id" required>{% for policy in policies %}<option value="{{ policy.id }}">{{ policy.name }} · {{ policy.schedule }}</option>{% endfor %}</select></label></div></div>
+  <div class="setting-actions"><a class="secondary button" href="/applications">Abbrechen</a><button class="primary">Applikation anlegen</button></div>
+</form>{% endif %}
+{% endblock %}

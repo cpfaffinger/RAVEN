@@ -12,6 +12,8 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
+from application_inventory import application_loop, reset_interrupted
+from applications import APPLICATION_STOP, APPLICATION_WAKEUP
 from core import (
     ACME_CONFIG, BASE_DIR, CHECKER_CONFIG_PATH, CHECKER_SCRIPT, CHECKER_STATE, CONFIG, HOME_ROOT,
     PORTAL_FQDN, acme_configuration, db, format_size, hash_password, import_existing_clients,
@@ -36,6 +38,9 @@ import routes_explorer
 import routes_policies
 import routes_clients
 import routes_agent_api
+import routes_applications
+import routes_storage
+import routes_api
 
 
 # startup rebinds these handles, so they live here with everything that reads them.
@@ -45,6 +50,7 @@ CHECKER_THREAD: threading.Thread | None = None
 MIRROR_THREAD: threading.Thread | None = None
 SNAPSHOT_THREAD: threading.Thread | None = None
 STORAGE_THREAD: threading.Thread | None = None
+APPLICATION_THREAD: threading.Thread | None = None
 
 app = FastAPI(title="RAVEN", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[PORTAL_FQDN])
@@ -67,7 +73,7 @@ async def security_headers(request: Request, call_next):
 
 @app.on_event("startup")
 def startup() -> None:
-    global SCHEDULER_THREAD, CHECKER_THREAD, MIRROR_THREAD, SNAPSHOT_THREAD, STORAGE_THREAD
+    global SCHEDULER_THREAD, CHECKER_THREAD, MIRROR_THREAD, SNAPSHOT_THREAD, STORAGE_THREAD, APPLICATION_THREAD
     init_db()
     imported = import_existing_clients()
     if imported:
@@ -134,6 +140,11 @@ def startup() -> None:
     STORAGE_WAKEUP.clear()
     STORAGE_THREAD = threading.Thread(target=storage_loop, name="storage-worker", daemon=True)
     STORAGE_THREAD.start()
+    APPLICATION_STOP.clear()
+    APPLICATION_WAKEUP.clear()
+    reset_interrupted()
+    APPLICATION_THREAD = threading.Thread(target=application_loop, name="application-worker", daemon=True)
+    APPLICATION_THREAD.start()
 
 
 @app.on_event("shutdown")
@@ -147,6 +158,8 @@ def shutdown() -> None:
     SNAPSHOT_WAKEUP.set()
     STORAGE_STOP.set()
     STORAGE_WAKEUP.set()
+    APPLICATION_STOP.set()
+    APPLICATION_WAKEUP.set()
     if SCHEDULER_THREAD:
         SCHEDULER_THREAD.join(timeout=5)
     if CHECKER_THREAD:
@@ -157,6 +170,8 @@ def shutdown() -> None:
         SNAPSHOT_THREAD.join(timeout=5)
     if STORAGE_THREAD:
         STORAGE_THREAD.join(timeout=5)
+    if APPLICATION_THREAD:
+        APPLICATION_THREAD.join(timeout=5)
 
 
 @app.get("/livez")
@@ -191,6 +206,7 @@ def readiness_result() -> tuple[bool, dict[str, Any]]:
     checks["mirror_worker"] = bool(MIRROR_THREAD and MIRROR_THREAD.is_alive())
     checks["snapshot_worker"] = bool(SNAPSHOT_THREAD and SNAPSHOT_THREAD.is_alive())
     checks["storage_worker"] = bool(STORAGE_THREAD and STORAGE_THREAD.is_alive())
+    checks["application_worker"] = bool(APPLICATION_THREAD and APPLICATION_THREAD.is_alive())
     checks["checker_script"] = CHECKER_SCRIPT.is_file() and os.access(CHECKER_SCRIPT, os.R_OK)
     checks["checker_config"] = CHECKER_CONFIG_PATH.is_file() and os.access(CHECKER_CONFIG_PATH, os.R_OK)
     checks["checker_worker"] = bool(CHECKER_THREAD and CHECKER_THREAD.is_alive())
@@ -206,7 +222,7 @@ def readiness_result() -> tuple[bool, dict[str, Any]]:
     critical = [
         "database", "backup_script", "bootstrap_script", "home_root", "token_encryption",
         "scheduler", "checker_script", "checker_config", "checker_worker", "mirror_worker",
-        "snapshot_worker", "storage_worker",
+        "snapshot_worker", "storage_worker", "application_worker",
     ]
     if ACME_CONFIG.get("mode") in {"dns-manual", "dns-cloudflare"}:
         critical.append("acme_dns_hook")
@@ -264,6 +280,13 @@ def processes_page(request: Request):
                 "status": "success" if SNAPSHOT_THREAD and SNAPSHOT_THREAD.is_alive() else "failure",
                 "result": "läuft" if SNAPSHOT_THREAD and SNAPSHOT_THREAD.is_alive() else "gestoppt",
                 "started_at": "Portalstart", "finished_at": "", "details": "Snapshot-Rotation bei den Hostern",
+            },
+            {
+                "name": "Applikations-Worker", "kind": "Portal-Thread",
+                "status": "success" if APPLICATION_THREAD and APPLICATION_THREAD.is_alive() else "failure",
+                "result": "läuft" if APPLICATION_THREAD and APPLICATION_THREAD.is_alive() else "gestoppt",
+                "started_at": "Portalstart", "finished_at": "",
+                "details": "Auslagerung, Inventar und Aufbewahrung der Applikations-Backups",
             },
             {
                 "name": "Storage-Worker", "kind": "Portal-Thread",
@@ -351,6 +374,10 @@ app.include_router(routes_explorer.router)
 app.include_router(routes_policies.router)
 app.include_router(routes_clients.router)
 app.include_router(routes_agent_api.router)
+# Before the applications: /applications/targets would otherwise be read as the page of one.
+app.include_router(routes_storage.router)
+app.include_router(routes_applications.router)
+app.include_router(routes_api.router)
 
 
 def create_admin(username: str, password: str, display_name: str = "Administrator") -> None:

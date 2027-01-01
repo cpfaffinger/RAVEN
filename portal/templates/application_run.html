@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Lauf #{{ run.id }} · {{ application.name }}{% endblock %}
+{% block content %}
+<div class="page-head"{% if run.status in ['queued', 'claimed', 'running'] %} data-reload-seconds="10"{% endif %}><div><p class="eyebrow breadcrumb"><a href="/applications">Applikationen</a><span class="sep">/</span><a href="/applications/{{ application.id }}">{{ application.name }}</a></p><div class="title-line"><h1>{{ run.run_id or ('Lauf #' ~ run.id) }}</h1><span class="status {{ run.status }}">{{ run.status|status_label }}</span></div>{% if run.message %}<p class="muted">{{ run.message }}</p>{% endif %}</div></div>
+<section class="facts">
+  <div><span class="fact-label">Auslöser</span><strong>{{ reasons[run.reason] }}</strong><small>{{ run.requested_by_name or run.requested_via }}{{ ' für ' ~ run.due_at|stamp if run.due_at }}</small></div>
+  <div><span class="fact-label">Gestartet</span><strong>{{ run.started_at|stamp }}</strong><small>angefordert {{ run.requested_at|stamp }}</small></div>
+  <div><span class="fact-label">Dauer</span><strong>{{ run.duration_seconds|duration }}</strong></div>
+  <div><span class="fact-label">Größe</span><strong>{{ run.size_bytes|size }}</strong></div>
+  <div><span class="fact-label">Phase</span><strong>{{ run.phase or '–' }}</strong></div>
+  <div><span class="fact-label">Ablage</span><strong>{% for item in places if item.state != 'missing' %}{{ item.place }}{{ ', ' if not loop.last }}{% else %}{{ 'nicht mehr vorhanden' if run.status == 'success' else '–' }}{% endfor %}</strong>{% if places and places[0].target_id is none %}<small><code>{{ directory }}</code></small>{% endif %}</div>
+</section>
+<section class="panel output-panel"><div class="panel-head"><h2>Ausgabe des Agenten</h2><span class="muted">Zugangsdaten sind geschwärzt{{ ', gekürzt' if run.log_truncated }}</span></div><pre>{{ run.log_text or 'Noch kein Protokoll empfangen.' }}</pre></section>
+{% if report %}<details class="panel disclosure"><summary>Strukturierter Abschlussbericht</summary><pre class="agent-log">{{ report|tojson(indent=2) }}</pre></details>{% endif %}
+{% endblock %}

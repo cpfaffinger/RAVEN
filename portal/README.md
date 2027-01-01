@@ -38,7 +38,7 @@ Monitoring verwendet `/livez` für die reine Prozess-Liveness und `/readyz` für
 
 Die admin-only Seite **Prozesse** zeigt die RAVEN-Dienste und internen Worker sowie die Ergebnisse der letzten Backup-Aufträge, Checker-, Policy-Cleanup-, ACME- und Cloudflare-Prüfläufe. Pro Policy stehen eine löschfreie Vorschau und ein bestätigungspflichtiger manueller Cleanup bereit. Manuelle Läufe bleiben strikt auf die aktiven Zielkonten der gewählten Policy begrenzt und werden nicht parallel zu Checker- oder zugehörigen Backup-Läufen ausgeführt.
 
-Lokale Portalbenutzer werden im Menü **Einstellungen → Benutzer** als `admin` oder `viewer` verwaltet. Admins dürfen Clients onboarden und Benutzer ändern; Viewer haben ausschließlich lesenden Zugriff. Passwörter werden mit scrypt, Sitzungs-, Deployment- und Agent-Tokens nur als SHA-256-Hash in `/var/lib/backup-portal/portal.db` gespeichert.
+Lokale Portalbenutzer werden im Menü **Einstellungen → Benutzer** als `admin` oder `viewer` verwaltet. Admins dürfen Clients onboarden und Benutzer ändern; Viewer haben lesenden Zugriff und dürfen Applikations-Backups starten. Passwörter werden mit scrypt, Sitzungs-, Deployment- und Agent-Tokens nur als SHA-256-Hash in `/var/lib/backup-portal/portal.db` gespeichert.
 
 Der admin-only **Backup Explorer** durchsucht bestehende Client-Homes read-only. Er unterstützt Einzeldownloads aus normalen Dateien sowie aus `.tar`, `.tar.gz`/`.tgz` und `.tar.zst`/`.tzst`. Pfade bleiben strikt im jeweiligen Backup-Home, Symlinks werden nicht geöffnet und jeder Download wird auditiert. Der Agent legt neben jedes Tar-Archiv dessen Pfadliste als `<archiv>.index.zst`; passt sie zur Archivgröße, öffnet der Explorer sofort. Sonst wird das Inhaltsverzeichnis beim ersten Öffnen im Hintergrund erstellt (`nice`/`ionice`, ein Archiv zur Zeit) und unter `archive-index/` neben der Datenbank gespeichert; danach öffnet es sofort.
 
@@ -48,6 +48,7 @@ Die Übersicht weist den gesamten, belegten und freien Platz des Backup-Zieldate
 
 ## Relevante Dateien
 
+- `/home/app-backups`: Applikations-Backups, getrennt von den Konten der Server
 - `/opt/raven`: Anwendung und Bootstrap-/Agent-Assets
 - `/opt/raven/checker/backup_check.py`: vom Portal verwalteter Checker
 - `/opt/raven/acme_{manager,dns_hook}.py`: DNS-01-Anforderung, Status und Propagationsprüfung

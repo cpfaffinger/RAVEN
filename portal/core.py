@@ -601,6 +601,82 @@ def init_db() -> None:
               started_at TEXT, finished_at TEXT, exit_code INTEGER,
               reclaimed_bytes INTEGER, summary TEXT, output TEXT
             );
+            CREATE TABLE IF NOT EXISTS storage_targets (
+              id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
+              -- The adapter defines what the values mean; they are encrypted as a whole.
+              adapter TEXT NOT NULL, values_ciphertext TEXT NOT NULL, pin TEXT NOT NULL DEFAULT '',
+              bandwidth_mbytes INTEGER,
+              reindex_hours INTEGER NOT NULL DEFAULT 24, reindex_requested INTEGER NOT NULL DEFAULT 0,
+              last_index_at TEXT, last_index_status TEXT NOT NULL DEFAULT '',
+              last_index_message TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            -- Every application backup RAVEN knows of and where it lies; no target means this host.
+            CREATE TABLE IF NOT EXISTS application_backups (
+              id INTEGER PRIMARY KEY, slug TEXT NOT NULL, run_id TEXT NOT NULL,
+              target_id INTEGER REFERENCES storage_targets(id) ON DELETE CASCADE,
+              state TEXT NOT NULL CHECK(state IN ('stored','incomplete','missing','deleting')),
+              completed_at TEXT, size_bytes INTEGER, file_count INTEGER,
+              first_seen_at TEXT NOT NULL, seen_at TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+              transfer_status TEXT NOT NULL DEFAULT '', transfer_at TEXT, transfer_error TEXT NOT NULL DEFAULT ''
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_application_backups_place
+              ON application_backups(slug,run_id,COALESCE(target_id,0));
+            CREATE TABLE IF NOT EXISTS application_policies (
+              id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, description TEXT NOT NULL DEFAULT '',
+              schedule_mode TEXT NOT NULL CHECK(schedule_mode IN ('times','interval','manual')),
+              schedule_times TEXT NOT NULL DEFAULT '',
+              schedule_hour INTEGER NOT NULL DEFAULT 0, schedule_minute INTEGER NOT NULL DEFAULT 0,
+              interval_hours INTEGER NOT NULL DEFAULT 12,
+              schedule_since TEXT NOT NULL,
+              cleanup_enabled INTEGER NOT NULL DEFAULT 1,
+              retention_days INTEGER NOT NULL DEFAULT 7,
+              minimum_backups_to_keep INTEGER NOT NULL DEFAULT 3,
+              mail_on_success INTEGER NOT NULL DEFAULT 0, mail_on_failure INTEGER NOT NULL DEFAULT 1,
+              target_id INTEGER REFERENCES storage_targets(id),
+              created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS applications (
+              id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+              description TEXT NOT NULL DEFAULT '',
+              client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+              policy_id INTEGER NOT NULL REFERENCES application_policies(id),
+              active INTEGER NOT NULL DEFAULT 1,
+              schedule_since TEXT NOT NULL,
+              retention_days INTEGER, minimum_backups_to_keep INTEGER,
+              -- NULL: the target of the policy, 0: keep it on this host, otherwise a target of its own.
+              target_override INTEGER,
+              storage_error TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS application_sources (
+              id INTEGER PRIMARY KEY,
+              application_id INTEGER NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+              kind TEXT NOT NULL CHECK(kind IN ('mariadb','postgresql','path','volume','container','exclude')),
+              container TEXT NOT NULL DEFAULT '', value TEXT NOT NULL,
+              UNIQUE(application_id,kind,container,value)
+            );
+            CREATE TABLE IF NOT EXISTS application_runs (
+              id INTEGER PRIMARY KEY,
+              application_id INTEGER NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+              client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+              reason TEXT NOT NULL CHECK(reason IN ('schedule','manual','api','local')),
+              status TEXT NOT NULL CHECK(status IN ('queued','claimed','running','success','failure')),
+              due_at TEXT, schedule_key TEXT UNIQUE,
+              requested_by INTEGER REFERENCES users(id), requested_via TEXT NOT NULL DEFAULT '',
+              requested_at TEXT NOT NULL, claimed_at TEXT, started_at TEXT, finished_at TEXT,
+              run_id TEXT, phase TEXT, message TEXT,
+              duration_seconds REAL, size_bytes INTEGER,
+              log_text TEXT NOT NULL DEFAULT '', log_truncated INTEGER NOT NULL DEFAULT 0,
+              report_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE IF NOT EXISTS api_tokens (
+              id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, token_hash TEXT UNIQUE NOT NULL,
+              application_id INTEGER REFERENCES applications(id) ON DELETE CASCADE,
+              created_by INTEGER REFERENCES users(id), created_at TEXT NOT NULL, last_used_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_application_runs_app ON application_runs(application_id,id DESC);
+            CREATE INDEX IF NOT EXISTS idx_application_runs_client ON application_runs(client_id,status,id);
             CREATE INDEX IF NOT EXISTS idx_status_client_time ON status_events(client_id, id DESC);
             CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_log(id DESC);
             CREATE INDEX IF NOT EXISTS idx_commands_client_status ON backup_commands(client_id,status,id);

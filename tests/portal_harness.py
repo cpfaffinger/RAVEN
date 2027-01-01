@@ -41,8 +41,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 
 PORTAL_DIR = Path(__file__).resolve().parents[1] / "portal"
-WORKER_THREADS = {"backup-scheduler", "checker-worker", "mirror-worker", "snapshot-worker", "storage-worker"}
-WORKER_LOOPS = ("scheduler_loop", "checker_loop", "mirror_loop", "snapshot_loop", "storage_loop")
+WORKER_THREADS = {"backup-scheduler", "checker-worker", "mirror-worker", "snapshot-worker", "storage-worker", "application-worker"}
+WORKER_LOOPS = ("scheduler_loop", "checker_loop", "mirror_loop", "snapshot_loop", "storage_loop", "application_loop")
 AGENT_SCRIPT = b"#!/usr/bin/env python3\nprint('agent')\n"
 
 _ROOT = tempfile.TemporaryDirectory(prefix="raven-portal-tests-")
@@ -162,12 +162,18 @@ import archive_index as portal_archive_index  # noqa: E402
 import routes_policies as portal_routes_policies  # noqa: E402
 import routes_clients as portal_routes_clients  # noqa: E402
 import routes_agent_api as portal_routes_agent_api  # noqa: E402
+import applications as portal_applications  # noqa: E402
+import application_inventory as portal_inventory  # noqa: E402
+import routes_applications as portal_routes_applications  # noqa: E402
+import routes_storage as portal_routes_storage  # noqa: E402
+import routes_api as portal_routes_api  # noqa: E402
 
 PORTAL_MODULES = (
     portal_app, portal_core, portal_auth, portal_rendering, portal_workers, portal_system_status,
     portal_routes_auth, portal_routes_settings, portal_routes_checker, portal_routes_dashboard,
     portal_routes_mirrors, portal_routes_snapshots, portal_routes_explorer, portal_routes_policies, portal_routes_clients,
-    portal_routes_agent_api,
+    portal_routes_agent_api, portal_applications, portal_inventory, portal_routes_applications, portal_routes_storage,
+    portal_routes_api,
 )
 SCRATCH = ROOT / "scratch"
 
@@ -201,7 +207,7 @@ def reset_portal() -> None:
     portal_auth.PASSKEY_FLOWS.clear()
     portal_core.AGENT_SCRIPT_CACHE = None
     portal_archive_index.reset()
-    for name in ("SCHEDULER_THREAD", "CHECKER_THREAD", "MIRROR_THREAD", "SNAPSHOT_THREAD", "STORAGE_THREAD"):
+    for name in ("SCHEDULER_THREAD", "CHECKER_THREAD", "MIRROR_THREAD", "SNAPSHOT_THREAD", "STORAGE_THREAD", "APPLICATION_THREAD"):
         setattr(portal_app, name, None)
 
 
@@ -240,6 +246,8 @@ class PortalTestCase(unittest.TestCase):
             portal_routes_clients, "provision_system_user", side_effect=lambda _username, home: home.mkdir()
         )
         self.discard_credentials = self.patch(portal_app, "discard_stale_mirror_credentials")
+        # The folder of an application goes to the account of its server; here that is who runs the tests.
+        self.patch(portal_applications, "account_ids", return_value=(os.getuid(), os.getgid()))
         self.patch(portal_workers, "write_run_payload", side_effect=self.scratch_payload)
         self.patch(portal_workers, "mirror_credentials", side_effect=self.scratch_credentials)
         self.patch(portal_routes_settings, "systemd_active", return_value=False)

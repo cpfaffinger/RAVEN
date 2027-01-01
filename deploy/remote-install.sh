@@ -34,6 +34,10 @@ queries = [
 # The table only arrives with the release that brings the snapshots.
 if "snapshot_runs" in tables:
     queries.append("SELECT COUNT(*) FROM snapshot_runs WHERE status='running'")
+if "application_runs" in tables:
+    queries.append("SELECT COUNT(*) FROM application_runs WHERE status IN ('claimed','running')")
+if "application_backups" in tables:
+    queries.append("SELECT COUNT(*) FROM application_backups WHERE transfer_status='running'")
 print(sum(connection.execute(query).fetchone()[0] for query in queries))
 PY
 }
@@ -85,6 +89,12 @@ active="$(active_runs)"
 [ "$active" = 0 ] || die "$active Läufe sind aktiv, Deploy abgebrochen"
 "$app/venv/bin/python" -m compileall -q "$stage/portal" "$stage/backup_check.py" "$stage/backupscript" \
     || die "Syntaxfehler im Stand $sha"
+
+# Moves application backups to their storage targets; the portal runs without it.
+if ! command -v rclone >/dev/null; then
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 -qq -y --no-install-recommends install rclone \
+        >/dev/null || echo "deploy: rclone fehlt weiterhin, Speicherziele sind nicht nutzbar" >&2
+fi
 
 mkdir -p "$backups"
 previous="$backups/$(date -u +%Y%m%dT%H%M%SZ)-before-$sha"

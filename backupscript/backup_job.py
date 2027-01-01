@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified, direct-to-SSH filesystem, database and Docker volume backup job."""
+"""Unified, direct-to-SSH filesystem, database and Docker volume backup job, for a server and its applications."""
 
 from __future__ import annotations
 
@@ -55,6 +55,7 @@ if __name__ == "__main__":
 
 import argparse  # noqa: E402 - only after the lock probe above
 import base64  # noqa: E402
+import copy  # noqa: E402
 import fnmatch  # noqa: E402
 import hashlib  # noqa: E402
 import html  # noqa: E402
@@ -73,6 +74,7 @@ import subprocess  # noqa: E402
 import tarfile  # noqa: E402
 import tempfile  # noqa: E402
 import traceback  # noqa: E402
+import urllib.error  # noqa: E402
 import urllib.request  # noqa: E402
 import uuid  # noqa: E402
 from contextlib import contextmanager  # noqa: E402
@@ -131,6 +133,14 @@ def parse_args() -> argparse.Namespace:
         "--force",
         action="store_true",
         help="Backup auch dann ausfuehren, wenn das Intervall der Policy noch nicht abgelaufen ist",
+    )
+    parser.add_argument(
+        "--application", "--app", metavar="KURZNAME",
+        help="Eine Applikation dieses Servers sofort sichern; laeuft ein Server-Backup, wird der Auftrag eingereiht",
+    )
+    parser.add_argument("--wait", action="store_true", help="Mit --application: auf einen eingereihten Auftrag warten")
+    parser.add_argument(
+        "--list-applications", "--apps", action="store_true", help="Die Applikationen dieses Servers auflisten",
     )
     return parser.parse_args()
 
@@ -537,40 +547,41 @@ def mariadb_query(
     return [line.split("\t") for line in proc.stdout.splitlines() if line]
 
 
-def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
-    backup = cfg["backup"]
-    mariadb_policy_databases, mariadb_policy_users = mariadb_policy_flags(backup)
-    # Whether the host runs a MariaDB of its own is asked now, not taken from
-    # onboarding; the backup of the local server below follows this answer.
-    local_server = local_mariadb_server() if mariadb_policy_databases or mariadb_policy_users else None
-    mariadb_databases_enabled = local_server is not None and mariadb_policy_databases
-    mariadb_users_enabled = local_server is not None and mariadb_policy_users
-    mariadb_enabled = mariadb_databases_enabled or mariadb_users_enabled
-    backup["mariadb_databases_enabled"] = mariadb_databases_enabled
-    backup["mariadb_users_enabled"] = mariadb_users_enabled
-    backup["mariadb_enabled"] = mariadb_enabled
-    if not local_server and backup.get("mariadb_available") and (mariadb_policy_databases or mariadb_policy_users):
-        LOG.info("Keine lokale MariaDB mehr auf dem Host; nur Container werden nach MariaDB durchsucht")
-    postgresql_enabled = bool(backup.get("postgresql_databases_enabled", False)) or bool(
-        backup.get("postgresql_roles_enabled", False)
-    )
-    required = ["rsync", "ssh", "zstd", "du"]
-    configured_exclude_patterns(cfg)
-    if any(item["mode"] == "tar" for item in configured_backup_paths(cfg)):
-        required.append("tar")
-    missing = [name for name in required if not command_exists(name)]
+def require_programs(names: list[str]) -> None:
+    missing = [name for name in names if not command_exists(name)]
     if missing:
         raise RuntimeError("fehlende Programme: " + ", ".join(missing))
-    if mariadb_enabled:
-        client, dump = local_mariadb_tools()
-        if not client or not dump:
-            absent = [names for names, found in (("mariadb/mysql", client), ("mariadb-dump/mysqldump", dump)) if not found]
-            raise RuntimeError(
-                f"lokaler MariaDB-Server vorhanden ({local_server}), aber es fehlen {', '.join(absent)}; "
-                "nur den Client nachinstallieren: apt-get install --no-install-recommends --no-remove mariadb-client"
-            )
-        LOCAL_MARIADB.update(client=client, dump=dump, flavor="mariadb")
 
+
+def find_local_mariadb_tools(server: str) -> None:
+    """Put the client and dump programs for the host's own server into ``LOCAL_MARIADB``."""
+    client, dump = local_mariadb_tools()
+    if not client or not dump:
+        absent = [names for names, found in (("mariadb/mysql", client), ("mariadb-dump/mysqldump", dump)) if not found]
+        raise RuntimeError(
+            f"lokaler MariaDB-Server vorhanden ({server}), aber es fehlen {', '.join(absent)}; "
+            "nur den Client nachinstallieren: apt-get install --no-install-recommends --no-remove mariadb-client"
+        )
+    LOCAL_MARIADB.update(client=client, dump=dump, flavor="mariadb")
+
+
+def check_local_mariadb() -> str:
+    """Return the version of the host's own server and note whether it is MariaDB or MySQL."""
+    version = mariadb_query("SELECT VERSION()")
+    if not version:
+        raise RuntimeError("lokale MariaDB ist nicht per Unix-Socket erreichbar")
+    if not ("mariadb" in version[0][0].lower() and mariadb_dump_flavor(LOCAL_MARIADB["dump"]) == "mariadb"):
+        LOCAL_MARIADB["flavor"] = "mysql"
+    return version[0][0]
+
+
+def check_connection(cfg: dict[str, Any]) -> tuple[str, dict[str, str], str, int]:
+    """Check that this is the onboarded host and that SSH ends at the expected account of the backup server.
+
+    Returns the own host name, the checked SSH values, the home on the target
+    and the free bytes there.
+    """
+    backup = cfg["backup"]
     actual_source = socket.getfqdn()
     expected_source = str(backup["expected_source_hostname"])
     if actual_source != expected_source:
@@ -603,14 +614,47 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
         available_bytes = int(lines[2].split()[3])
     except (IndexError, ValueError) as exc:
         raise RuntimeError("freier Zielspeicher konnte nicht ermittelt werden") from exc
-    minimum_free = int(backup.get("min_remote_free_bytes", 20 * 1024**3))
-    version = mariadb_query("SELECT VERSION()") if mariadb_enabled else [["deaktiviert"]]
-    if mariadb_enabled and not version:
-        raise RuntimeError("lokale MariaDB ist nicht per Unix-Socket erreichbar")
-    if mariadb_enabled and not (
-        "mariadb" in version[0][0].lower() and mariadb_dump_flavor(LOCAL_MARIADB["dump"]) == "mariadb"
-    ):
-        LOCAL_MARIADB["flavor"] = "mysql"
+    return actual_source, expected_values, remote_home, available_bytes
+
+
+def check_free_space(cfg: dict[str, Any], available_bytes: int, estimated_bytes: int) -> int:
+    """Refuse a run that might not fit on the target and return the reserve that has to stay free."""
+    minimum_free = int(cfg["backup"].get("min_remote_free_bytes", 20 * 1024**3))
+    required_free = minimum_free + estimated_bytes
+    if available_bytes < required_free:
+        raise RuntimeError(
+            f"zu wenig freier Zielspeicher: {format_size(available_bytes)} vorhanden, "
+            f"mindestens {format_size(required_free)} fuer Worst-Case-Backup plus Reserve erforderlich"
+        )
+    return minimum_free
+
+
+def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
+    backup = cfg["backup"]
+    mariadb_policy_databases, mariadb_policy_users = mariadb_policy_flags(backup)
+    # Whether the host runs a MariaDB of its own is asked now, not taken from
+    # onboarding; the backup of the local server below follows this answer.
+    local_server = local_mariadb_server() if mariadb_policy_databases or mariadb_policy_users else None
+    mariadb_databases_enabled = local_server is not None and mariadb_policy_databases
+    mariadb_users_enabled = local_server is not None and mariadb_policy_users
+    mariadb_enabled = mariadb_databases_enabled or mariadb_users_enabled
+    backup["mariadb_databases_enabled"] = mariadb_databases_enabled
+    backup["mariadb_users_enabled"] = mariadb_users_enabled
+    backup["mariadb_enabled"] = mariadb_enabled
+    if not local_server and backup.get("mariadb_available") and (mariadb_policy_databases or mariadb_policy_users):
+        LOG.info("Keine lokale MariaDB mehr auf dem Host; nur Container werden nach MariaDB durchsucht")
+    postgresql_enabled = bool(backup.get("postgresql_databases_enabled", False)) or bool(
+        backup.get("postgresql_roles_enabled", False)
+    )
+    required = ["rsync", "ssh", "zstd", "du"]
+    configured_exclude_patterns(cfg)
+    if any(item["mode"] == "tar" for item in configured_backup_paths(cfg)):
+        required.append("tar")
+    require_programs(required)
+    if local_server and mariadb_enabled:
+        find_local_mariadb_tools(local_server)
+    actual_source, expected_values, remote_home, available_bytes = check_connection(cfg)
+    version = check_local_mariadb() if mariadb_enabled else "deaktiviert"
     mariadb_containers, mariadb_skipped = (
         docker_mariadb_instances() if mariadb_policy_databases or mariadb_policy_users else ([], [])
     )
@@ -645,12 +689,7 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
         for instance in postgres:
             database_estimated_bytes += estimated_database_bytes(instance, postgres_database_inventory)
     estimated_upper_bound = source_estimated_bytes + database_estimated_bytes
-    required_free = minimum_free + estimated_upper_bound
-    if available_bytes < required_free:
-        raise RuntimeError(
-            f"zu wenig freier Zielspeicher: {format_size(available_bytes)} vorhanden, "
-            f"mindestens {format_size(required_free)} fuer Worst-Case-Backup plus Reserve erforderlich"
-        )
+    minimum_free = check_free_space(cfg, available_bytes, estimated_upper_bound)
     LOG.info(
         "Preflight OK: source=%s target=%s@%s:%s remote_home=%s free=%s estimated=%s reserve=%s mariadb=%s "
         "postgresql=%s",
@@ -663,7 +702,7 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
         format_size(estimated_upper_bound),
         format_size(minimum_free),
         ", ".join(
-            ([f"lokal {version[0][0]}"] if mariadb_enabled and mariadb_containers else [version[0][0]])
+            ([f"lokal {version}"] if mariadb_enabled and mariadb_containers else [version])
             + [f"{item['label']} {item['version']}" for item in mariadb_containers]
         ) if mariadb_enabled or mariadb_containers else (
             "keine Instanz gefunden" if mariadb_policy_databases or mariadb_policy_users else "deaktiviert"
@@ -675,7 +714,7 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
         "remote_home": remote_home,
         "available_bytes": available_bytes,
         "estimated_upper_bound": estimated_upper_bound,
-        "mariadb_version": version[0][0],
+        "mariadb_version": version,
         "mariadb_enabled": mariadb_enabled,
         "mariadb_databases_enabled": mariadb_databases_enabled,
         "mariadb_users_enabled": mariadb_users_enabled,
@@ -895,6 +934,7 @@ def poll_portal(cfg: dict[str, Any], config_path: str) -> dict[str, Any]:
             "config_version": int(cfg["backup"].get("config_version", 0)),
             "mariadb_available": local_mariadb_server() is not None,
             "script_sha256": script_digest(),
+            "features": ["applications"],
         },
     )
     if isinstance(result.get("config_update"), dict):
@@ -1280,7 +1320,19 @@ def dump_database_by_table(
     return table_count, compressed_bytes
 
 
-def backup_databases(cfg: dict[str, Any], run_dir: str, instance: dict[str, Any] | None = None) -> dict[str, Any]:
+def chosen_databases(databases: list[str], only: list[str] | None, label: str) -> list[str]:
+    """Return the databases to dump: all, or the named ones, each of which has to exist."""
+    if only is None:
+        return databases
+    missing = sorted(set(only) - set(databases))
+    if missing:
+        raise RuntimeError(f"Datenbank fehlt auf {label}: {', '.join(missing)}")
+    return [name for name in databases if name in only]
+
+
+def backup_databases(
+    cfg: dict[str, Any], run_dir: str, instance: dict[str, Any] | None = None, only: list[str] | None = None,
+) -> dict[str, Any]:
     """Dump one MariaDB/MySQL server: the host's own under database/, a container under mariadb/<instanz>/.
 
     Both use the same layout and the same policy switches; the local server is
@@ -1299,11 +1351,12 @@ def backup_databases(cfg: dict[str, Any], run_dir: str, instance: dict[str, Any]
         base = f"{run_dir}/mariadb/{instance['name']}"
     label = (instance or LOCAL_MARIADB)["label"]
     databases, sizes = database_inventory(instance) if databases_enabled else ([], {})
+    databases = chosen_databases(databases, only, label)
     report: dict[str, Any] = {
         "databases_enabled": databases_enabled,
         "users_enabled": users_enabled,
         "database_count": len(databases),
-        "estimated_bytes": sum(sizes.values()),
+        "estimated_bytes": sum(sizes[name] for name in databases),
         "compressed_bytes": 0,
         "schema_compressed_bytes": 0,
         "data_compressed_bytes": 0,
@@ -1462,7 +1515,7 @@ def read_mariadb_server(instance: dict[str, Any]) -> None:
     instance["flavor"] = "mariadb" if "mariadb" in instance["version"].lower() else "mysql"
 
 
-def docker_mariadb_instances() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+def docker_mariadb_instances(only: set[str] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Find MariaDB and MySQL servers in containers and how to reach each.
 
     A container counts when its environment names MariaDB or MySQL, a
@@ -1470,10 +1523,13 @@ def docker_mariadb_instances() -> tuple[list[dict[str, Any]], list[dict[str, str
     mysqldump. The socket comes from the server's options or the usual paths,
     else TCP on 127.0.0.1 at the server's port. A server that refuses the
     login is returned as skipped with the reason and the way it was tried.
+    ``only`` limits the search to the named containers.
     """
     instances: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     for container, env in docker_mariadb_containers():
+        if only is not None and container not in only:
+            continue
         if not docker_container_runs_mariadb(container):
             LOG.debug("Container %s nennt MariaDB/MySQL, fuehrt aber keinen Server aus; uebersprungen", container)
             continue
@@ -1941,7 +1997,7 @@ def read_postgres_server(instance: dict[str, Any]) -> None:
     ) or None
 
 
-def postgres_instances() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+def postgres_instances(only: set[str] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Find the PostgreSQL servers on this host: local clusters and containers.
 
     Every unix socket is a server, its port is part of the socket's name, so a
@@ -1951,12 +2007,13 @@ def postgres_instances() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     policy. A server that is running but refuses the connection is returned as
     skipped with its reason and the way it was tried instead of failing the
     run: the files of the host are still worth saving, and the skip is
-    reported by mail.
+    reported by mail. ``only`` limits the search to the named containers; an
+    empty name stands for the host itself.
     """
     instances: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     runuser = next((path for path in ("/usr/sbin/runuser", "/sbin/runuser") if Path(path).exists()), None)
-    sockets = local_postgres_sockets()
+    sockets = local_postgres_sockets() if only is None or "" in only else []
     if sockets and runuser and Path("/usr/bin/pg_dump").exists():
         try:
             pwd.getpwnam("postgres")
@@ -1970,6 +2027,8 @@ def postgres_instances() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
                     "env": connection["env"], "port": connection["port"], "endpoint": connection["endpoint"],
                 })
     for container in docker_postgres_containers():
+        if only is not None and container not in only:
+            continue
         if not docker_container_runs_postgres(container):
             LOG.info("Container %s enthaelt PostgreSQL-Werkzeuge, fuehrt aber keinen Server aus; uebersprungen", container)
             continue
@@ -2290,7 +2349,9 @@ def postgres_database_inventory(instance: dict[str, Any]) -> tuple[list[str], di
     return sorted(sizes), sizes
 
 
-def dump_postgres_instance(cfg: dict[str, Any], run_dir: str, instance: dict[str, Any]) -> dict[str, Any]:
+def dump_postgres_instance(
+    cfg: dict[str, Any], run_dir: str, instance: dict[str, Any], only: list[str] | None = None,
+) -> dict[str, Any]:
     """Dump the global objects and every database of one server and return its entry for the report."""
     backup = cfg["backup"]
     attempts = int(backup.get("stream_attempts", 2))
@@ -2317,6 +2378,7 @@ def dump_postgres_instance(cfg: dict[str, Any], run_dir: str, instance: dict[str
         entry["roles_bytes"] = remote_file_size(cfg, destination)
     if databases_enabled:
         databases, sizes = postgres_database_inventory(instance)
+        databases = chosen_databases(databases, only, instance["label"])
         for index, db in enumerate(databases, start=1):
             estimated = sizes.get(db, 0)
             LOG.info(
@@ -2874,6 +2936,15 @@ def volume_state(cfg: dict[str, Any], volume: dict[str, Any], data_directories: 
     }
 
 
+def volume_entry(volume: dict[str, Any], users: dict[str, list[str]]) -> dict[str, Any]:
+    name = str(volume["Name"])
+    return {
+        "name": name, "mountpoint": str(volume.get("Mountpoint") or ""), "driver": str(volume.get("Driver", "")),
+        "options": volume.get("Options") or {}, "labels": volume.get("Labels") or {},
+        "containers": sorted(users.get(name, [])),
+    }
+
+
 def plan_docker_volumes(cfg: dict[str, Any], data_directories: list[str]) -> list[dict[str, Any]]:
     """Decide for every Docker volume of the host what happens to it, and why.
 
@@ -2888,12 +2959,7 @@ def plan_docker_volumes(cfg: dict[str, Any], data_directories: list[str]) -> lis
     users = docker_volume_users()
     plan: list[dict[str, Any]] = []
     for volume in volumes:
-        name = str(volume["Name"])
-        entry = {
-            "name": name, "mountpoint": str(volume.get("Mountpoint") or ""), "driver": str(volume.get("Driver", "")),
-            "options": volume.get("Options") or {}, "labels": volume.get("Labels") or {},
-            "containers": sorted(users.get(name, [])),
-        }
+        entry = volume_entry(volume, users)
         plan.append({**entry, **volume_state(cfg, entry, data_directories)})
     return plan
 
@@ -3674,6 +3740,558 @@ def warning_summary(report: dict[str, Any]) -> str:
     return "; Warnung: " + ", ".join(parts) if parts else ""
 
 
+# --- Application backups: a second track beside the backup of the whole server ---
+# The portal hands over one application with its sources. It gets a run folder of its own below
+# /home/app-backups/<application>, so neither the server's runs nor their schedule are touched.
+
+APPLICATION_LOCK_ATTEMPTS = 20
+APPLICATION_REPORT_ATTEMPTS = 6
+APPLICATION_WAIT_SECONDS = 24 * 3600
+APPLICATION_SLUG = re.compile(r"[a-z][a-z0-9_-]{1,39}")
+
+
+def portal_refusal(exc: BaseException) -> str:
+    """Return what the portal says about a refused request, else the error itself."""
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            detail = json.loads(exc.read().decode("utf-8")).get("detail")
+        except (OSError, ValueError, AttributeError):
+            detail = None
+        return str(detail or f"HTTP {exc.code}")
+    return failure_reason(exc)
+
+
+def application_endpoint(cfg: dict[str, Any], path: str = "") -> str:
+    """Derive the address for applications from the one the agent polls; its configuration names no other."""
+    status_cfg = cfg.get("status", {})
+    poll = str(status_cfg.get("poll_endpoint", "")).strip()
+    if not bool(status_cfg.get("enabled", False)) or "/" not in poll:
+        raise RuntimeError("Applikations-Backups brauchen die Verbindung zum Portal; sie ist in [status] nicht eingerichtet")
+    return poll.rsplit("/", 1)[0] + "/applications" + path
+
+
+def report_application(
+    cfg: dict[str, Any], order_id: int, payload: dict[str, Any], *, attempts: int = 1,
+) -> bool | None:
+    """Tell the portal how an application backup stands: True if taken, None if refused, False without an answer."""
+    for attempt in range(1, attempts + 1):
+        try:
+            status_api_post(cfg, application_endpoint(cfg, f"/runs/{order_id}"), payload)
+            return True
+        except Exception as exc:
+            LOG.warning(
+                "Status des Applikations-Backups nicht gemeldet (Versuch %d/%d): %s", attempt, attempts, portal_refusal(exc),
+            )
+            if isinstance(exc, urllib.error.HTTPError) and exc.code < 500:
+                return None
+        if attempt < attempts:
+            time.sleep(min(60, 5 * 2 ** (attempt - 1)))
+    return False
+
+
+def inspect_container(name: str) -> dict[str, Any]:
+    proc = run(["/usr/bin/docker", "inspect", "--type", "container", name], capture=True, timeout=60)
+    return json.loads(proc.stdout)[0]
+
+
+def application_config(cfg: dict[str, Any], order: dict[str, Any]) -> dict[str, Any]:
+    """Return a configuration that holds the sources of one application and nothing of the server's policy."""
+    narrowed = copy.deepcopy(cfg)
+    narrowed["backup_paths"] = [
+        {"source_path": item["value"], "target_name": item["target_name"], "mode": "tar"}
+        for item in order["sources"] if item["kind"] == "path"
+    ]
+    narrowed["backup"].update({
+        "exclude_patterns": list(order.get("exclude_patterns", [])),
+        "mariadb_enabled": True, "mariadb_databases_enabled": True, "mariadb_policy_databases_enabled": True,
+        "mariadb_users_enabled": False, "mariadb_policy_users_enabled": False,
+        "postgresql_databases_enabled": True, "postgresql_roles_enabled": True,
+        "sqlite_enabled": True, "docker_volumes_enabled": True, "crontab_enabled": False,
+    })
+    return narrowed
+
+
+def wanted_databases(order: dict[str, Any], kind: str, containers: list[str]) -> dict[str, list[str] | None]:
+    """Map each database server of an application to its databases; None means all, "" is the host itself."""
+    wanted: dict[str, list[str] | None] = {name: None for name in containers}
+    for item in order["sources"]:
+        if item["kind"] != kind:
+            continue
+        if item["value"] == "*":
+            wanted[item["container"]] = None
+        elif wanted.get(item["container"], []) is not None:
+            wanted.setdefault(item["container"], []).append(item["value"])  # type: ignore[union-attr]
+    return wanted
+
+
+def application_mariadb(cfg: dict[str, Any], order: dict[str, Any], containers: list[str]) -> list[dict[str, Any]]:
+    """Find the MariaDB/MySQL servers an application names and check that each holds its databases."""
+    wanted = wanted_databases(order, "mariadb", containers)
+    servers: list[dict[str, Any]] = []
+    if "" in wanted:
+        found = local_mariadb_server()
+        if not found:
+            raise RuntimeError("auf dem Server laeuft keine eigene MariaDB/MySQL")
+        find_local_mariadb_tools(found)
+        servers.append({"instance": None, "label": LOCAL_MARIADB["label"], "version": check_local_mariadb(), "only": wanted[""]})
+    named = {name for name in wanted if name}
+    if named:
+        instances, skipped = docker_mariadb_instances(named)
+        if skipped:
+            raise RuntimeError("; ".join(f"MariaDB {item['instance']}: {item['reason']}" for item in skipped))
+        for name in sorted(named - {item["container"] for item in instances} - set(containers)):
+            raise RuntimeError(f"im Container {name} laeuft keine erreichbare MariaDB/MySQL")
+        servers += [
+            {"instance": item, "label": item["label"], "version": item.get("version"), "only": wanted[item["container"]]}
+            for item in instances
+        ]
+    for server in servers:
+        names, sizes = database_inventory(server["instance"])
+        server["estimated_bytes"] = sum(sizes[name] for name in chosen_databases(names, server["only"], server["label"]))
+    return servers
+
+
+def application_postgres(cfg: dict[str, Any], order: dict[str, Any], containers: list[str]) -> list[dict[str, Any]]:
+    """Find the PostgreSQL servers an application names and the databases each of them has to dump.
+
+    A host or container can run several clusters. A database is dumped from
+    every one that has it and must exist in at least one.
+    """
+    wanted = wanted_databases(order, "postgresql", containers)
+    if not wanted:
+        return []
+    instances, skipped = postgres_instances(set(wanted))
+    if skipped:
+        raise RuntimeError("; ".join(f"PostgreSQL {item['instance']}: {item['reason']}" for item in skipped))
+    servers: list[dict[str, Any]] = []
+    for container, only in wanted.items():
+        place = f"im Container {container}" if container else "auf dem Server"
+        own = [item for item in instances if item.get("container", "") == container]
+        if not own and container not in containers:
+            raise RuntimeError(f"{place} laeuft kein erreichbares PostgreSQL")
+        missing = set(only or [])
+        for instance in own:
+            names, sizes = postgres_database_inventory(instance)
+            chosen = names if only is None else [name for name in names if name in only]
+            missing -= set(chosen)
+            if chosen:
+                servers.append({
+                    "instance": instance, "label": instance["label"], "version": instance.get("version"),
+                    "only": only if only is None else chosen, "estimated_bytes": sum(sizes[name] for name in chosen),
+                })
+        if missing:
+            raise RuntimeError(f"PostgreSQL-Datenbank fehlt {place}: {', '.join(sorted(missing))}")
+    return servers
+
+
+def application_volumes(
+    cfg: dict[str, Any], order: dict[str, Any], mounted: list[str], data_directories: list[str],
+) -> list[dict[str, Any]]:
+    """Plan the volumes an application names and those its containers mount; each of them has to exist."""
+    names = sorted({item["value"] for item in order["sources"] if item["kind"] == "volume"} | set(mounted))
+    if not names:
+        return []
+    listed, unavailable = docker_volume_list()
+    if unavailable:
+        raise RuntimeError(f"Docker antwortet nicht: {unavailable}")
+    known = {str(volume["Name"]): volume for volume in listed}
+    missing = [name for name in names if name not in known]
+    if missing:
+        raise RuntimeError(f"Docker-Volume fehlt: {', '.join(missing)}")
+    users = docker_volume_users()
+    plan = []
+    for name in names:
+        entry = volume_entry(known[name], users)
+        plan.append({**entry, **volume_state(cfg, entry, data_directories)})
+    failed = [f"{item['name']}: {item['reason']}" for item in plan if item["status"] == "failed"]
+    if failed:
+        raise RuntimeError(f"Docker-Volume nicht lesbar: {'; '.join(failed)}")
+    return plan
+
+
+def unserved_database(name: str, details: dict[str, Any]) -> list[str]:
+    """Make sure that a container without a dump really runs no database server; return what is worth a warning.
+
+    Its image or its settings name a database. The search takes every failed
+    call for "no server here", which is right for the server backup, but this
+    container was asked for by name.
+    """
+    keys = {str(item).split("=", 1)[0] for item in (details.get("Config") or {}).get("Env") or []}
+    if not keys & POSTGRES_DOCKER_ENV_KEYS and not any(key.startswith(MARIADB_DOCKER_ENV_PREFIXES) for key in keys):
+        return []
+    if not (details.get("State") or {}).get("Running"):
+        return [f"{name}: Container laeuft nicht; eine Datenbank darin ist nur als Rohkopie ihres Volumes enthalten"]
+    probe = run(
+        ["/usr/bin/docker", "exec", name, "sh", "-c",
+         "grep -hxE 'mariadbd|mysqld|postgres' /proc/[0-9]*/comm 2>/dev/null; echo geprueft"],
+        capture=True, timeout=60, check=False,
+    )
+    lines = probe.stdout.split()
+    if probe.returncode in {126, 127}:
+        return [f"{name}: ohne Shell nicht pruefbar, ob eine Datenbank darin laeuft"]
+    if "geprueft" not in lines:
+        raise RuntimeError(f"Container {name} antwortet nicht; ob eine Datenbank darin laeuft, ist unklar")
+    if len(lines) > 1:
+        raise RuntimeError(f"im Container {name} laeuft {lines[0]}, laesst sich aber nicht dumpen")
+    return []
+
+
+def plan_application(cfg: dict[str, Any], order: dict[str, Any]) -> dict[str, Any]:
+    """Check every source and the target before anything is written.
+
+    Unlike the server backup, which saves what it finds, an application names
+    its parts. One that is missing fails the run: a backup that lacks the
+    database nobody would notice is worse than none.
+    """
+    if not order["sources"]:
+        raise RuntimeError("die Applikation hat keine Quelle")
+    require_programs(["ssh", "zstd", "du", "tar"])
+    configured_exclude_patterns(cfg)
+    warnings: list[str] = []
+    for item in configured_backup_paths(cfg):
+        source = item["source_path"]
+        if os.path.islink(source):
+            raise RuntimeError(f"{source} ist ein Link auf {os.path.realpath(source)}; bitte den echten Ordner eintragen")
+        if not os.path.isdir(source):
+            raise RuntimeError(f"Ordner fehlt: {source}")
+    containers: dict[str, dict[str, Any]] = {}
+    mounted: list[str] = []
+    known = docker_containers() if any(item["kind"] == "container" or item["container"] for item in order["sources"]) else {}
+    if known is None:
+        raise RuntimeError("Docker antwortet nicht")
+    for item in order["sources"]:
+        name = item["value"] if item["kind"] == "container" else item["container"]
+        if name and name not in known:
+            raise RuntimeError(f"Docker-Container fehlt: {name}")
+        if item["kind"] != "container":
+            continue
+        containers[name] = inspect_container(name)
+        for mount in containers[name].get("Mounts") or []:
+            source = str(mount.get("Source") or "")
+            if mount.get("Type") == "volume":
+                mounted.append(str(mount["Name"]))
+            elif mount.get("Type") == "bind" and not any(
+                source == path["source_path"] or source.startswith(path["source_path"] + "/")
+                for path in configured_backup_paths(cfg)
+            ):
+                warnings.append(f"{name}: eingehaengter Ordner {source} gehoert nicht zu den Quellen")
+    mariadb = application_mariadb(cfg, order, list(containers))
+    postgres = application_postgres(cfg, order, list(containers))
+    served = {item["instance"].get("container") for item in mariadb + postgres if item["instance"]}
+    for name, details in containers.items():
+        if name not in served:
+            warnings += unserved_database(name, details)
+    # Raw database files may only be left out where the dumps cover the whole server.
+    whole_mariadb = [item["instance"] for item in mariadb if item["only"] is None and item["instance"]]
+    data_directories = dumped_data_directories(cfg, [item["instance"] for item in postgres if item["only"] is None])
+    volumes = application_volumes(
+        cfg, order, mounted, data_directories + mariadb_data_directories(cfg, whole_mariadb),
+    )
+    estimated = sum(item["estimated_bytes"] for item in mariadb + postgres)
+    estimated += sum(int(item["logical_bytes"]) for item in volumes)
+    for item in configured_backup_paths(cfg):
+        estimated += source_bytes(item["source_path"])
+        estimated -= sum(
+            folder_bytes(f"{item['source_path']}/{path}") for path in excluded_below(item["source_path"], data_directories)
+        )
+    target = str(order["target"])
+    check_connection(cfg)
+    probe = ssh(
+        cfg, f"cd -- {shlex.quote(target)} && test -w . && pwd -P && df -PB1 . | tail -n 1", capture=True, timeout=60,
+    ).stdout.splitlines()
+    if len(probe) < 2 or probe[0].strip() != target:
+        raise RuntimeError(f"Zielordner {target} ist auf dem Backup-Server nicht nutzbar")
+    check_free_space(cfg, int(probe[1].split()[3]), estimated)
+    return {
+        "mariadb": mariadb, "postgresql": postgres, "volumes": volumes, "containers": containers,
+        "data_directories": data_directories, "warnings": warnings, "estimated_bytes": estimated,
+    }
+
+
+def store_containers(cfg: dict[str, Any], run_dir: str, containers: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Store how each container was created; image, ports, environment and mounts are needed to build it again."""
+    stored: dict[str, Any] = {}
+    for name, details in containers.items():
+        destination = f"{run_dir}/containers/{name}.json.zst"
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="raven-container-") as handle:
+            json.dump(details, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            stream_compressed(
+                cfg, ["/usr/bin/cat", "--", handle.name], destination,
+                attempts=int(cfg["backup"].get("stream_attempts", 2)),
+            )
+        stored[name] = {"image": (details.get("Config") or {}).get("Image"), "image_id": details.get("Image")}
+    return stored
+
+
+def execute_application_backup(cfg: dict[str, Any], order: dict[str, Any], run_id: str) -> dict[str, Any]:
+    """Store one application below its own folder; ``.backup-ok`` is written last and makes the run count."""
+    global CURRENT_PHASE
+    order_id = int(order["id"])
+    started = datetime.now().astimezone()
+    run_dir = f"{order['target']}/{run_id}"
+    attempts = int(cfg["backup"].get("stream_attempts", 2))
+
+    def phase(name: str) -> None:
+        global CURRENT_PHASE
+        CURRENT_PHASE = name
+        report_application(cfg, order_id, {"status": "running", "run_id": run_id, "phase": name})
+
+    CURRENT_PHASE = "preflight"
+    plan = plan_application(cfg, order)
+    LOG.info("Applikation %s: Quellen geprueft, geschaetzt %s", order["application"]["slug"], format_size(plan["estimated_bytes"]))
+    for warning in plan["warnings"]:
+        LOG.warning("%s", warning)
+    warnings = list(plan["warnings"])
+    ssh(cfg, f"umask 077; mkdir -- {shlex.quote(run_dir)}", timeout=60)
+    try:
+        mariadb: dict[str, Any] = {}
+        postgresql: dict[str, Any] = {}
+        containers: dict[str, Any] = {}
+        if plan["mariadb"]:
+            phase("mariadb")
+            for server in plan["mariadb"]:
+                own = copy.deepcopy(cfg)
+                # Users belong to a whole server; the grants of a single database cannot be told apart.
+                own["backup"]["mariadb_users_enabled"] = server["only"] is None
+                own["backup"]["mariadb_policy_users_enabled"] = server["only"] is None
+                part = backup_databases(own, run_dir, server["instance"], server["only"])
+                mariadb[server["label"]] = {"version": server["version"], **part}
+        if plan["postgresql"]:
+            phase("postgresql")
+            for server in plan["postgresql"]:
+                postgresql[server["label"]] = dump_postgres_instance(cfg, run_dir, server["instance"], server["only"])
+        if plan["containers"]:
+            phase("container")
+            containers = store_containers(cfg, run_dir, plan["containers"])
+        sqlite: dict[str, Any] = {"database_count": 0, "compressed_bytes": 0, "files": {}, "failed": []}
+        filesystem: dict[str, Any] = {"sources": {}}
+        volumes: dict[str, Any] = {"volume_count": 0, "stored_bytes": 0, "volumes": {}, "failed": []}
+        if configured_backup_paths(cfg) or plan["volumes"]:
+            phase("sqlite")
+            sqlite = backup_sqlite(cfg, run_dir, sqlite_roots(cfg, plan["data_directories"], plan["volumes"]))
+            replaced = sqlite_live_files(sqlite)
+            warnings += [f"SQLite {item['instance']} nur als Rohkopie: {item['reason']}" for item in sqlite["failed"]]
+            phase("filesystem")
+            filesystem = backup_filesystems(cfg, "", run_dir, None, plan["data_directories"], replaced)
+            phase("volumes")
+            volumes = backup_docker_volumes(cfg, run_dir, plan["volumes"], replaced)
+            if volumes["failed"]:
+                raise RuntimeError("; ".join(f"Docker-Volume {item['instance']}: {item['reason']}" for item in volumes["failed"]))
+        phase("finalize")
+        run_bytes = int(ssh(cfg, f"du -sb -- {shlex.quote(run_dir)}", capture=True, timeout=1800).stdout.split()[0])
+        finished = datetime.now().astimezone()
+        report = {
+            "status": "ok",
+            "type": "application",
+            "application": order["application"],
+            "policy": order["policy"],
+            "order_id": order_id,
+            "run_id": run_id,
+            "source_hostname": socket.getfqdn(),
+            "target_hostname": str(cfg["backup"]["expected_remote_hostname"]),
+            "started_at": started.isoformat(),
+            "finished_at": finished.isoformat(),
+            "duration_seconds": round((finished - started).total_seconds(), 3),
+            "logical_run_bytes": run_bytes,
+            "sources": order["sources"],
+            "exclude_patterns": configured_exclude_patterns(cfg),
+            "content_hashes": run_content_hashes(run_dir),
+            "run_content_sha256": run_content_fingerprint(run_dir),
+            "mariadb": mariadb,
+            "postgresql": postgresql,
+            "containers": containers,
+            "filesystem": filesystem,
+            "sqlite": sqlite,
+            "docker_volumes": volumes,
+            "warnings": warnings,
+        }
+        retry("Abschluss des Laufs", attempts, lambda: write_remote_json(cfg, f"{run_dir}/manifest.json", report))
+        retry("Abschluss des Laufs", attempts, lambda: write_remote_json(cfg, f"{run_dir}/.backup-ok", report))
+        return report
+    except BaseException:
+        # Half a run is of no use and would only take space until the portal clears it away.
+        try:
+            ssh(cfg, f"rm -rf -- {shlex.quote(run_dir)}", timeout=600)
+        except Exception as exc:
+            LOG.warning("Unvollstaendiger Lauf %s nicht entfernt, das Portal raeumt ihn weg: %s", run_dir, exc)
+        raise
+
+
+def application_summary(report: dict[str, Any]) -> dict[str, Any]:
+    """Shorten the report for the portal; lists that grow with the data stay in the manifest on the target."""
+    return {
+        "mariadb": {label: list(part["databases"]) for label, part in report["mariadb"].items()},
+        "postgresql": {label: list(part["databases"]) for label, part in report["postgresql"].items()},
+        "filesystem": {
+            source: {key: part[key] for key in ("logical_bytes", "stored_bytes", "exclude_patterns")}
+            for source, part in report["filesystem"]["sources"].items()
+        },
+        "docker_volumes": {
+            name: {"status": part["status"], "reason": part["reason"], "stored_bytes": part.get("stored_bytes")}
+            for name, part in report["docker_volumes"]["volumes"].items()
+        },
+        "containers": report["containers"],
+        "sqlite_databases": report["sqlite"]["database_count"],
+        "warnings": report["warnings"][:50],
+        "run_content_sha256": report["run_content_sha256"],
+    }
+
+
+def application_contents(report: dict[str, Any]) -> str:
+    counts = [
+        (sum(len(part["databases"]) for key in ("mariadb", "postgresql") for part in report[key].values()), "Datenbank(en)"),
+        (len(report["filesystem"]["sources"]), "Ordner"),
+        (report["docker_volumes"]["volume_count"], "Volume(s)"),
+        (len(report["containers"]), "Container"),
+    ]
+    return ", ".join(f"{count} {label}" for count, label in counts if count)
+
+
+def mail_application(
+    cfg: dict[str, Any], order: dict[str, Any], run_id: str, report: dict[str, Any] | None, error: str,
+) -> None:
+    """Send the mail the application policy asks for; a finished run with warnings counts as a failure to report."""
+    warnings = (report or {}).get("warnings", [])
+    troubled = report is None or bool(warnings)
+    wanted = (troubled and order.get("mail_on_failure")) or (report is not None and order.get("mail_on_success"))
+    if not wanted:
+        return
+    name = str(order["application"]["name"])
+    rows = [
+        ("Applikation", name), ("Quelle", socket.getfqdn()), ("Backup-Policy", str(order["policy"]["name"])),
+        ("Backup-ID", run_id),
+    ]
+    if report is None:
+        tag, title = "FEHLER", "Applikations-Backup fehlgeschlagen"
+        rows += [("Phase", CURRENT_PHASE), ("Fehler", error)]
+    else:
+        tag, title = ("WARNUNG", "Applikations-Backup mit Warnungen") if warnings else ("OK", "Applikations-Backup erfolgreich")
+        rows += [
+            ("Inhalt", application_contents(report)), ("Volumen", format_size(int(report["logical_run_bytes"]))),
+            ("Dauer", f"{report['duration_seconds']:.1f} Sekunden"), *(("Warnung", item) for item in warnings[:20]),
+        ]
+    try:
+        send_mail(
+            cfg, f"[App-Backup-{tag}] {name} auf {socket.getfqdn()}", title,
+            "\n".join(f"{label}: {value}" for label, value in rows), success=not troubled, report_rows=rows,
+        )
+    except Exception:
+        LOG.exception("Mail zum Applikations-Backup konnte nicht gesendet werden")
+
+
+def run_application(cfg: dict[str, Any], order: dict[str, Any]) -> int:
+    """Carry out one order of the portal and report its outcome; the caller holds the run lock.
+
+    Nothing here ends up as a backup of the server: neither its state, nor its
+    mails, nor its interval.
+    """
+    global CURRENT_PHASE, CURRENT_RUN_ID
+    started = datetime.now().astimezone()
+    run_id = started.strftime("%Y%m%d%H%M%S") + f"{started.microsecond // 1000:03d}"
+    CURRENT_RUN_ID, CURRENT_PHASE = run_id, "start"
+    RUN_CONTENT_HASHES.clear()
+    report: dict[str, Any] | None = None
+    message = ""
+    order_id = int(order["id"])
+    label = f"{order['application']['name']} ({order['application']['slug']})"
+    LOG.info("Applikations-Backup %s gestartet: Lauf %s, Auftrag %s", label, run_id, order_id)
+    if report_application(cfg, order_id, {"status": "running", "run_id": run_id, "phase": "start"}, attempts=2) is None:
+        LOG.error("Das Portal kennt den Auftrag %s nicht mehr; es wird nichts gesichert", order_id)
+        return 2
+    try:
+        report = execute_application_backup(application_config(cfg, order), order, run_id)
+        message = f"{application_contents(report)}, {format_size(int(report['logical_run_bytes']))}"
+        if report["warnings"]:
+            message += "; Warnung: " + "; ".join(report["warnings"][:3])
+        LOG.info("APPLIKATIONS-BACKUP OK: %s run=%s %s", label, run_id, message)
+    except Exception as exc:
+        message = failure_reason(exc)
+        if bool(cfg.get("logging", {}).get("include_traceback", True)):
+            LOG.exception("APPLIKATIONS-BACKUP FEHLGESCHLAGEN: %s: %s", label, exc)
+        else:
+            LOG.error("APPLIKATIONS-BACKUP FEHLGESCHLAGEN: %s: %s", label, exc)
+    log_text, truncated = PORTAL_LOG_HANDLER.snapshot() if PORTAL_LOG_HANDLER else ("", False)
+    finished = datetime.now().astimezone()
+    payload = {
+        "status": "success" if report else "failure", "run_id": run_id, "phase": "fertig" if report else CURRENT_PHASE,
+        "message": message[:2000], "duration_seconds": round((finished - started).total_seconds(), 3),
+        "log_text": log_text, "truncated": truncated, "report": application_summary(report) if report else {},
+    }
+    if report:
+        payload["size_bytes"] = int(report["logical_run_bytes"])
+    report_application(cfg, order_id, payload, attempts=APPLICATION_REPORT_ATTEMPTS)
+    mail_application(cfg, order, run_id, report, message)
+    return 0 if report else 2
+
+
+def list_applications(cfg: dict[str, Any]) -> int:
+    """Print the applications of this server, for a call by a person or another agent."""
+    try:
+        listed = status_api_post(cfg, application_endpoint(cfg), {})["applications"]
+    except Exception as exc:
+        print(f"Applikationen nicht abgerufen: {portal_refusal(exc)}", file=sys.stderr)
+        return 2
+    if not listed:
+        print("Diesem Server ist im Portal keine Applikation zugeordnet.")
+    for item in listed:
+        print(f"{item['slug']}\t{item['name']}\t{item['schedule']}\tletztes Backup: {item.get('last_success_at') or 'keines'}")
+    return 0
+
+
+def start_application(cfg: dict[str, Any], slug: str, wait: bool) -> int:
+    """Back up one application because somebody called the agent on the server itself.
+
+    It starts at once if nothing else runs here. Otherwise the order waits at
+    the portal, and the minute poll takes it once the server backup is done.
+    Returns 0 after a finished backup, 2 after a failure and 3 if it waits.
+    """
+    try:
+        if not APPLICATION_SLUG.fullmatch(slug):
+            raise RuntimeError(f"ungueltiger Kurzname: {slug!r}")
+        trigger = application_endpoint(cfg, "/trigger")
+        handle = None
+        for attempt in range(APPLICATION_LOCK_ATTEMPTS):
+            # The minute poll holds the lock for a moment; a backup holds it for long.
+            handle = acquire_local_lock(cfg)
+            if handle is not None:
+                break
+            if attempt + 1 < APPLICATION_LOCK_ATTEMPTS:
+                time.sleep(1)
+        try:
+            answer = status_api_post(cfg, trigger, {"application": slug, "claim": handle is not None})
+            if isinstance(answer.get("application_run"), dict):
+                return run_application(cfg, answer["application_run"])
+        finally:
+            if handle is not None:
+                handle.close()
+        order_id = int(answer["run"]["id"])
+        reason = (
+            "das Backup des Servers hat Vorrang" if answer.get("server_backup_waiting")
+            else "auf diesem Server laeuft gerade ein anderes Backup"
+        )
+        print(f"Auftrag {order_id} fuer {slug} ist eingereiht: {reason}. Er startet danach von selbst.", flush=True)
+        if not wait:
+            return 3
+        deadline = time.monotonic() + APPLICATION_WAIT_SECONDS
+        while time.monotonic() < deadline:
+            time.sleep(10)
+            try:
+                state = status_api_post(cfg, application_endpoint(cfg, f"/runs/{order_id}/query"), {})["run"]
+            except Exception as exc:
+                if isinstance(exc, urllib.error.HTTPError) and exc.code < 500:
+                    raise
+                continue
+            if state["finished"]:
+                print(f"Auftrag {order_id}: {state['status']}, {state.get('message') or ''}", flush=True)
+                return 0 if state["status"] == "success" else 2
+        print(f"Auftrag {order_id} ist nach 24 Stunden noch nicht fertig.", file=sys.stderr)
+        return 3
+    except Exception as exc:
+        print(f"Applikations-Backup {slug} nicht gestartet: {portal_refusal(exc)}", file=sys.stderr)
+        return 2
+
+
 def main() -> int:
     global CURRENT_COMMAND_ID, ATTEMPT_STARTED_AT
     args = parse_args()
@@ -3706,6 +4324,10 @@ def main() -> int:
                 raise RuntimeError("Status-Heartbeat zum Backup-Portal fehlgeschlagen")
             LOG.info("Status-Heartbeat erfolgreich")
             return 0
+        if args.list_applications:
+            return list_applications(cfg)
+        if args.application:
+            return start_application(cfg, args.application.strip().lower(), args.wait)
         lock_handle = acquire_local_lock(cfg)
         if lock_handle is None:
             LOG.info("Backup-Agent ist bereits aktiv; dieser Aufruf wird uebersprungen")
@@ -3718,6 +4340,8 @@ def main() -> int:
                 return 2
             portal_schedule = result.get("schedule") if isinstance(result.get("schedule"), dict) else None
             if result.get("action") != "backup":
+                if isinstance(result.get("application_run"), dict):
+                    return run_application(cfg, result["application_run"])
                 return 0
             command = result
             CURRENT_COMMAND_ID = int(command["command_id"])

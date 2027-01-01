@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% from "application_macros.html" import target_fields %}
+{% block title %}Speicherziel anlegen · RAVEN{% endblock %}
+{% block content %}
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/applications">Applikationen</a><span class="sep">/</span><a href="/applications?tab=targets">Speicherziele</a></p><h1>Speicherziel anlegen</h1><p class="muted">Fertige Applikations-Backups werden vom RAVEN-Server dorthin verschoben.</p></div></div>
+<nav class="page-tabs" aria-label="Art des Speicherziels">{% for item in adapters %}<a{% if item.key == adapter.key %} class="active" aria-current="page"{% endif %} href="?adapter={{ item.key }}">{{ item.title }}</a>{% endfor %}</nav>
+<form method="post" action="/applications/targets" class="panel settings"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="adapter" value="{{ adapter.key }}">
+  {{ target_fields('', fields, none, 24, adapter.help) }}
+  <div class="setting-actions"><a class="secondary button" href="/applications?tab=targets">Abbrechen</a><button class="primary">Speicherziel anlegen</button></div>
+</form>
+{% endblock %}

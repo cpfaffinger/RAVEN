@@ -52,6 +52,7 @@
   </dl></article>
   <article class="panel"><div class="panel-head"><h2>Letzte Prüfung</h2><span class="status {{ (result.status or 'unknown')|lower }}">{{ result.status|status_label }}</span></div>{% if result.detail %}<ul class="plain-list">{% for line in result.detail.split('; ') %}<li>{{ line }}</li>{% endfor %}</ul>{% else %}<p class="muted">Der Checker hat diesen Server noch nicht geprüft.</p>{% endif %}</article>
 </section>
+{% if applications or (admin and client.agent_token_hash) %}<section class="panel"><div class="panel-head"><h2>Applikationen</h2>{% if admin %}<a href="/applications/new?client={{ client.id }}">Applikation anlegen</a>{% endif %}</div><div class="table-wrap"><table><thead><tr><th>Applikation</th><th>Zeitplan</th><th>Letztes Backup</th><th>Nächstes</th><th>Ablage</th></tr></thead><tbody>{% for item in applications %}<tr><td><a href="/applications/{{ item.id }}">{{ item.name }}</a></td><td>{{ item.schedule if item.active else 'pausiert' }}</td><td>{{ item.success.finished_at|ago if item.success else 'noch keines' }}</td><td>{{ item.next_slot.strftime('%d.%m. %H:%M') if item.next_slot else '–' }}</td><td>{{ item.target or 'RAVEN-Server' }}</td></tr>{% else %}<tr><td colspan="5" class="empty">Keine. Der ganze Server wird unabhängig davon gesichert.</td></tr>{% endfor %}</tbody></table></div></section>{% endif %}
 <section class="panel"><div class="panel-head"><h2>Letzte Läufe</h2><a href="?tab=history">Alle anzeigen</a></div>{{ command_table(commands[:5]) }}</section>
 
 {% elif tab == 'history' %}
