@@ -37,6 +37,8 @@ class Field:
     multiline: bool = False
     # (value, label) pairs turn the field into a selection.
     choices: tuple[tuple[str, str], ...] = ()
+    # The label of a button that asks the target for this value, see StorageAdapter.detect.
+    detect: str = ""
 
 
 class StorageAdapter:
@@ -89,6 +91,13 @@ class StorageAdapter:
     @classmethod
     def fetch_pin(cls, values: dict[str, str]) -> str:
         """Ask the server for its identity, to be pinned by the operator."""
+        raise NotImplementedError
+
+    def detect(self, key: str, current: str) -> tuple[str, str]:
+        """Ask the target for the value of a field; return it with a sentence for the operator.
+
+        ``current`` is what the form holds now.
+        """
         raise NotImplementedError
 
     # Operations

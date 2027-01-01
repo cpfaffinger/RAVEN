@@ -1955,5 +1955,31 @@ class MissingHomeAlarmTests(PortalTestCase):
                          {"BACKUP_TARGET_STORAGE"})
 
 
+class ErrorPageTests(PortalTestCase):
+    HTML = {"accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
+
+    def test_a_browser_gets_a_page_and_everything_else_json(self):
+        admin = self.session("admin")
+        form = {"csrf_token": admin.csrf_token, "name": "x"}
+        page = admin.post("/applications/targets", data={**form, "adapter": "<b>"}, headers=self.HTML)
+        self.assertEqual(page.status_code, 400)
+        self.assertIn("Eingabe ungültig", page.text)
+        self.assertIn("data-history-back", page.text)
+        self.assertIn("detail", admin.post("/applications/targets", data={**form, "adapter": "x"}).json())
+        missing = admin.post("/applications/targets", data=form, headers=self.HTML)
+        self.assertEqual(missing.status_code, 422)
+        self.assertIn("Eine Angabe fehlt", missing.text)
+        unknown = admin.get("/gibt-es-nicht", headers=self.HTML)
+        self.assertEqual(unknown.status_code, 404)
+        self.assertIn("Diese Seite gibt es nicht", unknown.text)
+
+    def test_the_way_to_the_login_and_the_api_stay_as_they_were(self):
+        self.assertEqual(self.client().get("/policies", headers=self.HTML).status_code, 303)
+        answer = self.session("admin").get("/api/v1/applications", headers=self.HTML)
+        self.assertEqual(answer.status_code, 401)
+        self.assertEqual(answer.headers["www-authenticate"], "Bearer")
+        self.assertIn("detail", answer.json())
+
+
 if __name__ == "__main__":
     unittest.main()

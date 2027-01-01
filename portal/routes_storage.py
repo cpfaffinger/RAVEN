@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 from typing import Any
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 import applications
 import storage
@@ -61,6 +62,7 @@ def form_fields(adapter: type[storage.StorageAdapter], values: dict[str, str] | 
         {
             "key": field.key, "label": field.label, "hint": field.hint, "secret": field.secret,
             "placeholder": field.placeholder, "multiline": field.multiline, "choices": field.choices,
+            "detect": field.detect,
             "stored": bool(field.secret and values and values.get(field.key)),
             "required": field.required and not (field.secret and values),
             "value": "" if field.secret else (values or {}).get(field.key, field.default),
@@ -108,6 +110,46 @@ def storage_target_create(
     applications.APPLICATION_WAKEUP.set()
     following = "den Hostschlüssel abrufen" if kind.pinned else "die Verbindung prüfen"
     return back(f"/applications/targets/{target_id}", f"Speicherziel angelegt. Jetzt {following}")
+
+
+@router.post("/applications/targets/detect")
+def storage_target_detect(
+    request: Request,
+    field: str = Form(...),
+    adapter: str = Form(""),
+    target_id: str = Form(""),
+    csrf_token: str = Form(...),
+    submitted: dict[str, str] = Depends(submitted_fields),
+):
+    """Ask a target for the value of a field, with what the form holds now; nothing is stored."""
+    user = require_user(request, admin=True)
+    verify_csrf(user, csrf_token)
+    stored, pin = None, ""
+    number = optional_number(target_id, 1, 2**62, "Speicherziel")
+    if number:
+        with db() as connection:
+            target = require_target(connection, number)
+        kind, stored, pin = adapter_of(target), target_values(target), str(target["pin"])
+    else:
+        kind = ADAPTERS.get(adapter)
+    wanted = next((item for item in kind.fields if item.key == field and item.detect), None) if kind else None
+    if not wanted:
+        raise HTTPException(404, "Diesen Wert kann das Speicherziel nicht ermitteln")
+    current = submitted.get(field, "")
+    try:
+        # The field itself is what is missing, so its example stands in for the check.
+        values = checked_values(kind, {**submitted, field: wanted.placeholder}, stored)
+        if kind.pinned and not (pin and stored and kind.pin_subject(values) == kind.pin_subject(stored)):
+            # Used for this one login only; pinning it stays a step of its own.
+            pin = kind.fetch_pin(values)
+        with kind(values, pin=pin) as storage_target:
+            value, message = storage_target.detect(field, current)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (storage.StorageError, OSError, subprocess.SubprocessError) as exc:
+        raise HTTPException(502, f"Nicht ermittelt: {exc}") from exc
+    audit(request, "storage_target.detect", kind.address(values), field, user_id=user["id"])
+    return JSONResponse({"value": value, "message": message})
 
 
 @router.get("/applications/targets/{target_id}", response_class=HTMLResponse)

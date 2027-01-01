@@ -308,6 +308,8 @@ Fertige Applikations-Backups kann RAVEN auf ein anderes System verschieben. Der 
 
 RAVEN führt ein **Inventar** aller Stände und liest jedes Ziel regelmäßig neu ein (Standard: alle 24 Stunden, jederzeit von Hand). Der Re-Index erkennt fehlende und beschädigte Stände und nimmt auf, was schon am Ziel lag. Ist ein Ziel nicht erreichbar, ändert sich am Inventar nichts. Die Aufbewahrung gilt über alle Orte hinweg; vor jedem Löschen wird das Ziel neu gelesen.
 
+Beim Anlegen eines SFTP-Ziels trägt **Home-Ordner ermitteln** den Home-Ordner des Benutzers ein. RAVEN meldet sich dafür einmal mit den eingegebenen Daten an und speichert nichts; ein Unterordner wie `raven/apps` bleibt erhalten und wird angehängt.
+
 Zugangsdaten liegen verschlüsselt in SQLite und gehen nur über die Umgebung an `rclone`, nie über die Kommandozeile. Die Backups selbst sind am Ziel **nicht zusätzlich verschlüsselt**. Bei SFTP bestimmt der Zielserver die Dateirechte; der Ordner sollte nur dem verwendeten Konto offenstehen (`chmod 700`).
 
 **Neuen Adapter ergänzen:** eine Klasse nach dem Interface `StorageAdapter` in `portal/storage.py` schreiben und in `portal/storage_adapters.py` eintragen. Sie nennt ihre Felder und setzt acht Operationen um (auflisten, lesen, schreiben, Datei und Ordner hochladen, Ordner herunterladen, Datei und Ordner löschen). Formular, Verschlüsselung, Übertragung, Inventar und Aufbewahrung kommen ohne Änderung damit zurecht. Für alles, was `rclone` spricht (WebDAV, SMB, Azure), reicht eine Unterklasse von `RcloneAdapter`.

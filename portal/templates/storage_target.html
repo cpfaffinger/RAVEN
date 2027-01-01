@@ -18,7 +18,7 @@
 </section>
 <section class="panel"><div class="panel-head"><h2>Inventar</h2><span class="muted">{{ backup_count }} Einträge{{ ', neueste 200' if backup_count > 200 }}</span></div>{{ backup_table(backups, true) }}</section>
 {% else %}
-<form method="post" action="/applications/targets/{{ target.id }}" class="panel settings"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+<form method="post" action="/applications/targets/{{ target.id }}" class="panel settings" data-detect-url="/applications/targets/detect" data-target-id="{{ target.id }}"><input type="hidden" name="csrf_token" value="{{ csrf }}">
   {{ target_fields(target.name, fields, target.bandwidth_mbytes, target.reindex_hours, help) }}
   <div class="setting-actions"><button class="primary">Speicherziel speichern</button></div>
 </form>

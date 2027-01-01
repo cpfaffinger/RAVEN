@@ -42,6 +42,7 @@ AUDIT_LABELS = {
     "storage_target.host_key": "Hostschlüssel eines Speicherziels gepinnt",
     "storage_target.reindex": "Re-Index eines Speicherziels angefordert",
     "storage_target.test": "Speicherziel geprüft",
+    "storage_target.detect": "Home-Ordner eines Speicherziels ermittelt",
     "storage_target.update": "Speicherziel geändert",
     "backup.trigger": "Backup manuell angefordert",
     "backup.download": "Datei aus Backup geladen",

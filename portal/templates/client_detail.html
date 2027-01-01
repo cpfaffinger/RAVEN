@@ -11,7 +11,7 @@
 {% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
 {% if client.reported_hostname %}<div class="alert warning"><strong>Hostname geändert.</strong> Der Agent meldet sich seit {{ client.reported_hostname_at|stamp }} als <code>{{ client.reported_hostname }}</code>, hinterlegt ist <code>{{ client.source_hostname }}</code>. Bis der neue Name übernommen ist, laufen keine Backups.{% if admin %}<form method="post" action="/clients/{{ client.id }}/hostname" class="alert-action"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="source_hostname" value="{{ client.reported_hostname }}"><button class="primary">Neuen Hostnamen übernehmen</button></form>{% endif %}</div>{% endif %}
 {% macro deployment_form() %}
-<form method="post" action="/clients/{{ client.id }}/token" class="setting"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+<form method="post" data-plain action="/clients/{{ client.id }}/token" class="setting"><input type="hidden" name="csrf_token" value="{{ csrf }}">
   {% if already_deployed %}<div><h2>Agent erneut ausliefern</h2><p class="muted">Installiert Agent, Konfiguration, SSH- und Cron-Block frisch und vergibt ein neues Agent-Token.</p></div>
   <div class="setting-body"><div class="options">{{ option('rotate_ssh_key', 'Neuen SSH-Schlüssel erzeugen', true, 'Der bisherige verliert sofort seinen Zugang') }}{{ option('run_initial_backup', 'Danach sofort ein vollständiges Backup starten', false) }}</div>
   {% else %}<div><h2>Agent ausliefern</h2><p class="muted">Das Portal liefert Skript und Konfiguration. Auf der Quelle wird nur der erzeugte Curl-Befehl als root ausgeführt.</p></div>

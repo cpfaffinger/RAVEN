@@ -36,6 +36,18 @@ FLAGS = (
     "--transfers=2", "--checkers=4", "--buffer-size=4M",
 )
 BASE_ENVIRONMENT = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "C.UTF-8", "RCLONE_CONFIG": "/dev/null"}
+# What rclone reports of the connection, in words that say what to look at.
+KNOWN_ERRORS = (
+    ("unable to authenticate", "Anmeldung abgelehnt: Benutzer, Schlüssel oder Passwort passen nicht"),
+    ("knownhosts: key mismatch", "Der Server zeigt einen anderen Hostschlüssel als den hinterlegten"),
+    ("no such host", "Der Hostname ist nicht bekannt"),
+    ("connection refused", "Der Server nimmt auf diesem Port keine Verbindung an"),
+    ("i/o timeout", "Der Server antwortet nicht"),
+    ("InvalidAccessKeyId", "Den Access Key kennt der Speicher nicht"),
+    ("SignatureDoesNotMatch", "Der Secret Key passt nicht zum Access Key"),
+    ("NoSuchBucket", "Den Bucket gibt es nicht"),
+)
+HOME_LINE_RE = re.compile(r'Relative path resolved to "(/[^"\n]*)"')
 MISSING_RCLONE = "rclone ist auf dem Portalserver nicht installiert"
 
 PATH_RE = re.compile(r"^/?[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
@@ -48,7 +60,10 @@ REGION_RE = re.compile(r"^[a-z0-9-]{0,40}$")
 def validated_path(value: str) -> str:
     path = value.rstrip("/")
     if not PATH_RE.fullmatch(path) or any(part in {".", ".."} for part in path.split("/")):
-        raise ValueError("Der Zielpfad darf nur Buchstaben, Ziffern, Punkt, _ und - enthalten, zum Beispiel /srv/raven")
+        raise ValueError(
+            "Der Zielordner muss ein Ordner wie /srv/raven sein, aus Buchstaben, Ziffern, Punkt, _ und - "
+            "und ohne Leerzeichen; / allein geht nicht"
+        )
     return path
 
 
@@ -93,7 +108,23 @@ class RcloneAdapter(StorageAdapter):
     def run(
         self, *arguments: str, timeout: int = QUICK_TIMEOUT, stdin: str | None = None, missing_ok: bool = False,
     ) -> str:
-        command = [RCLONE, *arguments, *FLAGS]
+        code, text, detail = self.execute([*arguments, *FLAGS], timeout, stdin)
+        if code == 0 or (missing_ok and code in NOT_FOUND_CODES):
+            return text if code == 0 else ""
+        raise self.failure(code, detail)
+
+    def failure(self, code: int, detail: str) -> StorageError:
+        """Turn what rclone wrote into the error of an operation."""
+        # rclone starts each line with the time, which the inventory keeps itself.
+        # The debug lines of a login hold the secrets.
+        lines = [LOG_TIME_RE.sub("", line).strip() for line in detail.splitlines() if line.strip()]
+        lines = [line for line in lines if not line.startswith("DEBUG")]
+        last = lines[-1] if lines else f"rclone endete mit Status {code}"
+        return StorageError(next((text for known, text in KNOWN_ERRORS if known in last), last)[:500])
+
+    def execute(self, arguments: list[str], timeout: int, stdin: str | None = None) -> tuple[int, str, str]:
+        """Run rclone with the connection of this target; return its status, its output and the end of its log."""
+        command = [RCLONE, *arguments]
         if self.bandwidth_mbytes:
             command.append(f"--bwlimit={int(self.bandwidth_mbytes)}M")
         # Files instead of pipes: a listing can outgrow a pipe while nobody reads it.
@@ -115,12 +146,8 @@ class RcloneAdapter(StorageAdapter):
             output.seek(0)
             errors.seek(0)
             text = output.read().decode("utf-8", "replace")
-            detail = errors.read()[-4000:].decode("utf-8", "replace")
-        if code == 0 or (missing_ok and code in NOT_FOUND_CODES):
-            return text if code == 0 else ""
-        # rclone starts each line with the time, which the inventory keeps itself.
-        lines = [LOG_TIME_RE.sub("", line).strip() for line in detail.splitlines() if line.strip()]
-        raise StorageError((lines[-1] if lines else f"rclone endete mit Status {code}")[:500])
+            detail = errors.read()[-16000:].decode("utf-8", "replace")
+        return code, text, detail
 
     def wait(self, process: Any, timeout: int) -> int:
         deadline = time.monotonic() + timeout
@@ -177,7 +204,8 @@ class SftpAdapter(RcloneAdapter):
         Field("host", "Hostname", placeholder="storage.example.com"),
         Field("port", "SSH-Port", default="22"),
         Field("username", "Benutzer", placeholder="raven"),
-        Field("path", "Zielordner", "Absolut oder relativ zum Startordner des Benutzers", placeholder="/srv/raven-apps"),
+        Field("path", "Zielordner", "Absolut oder relativ zum Home-Ordner des Benutzers", placeholder="/srv/raven-apps",
+              detect="Home-Ordner ermitteln"),
         Field("login", "Anmeldung", default="key", choices=(("key", "Privater Schlüssel"), ("password", "Passwort"))),
         Field("private_key", "Privater SSH-Schlüssel", "OpenSSH-Format, ohne Passphrase", secret=True, required=False,
               multiline=True, placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"),
@@ -195,7 +223,7 @@ class SftpAdapter(RcloneAdapter):
             raise ValueError("Benutzername ist ungültig")
         result = {
             "host": host, "port": str(int(values["port"])), "username": values["username"],
-            "path": validated_path(values["path"]), "login": values["login"],
+            "path": validated_path(values["path"].removeprefix("~/")), "login": values["login"],
         }
         # Only the secret in use is kept.
         if values["login"] == "key":
@@ -226,7 +254,12 @@ class SftpAdapter(RcloneAdapter):
         try:
             return mirror_module.normalized_host_key(process.stdout, values["host"], int(values["port"]))
         except ValueError as exc:
-            raise StorageError(f"Hostschlüssel konnte nicht gelesen werden: {(process.stderr or str(exc)).strip()[-300:]}") from exc
+            place = f"{values['host']}:{values['port']}"
+            reason = (
+                f"Der Hostname {values['host']} ist nicht bekannt" if "not known" in process.stderr
+                else f"Unter {place} antwortet kein SSH-Server" if not process.stdout.strip() else str(exc)
+            )
+            raise StorageError(reason) from exc
 
     def __enter__(self) -> "SftpAdapter":
         if not self.pin.strip():
@@ -244,6 +277,26 @@ class SftpAdapter(RcloneAdapter):
     def __exit__(self, *details: object) -> None:
         super().__exit__(*details)
         self.known_hosts.close()
+
+    def detect(self, key: str, current: str) -> tuple[str, str]:
+        """Find out the home of the user. SFTP has no variable for it; rclone names it when it logs in."""
+        code, _text, detail = self.execute(
+            ["backend", "features", f"{REMOTE}:", "--contimeout=30s", "--log-level=DEBUG"], QUICK_TIMEOUT
+        )
+        if code != 0:
+            raise self.failure(code, detail)
+        found = HOME_LINE_RE.search(detail)
+        if not found:
+            raise StorageError("Der Server hat den Home-Ordner nicht genannt; bitte den Zielordner von Hand eintragen")
+        home = found.group(1).rstrip("/")
+        folder = current.strip().removeprefix("~").strip("/") if not current.strip().startswith("/") else ""
+        if folder:
+            return f"{home}/{folder}", f"Der Home-Ordner von {self.values['username']} ist {home or '/'}"
+        return home or "/", (
+            f"Das ist der Home-Ordner von {self.values['username']}. "
+            + (f"Ein eigener Unterordner ist übersichtlicher, etwa {home}/raven-apps" if home
+               else "Bitte einen Unterordner anhängen, etwa /raven-apps")
+        )
 
     def options(self) -> dict[str, str]:
         login = (

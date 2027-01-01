@@ -8,9 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from application_inventory import application_loop, reset_interrupted
 from applications import APPLICATION_STOP, APPLICATION_WAKEUP
@@ -69,6 +72,40 @@ async def security_headers(request: Request, call_next):
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
     response.headers["Cache-Control"] = "no-store"
     return response
+
+
+ERROR_TITLES = {
+    400: "Eingabe ungültig", 403: "Kein Zugriff", 404: "Nicht gefunden", 409: "Geht gerade nicht",
+    422: "Eingabe unvollständig", 502: "Gegenstelle antwortet nicht",
+}
+
+
+def wants_page(request: Request) -> bool:
+    """Tell a browser that opens a page from agents, the API and scripts, which read the error as JSON."""
+    return "text/html" in request.headers.get("accept", "") and not request.url.path.startswith("/api/")
+
+
+def error_page(request: Request, status: int, detail: str) -> HTMLResponse:
+    return render(request, "error.html", {
+        "status": status, "title": ERROR_TITLES.get(status, "Das hat nicht geklappt"), "detail": detail,
+        "retry": request.method == "POST",
+    }, status)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error(request: Request, exc: StarletteHTTPException):
+    # Below 400 it is the way to the login.
+    if exc.status_code < 400 or not wants_page(request):
+        return await http_exception_handler(request, exc)
+    detail = "Diese Seite gibt es nicht." if exc.detail == "Not Found" else str(exc.detail)
+    return error_page(request, exc.status_code, detail)
+
+
+@app.exception_handler(RequestValidationError)
+async def input_error(request: Request, exc: RequestValidationError):
+    if not wants_page(request):
+        return await request_validation_exception_handler(request, exc)
+    return error_page(request, 422, "Eine Angabe fehlt oder ist keine gültige Zahl.")
 
 
 @app.on_event("startup")

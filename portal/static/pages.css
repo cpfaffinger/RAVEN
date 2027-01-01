@@ -96,6 +96,8 @@
 .more[open] > summary { margin-bottom: 12px; }
 .more + .more { margin-top: 10px; }
 .alert-action { margin-top: 10px; }
+.settings > .form-error { margin: 0 var(--pad) 18px; }
+.setting-body > .form-error { margin: 0; }
 .flush-top { margin-top: calc(-1 * var(--pad)); }
 .flush-top thead th { border-top: 0; }
 .compact-table { min-width: 420px; }

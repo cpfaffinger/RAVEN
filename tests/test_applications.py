@@ -1093,6 +1093,87 @@ class RcloneAdapterTests(unittest.TestCase):
             pass
 
 
+class DetectTests(ApplicationTestCase):
+    """The button that asks an SFTP server for the home of the user."""
+
+    FORM = {
+        "adapter": "sftp", "field": "path", "field_host": "box.example.com", "field_port": "22", "field_username": "u1",
+        "field_login": "key", "field_private_key": RcloneAdapterTests.KEY, "field_path": "",
+    }
+    LOG = (
+        '2027/01/01 12:00:00 DEBUG : Setting key_pem="GEHEIM" for "raven" from environment variable\n'
+        '2027/01/01 12:00:01 DEBUG : sftp://u1@box/: Relative path resolved to "%s"\n'
+    )
+
+    def setUp(self):
+        super().setUp()
+        self.admin = self.session("admin")
+        self.home, self.status, self.pins, self.detail = "/home/u1", 0, [], None
+        patchers = (
+            mock.patch.object(storage_rclone.SftpAdapter, "fetch_pin", side_effect=self.fetch_pin),
+            mock.patch.object(storage_rclone.SftpAdapter, "execute", autospec=True, side_effect=self.rclone),
+        )
+        self.fetched = 0
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fetch_pin(self, values):
+        self.fetched += 1
+        return "box ssh-ed25519 NEU"
+
+    def rclone(self, adapter, arguments, timeout, stdin=None):
+        self.pins.append(adapter.pin)
+        return self.status, "", self.detail or self.LOG % self.home
+
+    def ask(self, **changes):
+        return self.admin.submit("/applications/targets/detect", **{**self.FORM, **changes})
+
+    def test_the_home_is_found_and_a_subfolder_kept(self):
+        for home, typed, expected in (
+            ("/home/u1", "", "/home/u1"), ("/home/u1", "raven/apps", "/home/u1/raven/apps"),
+            ("/home/u1", "~/raven", "/home/u1/raven"), ("/home/u1", "~", "/home/u1"),
+            ("/home/u1", "/srv/alt", "/home/u1"), ("/", "", "/"), ("/", "raven", "/raven"),
+        ):
+            with self.subTest(home=home, typed=typed):
+                self.home = home
+                response = self.ask(field_path=typed)
+                self.assertEqual((response.status_code, response.json()["value"]), (200, expected), response.text)
+        self.assertEqual(self.rows("SELECT * FROM storage_targets"), [])
+
+    def test_a_stored_target_lends_its_secret_and_its_pinned_key(self):
+        self.admin.submit("/applications/targets", name="Box", **{
+            key: value for key, value in self.FORM.items() if key != "field"} | {"field_path": "/srv/a"})
+        target = self.row("SELECT id FROM storage_targets")["id"]
+        self.execute("UPDATE storage_targets SET pin='box ssh-ed25519 ALT'")
+        response = self.ask(target_id=str(target), adapter="", field_private_key="")
+        self.assertEqual((response.status_code, self.pins, self.fetched), (200, ["box ssh-ed25519 ALT"], 0), response.text)
+        self.ask(target_id=str(target), field_private_key="", field_host="neu.example.com")
+        self.assertEqual((self.pins[-1], self.fetched), ("box ssh-ed25519 NEU", 1))
+
+    def test_errors_are_plain_and_hold_no_secret(self):
+        self.status = 1
+        self.detail = self.LOG % "/x" + "2027/01/01 12:00:02 Failed to backend: NewFs: couldn't connect SSH: ssh: unable to authenticate\n"
+        response = self.ask()
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("Anmeldung abgelehnt", response.json()["detail"])
+        self.detail = self.LOG % "/x"
+        self.assertNotIn("GEHEIM", self.ask().text)
+        self.status, self.detail = 0, "DEBUG : nichts"
+        self.assertIn("nicht genannt", self.ask().json()["detail"])
+        self.assertIn("Hostname fehlt", self.ask(field_host="").json()["detail"])
+
+    def test_only_an_administrator_and_only_what_can_be_asked(self):
+        self.assertEqual(self.ask(field="host").status_code, 404)
+        self.assertEqual(self.ask(adapter="s3").status_code, 404)
+        self.assertEqual(self.ask(target_id="99").status_code, 404)
+        self.assertEqual(self.ask(csrf_token="falsch").status_code, 403)
+        self.assertEqual(self.session("viewer").submit("/applications/targets/detect", **self.FORM).status_code, 403)
+        page = self.admin.get("/applications/targets/new?adapter=sftp").text
+        self.assertIn('data-detect="path"', page)
+        self.assertNotIn("data-detect=", self.admin.get("/applications/targets/new?adapter=s3").text)
+
+
 class CheckerTests(ApplicationTestCase):
     NOW = datetime(2027, 1, 10, 12, 0, tzinfo=timezone.utc)
 
