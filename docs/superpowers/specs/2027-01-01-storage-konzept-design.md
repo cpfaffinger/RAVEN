@@ -1,6 +1,6 @@
 # Speicherkonzept: ein Ort für alle Ziele
 
-Stand: 01.01.2027. Status: Entwurf, noch nicht freigegeben. Es ist nichts davon gebaut.
+Stand: 01.01.2027. Status: Entwurf. Schritt 0 (Probe) ist erledigt, gebaut ist noch nichts.
 
 ## Worum es geht
 
@@ -159,7 +159,7 @@ Jeder Schritt ist für sich nutzbar, wird einzeln ausgeliefert und lässt sich z
 
 | Schritt | Ergebnis | Risiko |
 | --- | --- | --- |
-| 0. Probe | ein Ticket an einem Ziel mit Testordner: Ablauf, Beschränkung, kein Aussperren, Tempo | gering |
+| 0. Probe (erledigt) | ein Ticket an einem Ziel mit Testordner: Ablauf, Beschränkung, kein Aussperren, Tempo | gering |
 | 1. Zentrale Ziele | eine Seite **Speicherziele**, Spiegel-Zugänge übernommen, Verhalten unverändert | mittel |
 | 2. Ablage in der Policy | gemeinsames Inventar, Kopien ersetzen den Spiegel-Worker, Seite **Spiegelserver** entfällt | hoch |
 | 3. Direkt für Applikationen | erster echter Einsatz mit kleinen Datenmengen | mittel |
@@ -168,9 +168,26 @@ Jeder Schritt ist für sich nutzbar, wird einzeln ausgeliefert und lässt sich z
 
 In Schritt 2 laufen Spiegel-Worker und neue Kopien nie gleichzeitig auf dasselbe Ziel. Vorher wird der Bestand der Spiegel nur eingelesen und mit dem RAVEN-Server verglichen. Erst wenn beides übereinstimmt, wird umgeschaltet.
 
+## Ergebnis der Probe
+
+Am 01.01.2027 an einem Ziel mit Shell, mit Wegwerf-Empfänger, Testordner und drei befristeten Schlüsseln. Alles ist wieder entfernt, der feste Zugang blieb unverändert.
+
+| Geprüft | Ergebnis |
+| --- | --- |
+| Schlüssel in `authorized_keys2` | wird angenommen |
+| Schreiben in den eigenen Lauf | geht, Prüfsumme stimmt |
+| Abgeschnittene Datei | erkannt und verworfen |
+| Shell, fremde Befehle, `rsync`, SFTP, Port-Weiterleitung | abgelehnt |
+| `..`, absoluter Pfad, Link, fremde Datei löschen, `.backup-ok` | abgelehnt |
+| Ticket entzogen, SSH-Verbindung noch offen | der nächste Auftrag wird abgelehnt |
+| Schlüssel nach `expiry-time` | Anmeldung abgelehnt |
+| Tempo vom Quellserver | rund 10 MB/s zum Ziel, rund 155 MB/s zum RAVEN-Server |
+
+Das Tempo ist eine einzelne Messung mit 250 MB je Lauf über eine Verbindung. Beim RAVEN-Server wurde nur das Netz gemessen, ohne Schreiben auf die Platte. Ob das Ziel, die Strecke oder der Empfänger bremst, ist offen. Die übrigen Ziele wurden nicht mit einem echten Ticket geprüft.
+
 ## Grenzen von „direkt“
 
-- Der RAVEN-Server liegt nah an den Quellen. Ein entfernteres Ziel kann den nächtlichen Lauf verlängern, und solange hält der Agent Dumps und Archive offen. Schritt 0 misst das.
+- Der RAVEN-Server liegt nah an den Quellen. Ein entfernteres Ziel kann den nächtlichen Lauf verlängern, und solange hält der Agent Dumps und Archive offen. In der Probe war der Weg zum RAVEN-Server rund fünfzehnmal so schnell.
 - Explorer und Wiederherstellung holen Stände außerhalb erst über das Netz.
 - Das Portal bleibt nötig: ohne Portal kein Auftrag und kein Ticket. Die Daten laufen nicht mehr darüber, die Steuerung schon.
 
