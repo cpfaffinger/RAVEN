@@ -237,6 +237,8 @@ class PortalTestCase(unittest.TestCase):
         warnings.filterwarnings("ignore", ".*`name` is not the first parameter", DeprecationWarning)
         self.addCleanup(self.assert_no_worker_is_running)
         reset_portal()
+        # A test that started and stopped the whole portal leaves the signal to stop behind.
+        portal_applications.APPLICATION_STOP.clear()
         self.scratch = Path(tempfile.mkdtemp(dir=SCRATCH))
         self.addCleanup(shutil.rmtree, self.scratch, ignore_errors=True)
         for loop in WORKER_LOOPS:
