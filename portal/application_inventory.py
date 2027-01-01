@@ -21,6 +21,7 @@ from typing import Any, Iterator
 
 import applications
 import copies as server_copies
+import tickets
 
 from core import HOME_ROOT, LOG, db, format_size, now_iso, parsed_timestamp
 from storage import (
@@ -210,7 +211,7 @@ def reindex_target(target: sqlite3.Row) -> bool:
     An unreachable target changes nothing in the inventory: not seeing a backup
     is only news if the target answered.
     """
-    target_id = int(target["id"])
+    target_id, began = int(target["id"]), now_iso()
     try:
         with opened(target) as storage:
             runs: dict[tuple[str, str], dict[str, int]] = {}
@@ -223,10 +224,14 @@ def reindex_target(target: sqlite3.Row) -> bool:
                 known = {(row["slug"], row["run_id"]): row for row in connection.execute(
                     "SELECT * FROM backups WHERE kind='application' AND target_id=?", (target_id,)
                 ).fetchall()}
+                # An agent is writing these, or was when the list was made; closing the ticket enters them.
+                writing = {(row["slug"], row["run_id"]) for row in connection.execute(
+                    "SELECT slug,run_id FROM storage_tickets WHERE kind='application' AND target_id=? "
+                    "AND (closed_at IS NULL OR closed_at>=?)", (target_id, began)).fetchall()}
             seen: list[tuple[str, str, dict[str, Any]]] = []
             for (slug, run_id), files in runs.items():
                 before = known.get((slug, run_id))
-                if before and before["state"] == "deleting":
+                if (before and before["state"] == "deleting") or (slug, run_id) in writing:
                     continue
                 entry: dict[str, Any] = {"state": "stored", "size": sum(files.values()), "files": len(files)}
                 if applications.MARKER not in files:
@@ -257,7 +262,7 @@ def reindex_target(target: sqlite3.Row) -> bool:
         for slug, run_id, entry in seen:
             record(connection, slug, run_id, target_id, **entry)
         for (slug, run_id), before in known.items():
-            if (slug, run_id) in runs:
+            if (slug, run_id) in runs or (slug, run_id) in writing:
                 continue
             if before["state"] == "deleting":
                 connection.execute("DELETE FROM backups WHERE id=?", (before["id"],))
@@ -507,6 +512,145 @@ def transfer(row: sqlite3.Row, target: sqlite3.Row, copies: list[sqlite3.Row]) -
         transfer_state(row["id"], "failed", readable(exc))
 
 
+# Written by the agent itself
+
+
+SETTLING: set[str] = set()
+SETTLING_LOCK = threading.Lock()
+
+
+class Unfinished(StorageError):
+    """What an agent left at a target is no complete backup."""
+
+
+def issue_ticket(application: sqlite3.Row, run: sqlite3.Row, run_id: str, key: str) -> dict[str, Any]:
+    """Let the agent of an application write one run to its main target; return what it needs for that."""
+    slug, target_id = str(application["slug"]), int(application["effective_target_id"])
+    target = load_target(target_id)
+    with opened(target) as storage:
+        free = measure_space(storage, target_id)
+        target = load_target(target_id)
+        room = max(0, target["quota_bytes"] - (target["used_bytes"] or 0)) if target["quota_bytes"] else None
+        if room == 0 or free == 0:
+            raise StorageError("Am Ziel ist kein Platz mehr")
+        ticket, expires = tickets.fresh()
+        # Written down first: whatever happens from here on, close_tickets takes it back.
+        with db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if tickets.given(connection, int(run["id"])):
+                raise StorageError("Dieser Lauf hatte bereits ein Zugangsticket")
+            tickets.enter(
+                connection, ticket, target_id, int(application["client_id"]), "application", slug, run_id,
+                place(slug, run_id), key, expires, int(run["id"]),
+            )
+        tickets.grant(storage, ticket, expires, place(slug, run_id), key, room)
+    return {"ticket": ticket, "expires_at": expires.isoformat(), "target": target["name"], **tickets.access(target)}
+
+
+def settle(slug: str, run_id: str) -> None:
+    """Take back the tickets of a run and make the backup count if everything arrived.
+
+    Raises Unfinished if it did not, and any other StorageError if the target
+    cannot be asked; then the tickets stay open and it is tried again.
+    """
+    with db() as connection:
+        rows = connection.execute(
+            "SELECT * FROM storage_tickets WHERE kind='application' AND slug=? AND run_id=? ORDER BY created_at", (slug, run_id)
+        ).fetchall()
+    waiting = [row for row in rows if not row["closed_at"]]
+    if not waiting:
+        if any(row["outcome"] == "sealed" for row in rows):
+            return
+        raise Unfinished(rows[-1]["message"] if rows else "Für diesen Lauf gibt es kein Zugangsticket")
+    path, key = place(slug, run_id), f"{slug}/{run_id}"
+    with SETTLING_LOCK:
+        if key in SETTLING:
+            raise StorageError("Der Lauf wird gerade abgeschlossen")
+        SETTLING.add(key)
+    try:
+        for target_id in sorted({int(row["target_id"]) for row in waiting}):
+            settle_at(load_target(target_id), slug, run_id, path, [row["id"] for row in waiting if row["target_id"] == target_id])
+    finally:
+        with SETTLING_LOCK:
+            SETTLING.discard(key)
+
+
+def settle_at(target: sqlite3.Row, slug: str, run_id: str, path: str, ids: list[str]) -> None:
+    target_id = int(target["id"])
+    problem = ""
+    with db() as connection:
+        known = connection.execute(
+            "SELECT 1 FROM backups WHERE kind='application' AND slug=? AND run_id=? AND target_id=? AND state<>'incomplete'",
+            (slug, run_id, target_id)).fetchone()
+    with opened(target) as storage:
+        # First, so that nothing changes any more while it is looked at.
+        tickets.withdraw(storage, ids, [] if known else [path])
+        # What RAVEN brought there itself is none of the agent's work and was compared already.
+        files = {} if known else storage.list_files(path)
+        if files:
+            try:
+                text, _manifest = tickets.manifest_of(storage, path, run_id, files)
+                size = len(text.encode("utf-8"))
+                # One of another size was cut off while it was written.
+                if files.get(applications.MARKER) != size:
+                    storage.write_file(f"{path}/{applications.MARKER}", text)
+                    files[applications.MARKER] = size
+            except tickets.Incomplete as exc:
+                problem = readable(exc)
+    with db() as connection:
+        outcome = "unused" if not files else "incomplete" if problem else "sealed"
+        for ticket in ids:
+            tickets.close(connection, ticket, outcome, problem)
+        if files:
+            record(
+                connection, slug, run_id, target_id, "incomplete" if problem else "stored", note=problem,
+                completed_at=None if problem else now_iso(), size=sum(files.values()), files=len(files),
+            )
+    if files:
+        changed_use(target_id, sum(files.values()))
+    if outcome != "sealed":
+        raise Unfinished(problem or "Am Ziel ist nichts angekommen")
+    LOG.info("Applikations-Backup %s/%s liegt auf %s, direkt vom Agenten", slug, run_id, target["name"])
+
+
+def close_tickets() -> None:
+    """Settle every ticket whose run is over, and turn a run around whose report got lost."""
+    with db() as connection:
+        rows = connection.execute(
+            "SELECT DISTINCT k.slug,k.run_id,k.application_run_id FROM storage_tickets k "
+            "LEFT JOIN application_runs r ON r.id=k.application_run_id WHERE k.kind='application' AND k.closed_at IS NULL "
+            "AND (r.id IS NULL OR r.status NOT IN ('queued','claimed','running') OR k.expires_at<?)", (now_iso(),)
+        ).fetchall()
+    for row in rows:
+        if applications.APPLICATION_STOP.is_set():
+            return
+        try:
+            settle(row["slug"], row["run_id"])
+        except StorageStopped:
+            return
+        except Unfinished as exc:
+            with db() as connection:
+                # A run that went to this host after all leaves an unused ticket, which says nothing about it.
+                connection.execute(
+                    "UPDATE application_runs SET status='failure',message=? WHERE id=? AND run_id=? AND status='success' "
+                    "AND (json_extract(CASE WHEN json_valid(report_json) THEN report_json ELSE '{}' END,'$.direct')=1 "
+                    "OR EXISTS (SELECT 1 FROM storage_tickets k WHERE k.application_run_id=application_runs.id "
+                    "AND k.outcome='incomplete'))",
+                    (f"Das Backup ist am Ziel nicht vollständig: {exc}"[:2000], row["application_run_id"], row["run_id"]),
+                )
+            continue
+        except Exception as exc:
+            LOG.warning("Zugangsticket für %s/%s bleibt offen: %s", row["slug"], row["run_id"], exc)
+            continue
+        with db() as connection:
+            connection.execute(
+                "UPDATE application_runs SET status='success',finished_at=COALESCE(finished_at,?),message=? "
+                "WHERE id=? AND run_id=? AND status<>'success'",
+                (now_iso(), "Backup vollständig; die Abschlussmeldung des Agenten ging verloren",
+                 row["application_run_id"], row["run_id"]),
+            )
+
+
 def stored_backups(slug: str) -> list[sqlite3.Row]:
     with db() as connection:
         return connection.execute(
@@ -526,10 +670,14 @@ def move_finished(application: sqlite3.Row) -> None:
         copies = [row for row in applications.copy_targets(
             connection, application["policy_id"], application["effective_target_id"]
         ) if not row["paused"] and not row["every_hours"] and row["keep"] == "same"]
+        # Their agents may still be at work, and the ticket has to be closed before anything else gets there.
+        open_runs = {row["run_id"] for row in connection.execute(
+            "SELECT run_id FROM storage_tickets WHERE kind='application' AND slug=? AND closed_at IS NULL",
+            (application["slug"],))}
     for row in stored_backups(application["slug"]):
         if applications.APPLICATION_STOP.is_set():
             return
-        if row["target_id"] is None:
+        if row["target_id"] is None and row["run_id"] not in open_runs:
             transfer(row, target, copies)
 
 
@@ -710,6 +858,13 @@ def apply_retention(application: sqlite3.Row, fresh: set[int], now: datetime | N
                 # One that was complete before is damaged, not unfinished; a person decides on it.
                 "AND completed_at IS NULL AND first_seen_at<?", (slug, (now - timedelta(hours=INCOMPLETE_HOURS)).isoformat()),
             ).fetchall()
+            # At a target only what an agent left behind; an interrupted copy of RAVEN goes on where it stopped.
+            expired += [row for row in connection.execute(
+                "SELECT * FROM backups b WHERE kind='application' AND slug=? AND state='incomplete' AND completed_at IS NULL "
+                "AND first_seen_at<? AND EXISTS (SELECT 1 FROM storage_tickets k WHERE k.kind=b.kind AND k.slug=b.slug "
+                "AND k.run_id=b.run_id AND k.target_id=b.target_id AND k.outcome='incomplete')",
+                (slug, (now - timedelta(hours=INCOMPLETE_HOURS)).isoformat()),
+            ).fetchall() if row["target_id"] not in paused]
         # A backup that vanished stays visible for as long as it should have existed.
         connection.execute(
             "DELETE FROM backups WHERE kind='application' AND slug=? AND state='missing' AND completed_at<? AND ?",
@@ -801,6 +956,8 @@ def housekeeping() -> None:
     """Refresh the inventory, move finished backups on and apply every retention."""
     index_all()
     finish_deletions()
+    # Before anything is moved: a run that fell back to this host goes to the folder its ticket was for.
+    close_tickets()
     with db() as connection:
         ids = [row["id"] for row in connection.execute("SELECT id FROM applications ORDER BY id").fetchall()]
         # The others hold no application backup; they are read only if someone asks for it.

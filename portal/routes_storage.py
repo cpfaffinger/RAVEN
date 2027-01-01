@@ -18,6 +18,7 @@ import applications
 import copies
 import mirror as mirror_module
 import storage
+import tickets
 
 from application_inventory import inventory, usable
 from workers import backup_target_storage
@@ -140,7 +141,7 @@ def target_view(target: sqlite3.Row, users: dict[str, list[Any]]) -> dict[str, A
     return {
         **{key: target[key] for key in target.keys() if key != "values_ciphertext"}, **space_view(target), **users,
         "title": adapter.title, "address": adapter.address(target_values(target)), "ready": usable(target),
-        "state": state, "state_label": label, "in_use": any(users.values()),
+        "state": state, "state_label": label, "in_use": any(users.values()), "direct_capable": tickets.capable(target),
     }
 
 
@@ -304,6 +305,9 @@ def storage_target_update(
         columns.update(dict.fromkeys(
             ("used_bytes", "used_checked_at", "total_bytes", "free_bytes", "space_checked_at")))
         columns["transfer_method"] = ""
+    if values != stored or "pin" in columns:
+        # What was proven holds for the former login only.
+        columns.update(direct_status="", direct_note="", direct_checked_at=None)
     # The place may be a different one now, so the inventory is read anew.
     columns["reindex_requested"] = 1
     try:
@@ -342,6 +346,20 @@ def storage_target_host_key(request: Request, target_id: int, csrf_token: str = 
     return back(f"/storage/{target_id}", "Hostschlüssel übernommen. Jetzt die Verbindung prüfen")
 
 
+def prove_direct(target: sqlite3.Row) -> str:
+    """Try a real access ticket at a target and keep what came of it."""
+    try:
+        tickets.check(target)
+        status, note = "ok", ""
+    except (storage.StorageError, OSError, subprocess.SubprocessError) as exc:
+        status, note = "no", str(exc)[:500]
+    with db() as connection:
+        connection.execute(
+            "UPDATE storage_targets SET direct_status=?,direct_note=?,direct_checked_at=? WHERE id=?",
+            (status, note, now_iso(), target["id"]))
+    return "Agenten können direkt hierher schreiben" if status == "ok" else f"Direktes Schreiben geht nicht: {note}"
+
+
 @router.post("/storage/{target_id}/test")
 def storage_target_test(request: Request, target_id: int, csrf_token: str = Form(...)):
     user = require_user(request, admin=True)
@@ -357,6 +375,8 @@ def storage_target_test(request: Request, target_id: int, csrf_token: str = Form
             message += f". Übertragen wird per {method}"
             with db() as connection:
                 connection.execute("UPDATE storage_targets SET transfer_method=? WHERE id=?", (method, target_id))
+        if tickets.capable(target):
+            message += f". {prove_direct(target)}"
     except (storage.StorageError, OSError) as exc:
         message = f"Verbindung fehlgeschlagen: {exc}"
     audit(request, "storage_target.test", target["name"], message, user_id=user["id"])

@@ -318,7 +318,7 @@ Jede Policy hat einen Reiter **Ablage**, für Server und Applikationen gleich au
 | Dasselbe wie am Hauptziel | Am Ziel liegen dieselben Stände wie am Hauptziel; was dort abläuft, verschwindet auch hier. |
 | Eigene Frist | Stände bleiben am Ziel die eingestellten Tage, unabhängig vom Hauptziel, und mindestens die eingestellte Anzahl. |
 
-**Anhalten:** Jedes Speicherziel lässt sich anhalten, alle zusammen über **Alle Ziele anhalten**. Dann wird dorthin nichts kopiert und dort nichts aufgeräumt; was gerade läuft, läuft zu Ende.
+**Anhalten:** Jedes Speicherziel lässt sich anhalten, alle zusammen über **Alle Ziele anhalten**. Dann wird dorthin nichts kopiert und dort nichts aufgeräumt; was gerade läuft, läuft zu Ende, was wartet, wartet bis zum Fortsetzen.
 
 RAVEN führt ein gemeinsames **Inventar**: welcher Stand an welchem Ort liegt. Es kommt aus dem Lesen der Ziele, nicht aus den eigenen Aufzeichnungen. Fehlt am Ziel ein Stand, der dort sein sollte, meldet es der Checker.
 
@@ -330,6 +330,13 @@ Fertige Applikations-Backups kann RAVEN auf ein anderes System verschieben. Der 
 | --- | --- |
 | `sftp` | jeder Server mit SSH und SFTP, per Schlüssel oder Passwort, mit gepinntem Hostschlüssel |
 | `s3` | AWS S3 und kompatible Speicher; der Bucket muss bestehen |
+
+**Direkt schreiben:** Mit dem Schalter **Direkt schreiben, wenn das Ziel es kann** in der Ablage einer Applikations-Policy schickt der Agent das Backup ohne den Umweg über den RAVEN-Server an das Hauptziel. Das Ziel braucht dafür SSH mit Shell, `python3` und `zstd`; **Verbindung prüfen** stellt fest, ob es geht, und ohne bestandene Prüfung bleibt es beim bisherigen Weg.
+
+- Je Lauf erzeugt der Agent ein Schlüsselpaar und schickt dem Portal den öffentlichen Teil. RAVEN trägt ihn am Ziel in `~/.ssh/authorized_keys2` ein, höchstens 24 Stunden gültig und fest an das Skript `.raven/receive` im Zielordner gebunden. Damit lässt sich nur in den Ordner dieses einen Laufs schreiben, nichts lesen und kein fremdes Backup löschen. `authorized_keys` fasst RAVEN nicht an.
+- Am Ende entzieht RAVEN den Schlüssel, vergleicht Dateien und Größen am Ziel mit dem Manifest und setzt erst dann den Erfolgsmarker. Zugangsdaten zum Ziel bekommt der Quellserver nie.
+- Ist das Ziel nicht erreichbar, angehalten oder zu voll, schreibt der Agent wie bisher auf den RAVEN-Server, und der Stand wird später verschoben. Fällt das Portal während des Laufs aus, schreibt der Agent zu Ende; RAVEN schließt den Lauf innerhalb einer Stunde nach seiner Rückkehr ab. Was ein abgebrochener Lauf hinterlässt, verschwindet nach 48 Stunden.
+- Meldet sich RAVEN am Ziel als `root` an, gibt es keine Zugänge für Agenten. Dort zuerst ein eigenes Konto nur für Backups anlegen.
 
 **Kopien:** Jedes Backup geht zuerst zum Hauptziel. Was dort liegt, kopiert RAVEN im eingestellten Rhythmus auf die weiteren Ziele, auch Stände, die schon vor der Einstellung da waren, und Kopien, die der Re-Index als verloren meldet. Die Speicher reden nicht direkt miteinander: Die Daten laufen über den RAVEN-Server. Solange ein neuer Stand dort noch liegt, wird er gleich verteilt; später holt RAVEN ihn vom Hauptziel in den Ordner `/home/app-backups/.transfer` und löscht ihn danach wieder.
 

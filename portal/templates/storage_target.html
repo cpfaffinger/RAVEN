@@ -15,6 +15,7 @@
   <div><span class="fact-label">Vollständige Backups</span><strong>{{ complete }}</strong><small>{{ servers|length }} Server, {{ backup_count }} von Applikationen</small></div>
   <div class="{{ 'bad' if target.over_quota or (target.free_percent is not none and target.used_percent >= 95) }}"><span class="fact-label">Belegt</span>{{ usage(target) }}</div>
   {% if target.transfer_method %}<div><span class="fact-label">Übertragung</span><strong>{{ target.transfer_method }}</strong><small>{{ 'vom Server unterstützt, automatisch gewählt' if target.transfer_method == 'rsync' else 'rsync bietet der Server nicht an' }}</small></div>{% endif %}
+  {% if target.direct_capable %}<div class="{{ 'bad' if target.direct_status == 'no' }}"><span class="fact-label">Direkt vom Agenten</span><strong>{{ {'ok': 'möglich', 'no': 'nicht möglich'}.get(target.direct_status, 'noch nicht geprüft') }}</strong><small>{{ target.direct_note or ('geprüft ' ~ target.direct_checked_at|ago if target.direct_checked_at else 'mit „Verbindung prüfen“') }}</small></div>{% endif %}
   <div><span class="fact-label">Letzter Re-Index</span><strong>{{ target.last_index_at|ago if target.last_index_at else 'noch keiner' }}</strong><small>alle {{ target.reindex_hours }} Stunden</small></div>
   <div class="{{ 'bad' if target.last_index_status == 'error' }}"><span class="fact-label">Ergebnis</span><strong>{{ target.last_index_message or '–' }}</strong></div>
   <div><span class="fact-label">Verwendet von</span><strong>{{ target_users(target) }}</strong></div>

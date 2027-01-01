@@ -7,6 +7,7 @@
   <div><span class="fact-label">Gestartet</span><strong>{{ run.started_at|stamp }}</strong><small>angefordert {{ run.requested_at|stamp }}</small></div>
   <div><span class="fact-label">Dauer</span><strong>{{ run.duration_seconds|duration }}</strong></div>
   <div><span class="fact-label">Größe</span><strong>{{ run.size_bytes|size }}</strong></div>
+  {% if ticket %}<div><span class="fact-label">Weg</span><strong>{{ {'sealed': 'direkt an ' ~ ticket.target_name, 'incomplete': 'direkt an ' ~ ticket.target_name, 'unused': 'über den RAVEN-Server'}.get(ticket.outcome, 'direkt an ' ~ ticket.target_name) }}</strong>{% if ticket.message %}<small>{{ ticket.message }}</small>{% elif not ticket.closed_at %}<small>Zugang offen bis {{ ticket.expires_at|stamp }}</small>{% endif %}</div>{% endif %}
   <div><span class="fact-label">Phase</span><strong>{{ run.phase or '–' }}</strong></div>
   <div><span class="fact-label">Ablage</span><strong>{% for item in places if item.state != 'missing' %}{{ item.place }}{{ ', ' if not loop.last }}{% else %}{{ 'nicht mehr vorhanden' if run.status == 'success' else '–' }}{% endfor %}</strong>{% if places and places[0].target_id is none %}<small><code>{{ directory }}</code></small>{% endif %}</div>
 </section>

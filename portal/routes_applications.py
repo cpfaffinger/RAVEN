@@ -270,6 +270,11 @@ def application_run_detail(request: Request, run_id: int):
             raise HTTPException(404, "Lauf nicht gefunden")
         application = require_application(connection, run["application_id"])
         places = inventory(connection, "b.slug=? AND b.run_id=?", application["slug"], run["run_id"] or "")
+        ticket = connection.execute(
+            "SELECT k.outcome,k.message,k.closed_at,k.expires_at,t.name AS target_name FROM storage_tickets k "
+            "JOIN storage_targets t ON t.id=k.target_id WHERE k.application_run_id=? ORDER BY k.created_at DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
     try:
         report = json.loads(run["report_json"] or "{}")
     except ValueError:
@@ -278,7 +283,7 @@ def application_run_detail(request: Request, run_id: int):
         "run": dict(run), "application": dict(application), "report": report,
         "reasons": applications.REASON_LABELS,
         "directory": str(applications.application_directory(application["slug"]) / str(run["run_id"] or "")),
-        "places": places,
+        "places": places, "ticket": ticket,
     })
 
 
@@ -377,7 +382,9 @@ def application_policy_update(
 
 
 @router.post("/applications/policies/{policy_id}/target")
-def application_policy_target(request: Request, policy_id: int, target_id: str = Form(""), csrf_token: str = Form(...)):
+def application_policy_target(
+    request: Request, policy_id: int, target_id: str = Form(""), direct: str | None = Form(None), csrf_token: str = Form(...),
+):
     """Set the main place of the backups; a copy that goes there already becomes it."""
     user = require_user(request, admin=True)
     verify_csrf(user, csrf_token)
@@ -385,10 +392,12 @@ def application_policy_target(request: Request, policy_id: int, target_id: str =
         connection.execute("BEGIN IMMEDIATE")
         policy = require_policy(connection, policy_id)
         chosen = choose_target(connection, target_id)
-        connection.execute("UPDATE application_policies SET target_id=?,updated_at=? WHERE id=?", (chosen, now_iso(), policy_id))
+        connection.execute("UPDATE application_policies SET target_id=?,direct=?,updated_at=? WHERE id=?",
+                           (chosen, direct is not None, now_iso(), policy_id))
         connection.execute("DELETE FROM application_policy_copies WHERE policy_id=? AND target_id=?", (policy_id, chosen))
         name = target_name(connection, chosen)
-    audit(request, "application_policy.target", policy["name"], name or "RAVEN-Server", user_id=user["id"])
+    audit(request, "application_policy.target", policy["name"], (name or "RAVEN-Server") + (", direkt" if direct is not None else ""),
+          user_id=user["id"])
     applications.APPLICATION_WAKEUP.set()
     return back(f"/applications/policies/{policy_id}?tab=storage", f"Hauptziel ist jetzt {name or 'der RAVEN-Server'}")
 

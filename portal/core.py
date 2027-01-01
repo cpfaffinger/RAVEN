@@ -711,6 +711,8 @@ def init_db() -> None:
               app_layout INTEGER NOT NULL DEFAULT 1,
               -- Holds every copy that goes there, for instance while backups are brought back from it.
               paused INTEGER NOT NULL DEFAULT 0,
+              -- Whether an agent may write there itself ('ok', 'no' or not tried yet), and why not; see tickets.
+              direct_status TEXT NOT NULL DEFAULT '', direct_note TEXT NOT NULL DEFAULT '', direct_checked_at TEXT,
               created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
             -- The targets the servers of a policy get a copy at, see copies.
@@ -763,6 +765,8 @@ def init_db() -> None:
               minimum_backups_to_keep INTEGER NOT NULL DEFAULT 3,
               mail_on_success INTEGER NOT NULL DEFAULT 0, mail_on_failure INTEGER NOT NULL DEFAULT 1,
               target_id INTEGER REFERENCES storage_targets(id),
+              -- The agent writes to the main target itself if it can.
+              direct INTEGER NOT NULL DEFAULT 0,
               created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
             -- Further targets that get a copy of what lies at the main place of a policy.
@@ -808,6 +812,18 @@ def init_db() -> None:
               log_text TEXT NOT NULL DEFAULT '', log_truncated INTEGER NOT NULL DEFAULT 0,
               report_json TEXT NOT NULL DEFAULT '{}'
             );
+            -- The keys agents got to write one run to a storage target; RAVEN never has the private half.
+            CREATE TABLE IF NOT EXISTS storage_tickets (
+              id TEXT PRIMARY KEY,
+              target_id INTEGER NOT NULL REFERENCES storage_targets(id) ON DELETE CASCADE,
+              client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+              application_run_id INTEGER REFERENCES application_runs(id) ON DELETE SET NULL,
+              kind TEXT NOT NULL, slug TEXT NOT NULL, run_id TEXT NOT NULL, path TEXT NOT NULL,
+              fingerprint TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+              -- 'sealed': the backup counts, 'incomplete': something is missing, 'unused': nothing arrived.
+              closed_at TEXT, outcome TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_storage_tickets_run ON storage_tickets(kind,slug,run_id);
             CREATE TABLE IF NOT EXISTS api_tokens (
               id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, token_hash TEXT UNIQUE NOT NULL,
               application_id INTEGER REFERENCES applications(id) ON DELETE CASCADE,
@@ -1077,6 +1093,11 @@ def init_db() -> None:
             connection.execute("UPDATE storage_targets SET app_layout=0")
         if "paused" not in storage_columns:
             connection.execute("ALTER TABLE storage_targets ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
+        for column in ("direct_status TEXT NOT NULL DEFAULT ''", "direct_note TEXT NOT NULL DEFAULT ''", "direct_checked_at TEXT"):
+            if column.split()[0] not in storage_columns:
+                connection.execute(f"ALTER TABLE storage_targets ADD COLUMN {column}")
+        if "direct" not in {row[1] for row in connection.execute("PRAGMA table_info(application_policies)")}:
+            connection.execute("ALTER TABLE application_policies ADD COLUMN direct INTEGER NOT NULL DEFAULT 0")
         copy_columns = {row[1] for row in connection.execute("PRAGMA table_info(application_policy_copies)")}
         for column in (
             "every_hours INTEGER NOT NULL DEFAULT 0",

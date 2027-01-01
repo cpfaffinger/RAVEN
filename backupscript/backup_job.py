@@ -77,7 +77,7 @@ import traceback  # noqa: E402
 import urllib.error  # noqa: E402
 import urllib.request  # noqa: E402
 import uuid  # noqa: E402
-from contextlib import contextmanager  # noqa: E402
+from contextlib import contextmanager, nullcontext  # noqa: E402
 from datetime import datetime, timedelta, timezone  # noqa: E402
 from email.message import EmailMessage  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -100,7 +100,13 @@ CURRENT_COMMAND_ID: int | None = None
 ATTEMPT_STARTED_AT: str | None = None
 LOG_UPLOAD_ID = uuid.uuid4().hex
 RUN_CONTENT_HASHES: dict[str, str] = {}
+# What a run wrote straight to a storage target: nothing can be asked there, so the agent keeps count.
+RUN_FILE_SIZES: dict[str, int] = {}
 STREAM_TIMEOUT_SECONDS = 43200
+# The portal signs in at the storage target while the agent waits for its answer.
+DIRECT_PORTAL_SECONDS = 300.0
+DIRECT_SEAL_ATTEMPTS = 5
+DIRECT_RESERVE_BYTES = 1024**3
 # Below this much RAM, zstd compresses on its own thread instead of buffering
 # whole jobs for worker threads (about 20 MB less at level 3).
 SMALL_HOST_MEMORY_BYTES = 512 * 1024 * 1024
@@ -403,7 +409,35 @@ def ssh_options(cfg: dict[str, Any]) -> list[str]:
     ]
 
 
+def direct_ssh_command(direct: dict[str, Any], remote_command: str) -> list[str]:
+    """Return the ssh call that hands one order to the receiver of a storage target."""
+    folder = direct["folder"]
+    return [
+        "/usr/bin/ssh", "-F", "none", "-p", str(direct["port"]), "-l", direct["user"], "-i", f"{folder}/key",
+        "-o", "IdentitiesOnly=yes",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", f"UserKnownHostsFile={folder}/known_hosts",
+        "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", "ConnectTimeout=20",
+        "-o", "ConnectionAttempts=3",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=4",
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPersist=300",
+        "-o", f"ControlPath={folder}/ssh",
+        direct["host"], remote_command,
+    ]
+
+
+def direct_path(cfg: dict[str, Any], path: str) -> str:
+    """Return the place of an artefact within its run, quoted for the receiver."""
+    return shlex.quote(path.removeprefix(cfg["direct"]["run_dir"] + "/"))
+
+
 def ssh_command(cfg: dict[str, Any], remote_command: str) -> list[str]:
+    if cfg.get("direct"):
+        return direct_ssh_command(cfg["direct"], remote_command)
     return ["/usr/bin/ssh", *ssh_options(cfg), str(cfg["backup"]["ssh_target"]), remote_command]
 
 
@@ -575,6 +609,15 @@ def check_local_mariadb() -> str:
     return version[0][0]
 
 
+def check_source(cfg: dict[str, Any]) -> str:
+    """Check that this is still the host that was onboarded and return its name."""
+    actual_source = socket.getfqdn()
+    expected_source = str(cfg["backup"]["expected_source_hostname"])
+    if actual_source != expected_source:
+        raise RuntimeError(f"Quellhostname geaendert: {actual_source!r}, erwartet {expected_source!r}")
+    return actual_source
+
+
 def check_connection(cfg: dict[str, Any]) -> tuple[str, dict[str, str], str, int]:
     """Check that this is the onboarded host and that SSH ends at the expected account of the backup server.
 
@@ -582,11 +625,7 @@ def check_connection(cfg: dict[str, Any]) -> tuple[str, dict[str, str], str, int
     and the free bytes there.
     """
     backup = cfg["backup"]
-    actual_source = socket.getfqdn()
-    expected_source = str(backup["expected_source_hostname"])
-    if actual_source != expected_source:
-        raise RuntimeError(f"Quellhostname geaendert: {actual_source!r}, erwartet {expected_source!r}")
-
+    actual_source = check_source(cfg)
     target = str(backup["ssh_target"])
     effective = effective_ssh_config(target)
     expected_values = {
@@ -755,7 +794,9 @@ def post_status(cfg: dict[str, Any], event: str, payload: dict[str, Any]) -> boo
         return False
 
 
-def status_api_post(cfg: dict[str, Any], endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+def status_api_post(
+    cfg: dict[str, Any], endpoint: str, payload: dict[str, Any], timeout: float | None = None,
+) -> dict[str, Any]:
     status_cfg = cfg.get("status", {})
     token = str(status_cfg.get("token", "")).strip()
     if not endpoint or not token:
@@ -766,7 +807,7 @@ def status_api_post(cfg: dict[str, Any], endpoint: str, payload: dict[str, Any])
         method="POST",
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=float(status_cfg.get("timeout_seconds", 15))) as response:
+    with urllib.request.urlopen(request, timeout=timeout or float(status_cfg.get("timeout_seconds", 15))) as response:
         if response.status >= 300:
             raise RuntimeError(f"Portal antwortet mit HTTP {response.status}")
         return json.loads(response.read().decode("utf-8"))
@@ -1154,6 +1195,38 @@ def zstd_compress_command(level: int) -> str:
     return f"/usr/bin/zstd -q {threads} -{level}"
 
 
+def note_stored(path: str, answer: str) -> None:
+    """Keep what the receiver of a storage target said about a file it took."""
+    told = re.fullmatch(r"stored ([0-9a-f]{64}) ([0-9]+)", (answer or "").strip())
+    if not told:
+        raise RuntimeError(f"Das Speicherziel hat {path} nicht bestaetigt")
+    RUN_CONTENT_HASHES[path], RUN_FILE_SIZES[path] = told.group(1), int(told.group(2))
+
+
+def put_file(cfg: dict[str, Any], path: str, content: bytes) -> None:
+    """Write one small file straight to a storage target."""
+    proc = subprocess.run(
+        ssh_command(cfg, f"put {direct_path(cfg, path)} {len(content)}"), input=content, capture_output=True,
+        timeout=300, check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"{path} nicht geschrieben: {proc.stderr.decode('utf-8', 'replace').strip()[-500:]}")
+    note_stored(path, proc.stdout.decode("utf-8", "replace"))
+    if RUN_CONTENT_HASHES.pop(path) != hashlib.sha256(content).hexdigest():
+        raise RuntimeError(f"{path} kam veraendert an")
+
+
+def discard(cfg: dict[str, Any], path: str) -> None:
+    """Remove a part of the run from the target, with everything that was noted about it."""
+    if cfg.get("direct"):
+        ssh(cfg, f"remove {direct_path(cfg, path)}", timeout=600)
+    else:
+        ssh(cfg, f"rm -rf -- {shlex.quote(path)}", timeout=600)
+    for known in (RUN_CONTENT_HASHES, RUN_FILE_SIZES):
+        for name in [name for name in known if name == path or name.startswith(path + "/")]:
+            del known[name]
+
+
 def stream_compressed(
     cfg: dict[str, Any], producer: list[str], remote_file: str, *, attempts: int,
     tolerated_exit_codes: frozenset[int] = frozenset(),
@@ -1174,6 +1247,9 @@ def stream_compressed(
         f"sha256sum -- {shlex.quote(remote_tmp)} && "
         f"mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_file)}"
     )
+    if cfg.get("direct"):
+        # The receiver does the same and answers with the checksum and the size.
+        remote_write = f"put {direct_path(cfg, remote_file)}"
     pipeline = (
         f"{producer_shell(producer, tolerated_exit_codes)} | {zstd_compress_command(compression_level)} | "
         f"{shlex.join(ssh_command(cfg, remote_write))}"
@@ -1186,7 +1262,8 @@ def stream_compressed(
             try:
                 ssh(
                     cfg,
-                    f"rm -f -- {shlex.quote(remote_tmp)} {shlex.quote(remote_file)}",
+                    f"remove {direct_path(cfg, remote_file)}" if cfg.get("direct")
+                    else f"rm -f -- {shlex.quote(remote_tmp)} {shlex.quote(remote_file)}",
                     timeout=60,
                 )
             except Exception as exc:
@@ -1207,6 +1284,9 @@ def stream_compressed(
                 remote_file, len(diagnostics), "\n".join(shown),
                 f"\n... {len(diagnostics) - len(shown)} weitere" if len(diagnostics) > len(shown) else "",
             )
+        if cfg.get("direct"):
+            note_stored(remote_file, proc.stdout)
+            return
         digest = (proc.stdout or "").split(maxsplit=1)
         if digest and re.fullmatch(r"[0-9a-f]{64}", digest[0]):
             RUN_CONTENT_HASHES[remote_file] = digest[0]
@@ -1239,6 +1319,8 @@ def upload_archive_index(cfg: dict[str, Any], index_file: str, archive: str, arc
         remote_write = (
             f"umask 077; cat > {shlex.quote(remote_tmp)} && mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_file)}"
         )
+        if cfg.get("direct"):
+            remote_write = f"put {direct_path(cfg, remote_file)}"
         pipeline = (
             f"{{ printf '%s\\n' {shlex.quote(header)}; cat -- {shlex.quote(index_file)}; }} | "
             f"{zstd_compress_command(3)} | {shlex.join(ssh_command(cfg, remote_write))}"
@@ -1247,11 +1329,23 @@ def upload_archive_index(cfg: dict[str, Any], index_file: str, archive: str, arc
         if proc.returncode != 0:
             detail = "; ".join(line for line in (proc.stderr or "").splitlines() if line.strip())[-500:]
             raise RuntimeError(f"Status {proc.returncode}" + (f": {detail}" if detail else ""))
+        if cfg.get("direct"):
+            note_stored(remote_file, proc.stdout)
+            # The checksums name what was backed up; the list is only an aid.
+            del RUN_CONTENT_HASHES[remote_file]
     except Exception as exc:
         LOG.warning("Inhaltsverzeichnis fuer %s nicht abgelegt, das Portal liest das Archiv selbst: %s", archive, exc)
+        if cfg.get("direct"):
+            try:
+                # It may have arrived all the same, and then it would be missing in the list of files.
+                discard(cfg, archive + ARCHIVE_INDEX_SUFFIX)
+            except Exception as problem:
+                LOG.warning("Inhaltsverzeichnis am Speicherziel nicht entfernt: %s", problem)
 
 
 def remote_file_size(cfg: dict[str, Any], remote_file: str) -> int:
+    if cfg.get("direct"):
+        return RUN_FILE_SIZES[remote_file]
     proc = ssh(cfg, f"stat -c %s -- {shlex.quote(remote_file)}", capture=True, timeout=60)
     return int(proc.stdout.strip())
 
@@ -1383,6 +1477,11 @@ def backup_databases(
         users_size = remote_file_size(cfg, users_file)
         report["compressed_bytes"] += users_size
         report["users_and_grants_bytes"] = users_size
+    if users_enabled and report["users_and_grants_bytes"] and cfg.get("direct"):
+        # A storage target cannot be read from here, so the few lines are asked for once more.
+        listed = run(mariadb_command(instance, "dump", "--skip-comments", "--system=users"), capture=True, timeout=300).stdout
+        report["users_and_grants_statements"] = len(re.findall(r"^(?:CREATE USER|GRANT)", listed, re.MULTILINE))
+    elif users_enabled and report["users_and_grants_bytes"]:
         statement_proc = ssh(
             cfg,
             f"zstdcat {shlex.quote(users_file)} | awk '/^(CREATE USER|GRANT)/ {{count++}} END {{print count+0}}'",
@@ -1412,7 +1511,10 @@ def backup_databases(
             data_bytes = dump_database_data(cfg, db, db_dir, attempts, instance)
         except Exception as exc:
             LOG.warning("%s: Wechsel auf Tabellen-Fallback: %s", db, exc)
-            ssh(cfg, f"rm -f -- {shlex.quote(db_dir + '/data.sql.zst')} {shlex.quote(db_dir + '/data.sql.zst.partial')}")
+            if cfg.get("direct"):
+                discard(cfg, db_dir + "/data.sql.zst")
+            else:
+                ssh(cfg, f"rm -f -- {shlex.quote(db_dir + '/data.sql.zst')} {shlex.quote(db_dir + '/data.sql.zst.partial')}")
             table_count, data_bytes = dump_database_by_table(cfg, db, db_dir, attempts, instance)
             mode = "per-table"
         report["compressed_bytes"] += schema_bytes + data_bytes
@@ -1765,9 +1867,7 @@ def leave_out_removed_server(
     reason = "Container wurde waehrend des Laufs entfernt"
     LOG.warning("%s %s wird nicht gesichert: %s", engine, instance["label"], reason)
     attempts = int(cfg["backup"].get("stream_attempts", 2))
-    retry(f"Entfernen von {base}", attempts, lambda: ssh(cfg, f"rm -rf -- {shlex.quote(base)}", timeout=600))
-    for path in [path for path in RUN_CONTENT_HASHES if path.startswith(base + "/")]:
-        del RUN_CONTENT_HASHES[path]
+    retry(f"Entfernen von {base}", attempts, lambda: discard(cfg, base))
     instance["left_out_at"] = time.monotonic()
     return {"instance": instance["label"], "reason": reason}
 
@@ -2153,6 +2253,10 @@ def postgres_changed_settings(instance: dict[str, Any]) -> list[dict[str, str]]:
 def write_remote_files(cfg: dict[str, Any], base: str, files: dict[str, tuple[bytes, int]]) -> None:
     """Write small files below ``base`` on the target in one SSH round trip."""
     if not files:
+        return
+    if cfg.get("direct"):
+        for name, (content, _mode) in sorted(files.items()):
+            put_file(cfg, f"{base}/{name}", content)
         return
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
@@ -3259,6 +3363,9 @@ def backup_filesystems(
 
 def write_remote_json(cfg: dict[str, Any], remote_file: str, payload: dict[str, Any]) -> None:
     serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False) + "\n"
+    if cfg.get("direct"):
+        put_file(cfg, remote_file, serialized.encode("utf-8"))
+        return
     temp = remote_file + ".partial"
     command = (
         f"umask 077; cat > {shlex.quote(temp)} && mv -f {shlex.quote(temp)} {shlex.quote(remote_file)}"
@@ -3994,6 +4101,13 @@ def plan_application(cfg: dict[str, Any], order: dict[str, Any]) -> dict[str, An
         estimated -= sum(
             folder_bytes(f"{item['source_path']}/{path}") for path in excluded_below(item["source_path"], data_directories)
         )
+    plan = {
+        "mariadb": mariadb, "postgresql": postgres, "volumes": volumes, "containers": containers,
+        "data_directories": data_directories, "warnings": warnings, "estimated_bytes": estimated,
+    }
+    check_source(cfg)
+    if cfg.get("direct") and direct_ready(cfg, estimated):
+        return plan
     target = str(order["target"])
     check_connection(cfg)
     probe = ssh(
@@ -4002,10 +4116,89 @@ def plan_application(cfg: dict[str, Any], order: dict[str, Any]) -> dict[str, An
     if len(probe) < 2 or probe[0].strip() != target:
         raise RuntimeError(f"Zielordner {target} ist auf dem Backup-Server nicht nutzbar")
     check_free_space(cfg, int(probe[1].split()[3]), estimated)
-    return {
-        "mariadb": mariadb, "postgresql": postgres, "volumes": volumes, "containers": containers,
-        "data_directories": data_directories, "warnings": warnings, "estimated_bytes": estimated,
-    }
+    return plan
+
+
+# Straight to a storage target
+
+
+@contextmanager
+def direct_access(cfg: dict[str, Any], endpoint: str, run_id: str, run_dir: str) -> Iterator[None]:
+    """Ask the portal for a ticket and use it for this run; without one the backup server takes the backup.
+
+    The key is made here for this run alone and its private half never leaves
+    this host. The portal withdraws it when the run is over.
+    """
+    folder = tempfile.mkdtemp(prefix="raven-ticket-", dir="/run" if os.access("/run", os.W_OK) else None)
+    host = ""
+    try:
+        try:
+            run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", f"{folder}/key"], timeout=60)
+            ticket = status_api_post(
+                cfg, f"{endpoint}/ticket",
+                {"run_id": run_id, "public_key": Path(f"{folder}/key.pub").read_text(encoding="ascii").strip()},
+                timeout=DIRECT_PORTAL_SECONDS,
+            )
+            Path(f"{folder}/known_hosts").write_text(str(ticket["host_keys"]).strip() + "\n", encoding="utf-8")
+            host = str(ticket["host"])
+            cfg["direct"] = {
+                "folder": folder, "host": host, "port": int(ticket["port"]), "user": str(ticket["user"]),
+                "target": str(ticket["target"]), "run_dir": run_dir, "endpoint": endpoint,
+            }
+        except Exception as exc:
+            LOG.warning("Kein direkter Weg zum Speicherziel, das Backup geht ueber den Backup-Server: %s", portal_refusal(exc))
+        yield
+    finally:
+        cfg.pop("direct", None)
+        if host:
+            subprocess.run(
+                ["/usr/bin/ssh", "-F", "none", "-o", f"ControlPath={folder}/ssh", "-O", "exit", host],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
+            )
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def direct_ready(cfg: dict[str, Any], estimated_bytes: int) -> bool:
+    """See whether the storage target takes the run. If not, the backup server does; nothing is written yet."""
+    direct = cfg["direct"]
+    try:
+        told = ssh(cfg, "space", capture=True, timeout=120).stdout.split()
+        if len(told) != 2 or told[0] != "space" or not told[1].isdigit():
+            raise RuntimeError("unverstaendliche Antwort")
+        if int(told[1]) < estimated_bytes + DIRECT_RESERVE_BYTES:
+            raise RuntimeError(
+                f"nur {format_size(int(told[1]))} frei, {format_size(estimated_bytes + DIRECT_RESERVE_BYTES)} "
+                "sind im schlechtesten Fall noetig")
+    except Exception as exc:
+        LOG.warning(
+            "Speicherziel %s nicht nutzbar, das Backup geht ueber den Backup-Server: %s", direct["target"], failure_reason(exc))
+        del cfg["direct"]
+        return False
+    LOG.info("Backup geht direkt an das Speicherziel %s", direct["target"])
+    return True
+
+
+def seal_direct(cfg: dict[str, Any], run_id: str) -> str:
+    """Have the portal compare what arrived and sign it off; return what is still open.
+
+    If the portal stays silent the backup is written all the same. It signs it
+    off by itself as soon as it is back.
+    """
+    problem = ""
+    for attempt in range(1, DIRECT_SEAL_ATTEMPTS + 1):
+        try:
+            status_api_post(cfg, f"{cfg['direct']['endpoint']}/seal", {"run_id": run_id}, timeout=DIRECT_PORTAL_SECONDS)
+            return ""
+        except urllib.error.HTTPError as exc:
+            problem = portal_refusal(exc)
+            if exc.code < 500:
+                raise RuntimeError(problem) from exc
+        except Exception as exc:
+            problem = portal_refusal(exc)
+        LOG.warning("Abschluss am Speicherziel (Versuch %d/%d): %s", attempt, DIRECT_SEAL_ATTEMPTS, problem)
+        if attempt < DIRECT_SEAL_ATTEMPTS:
+            time.sleep(min(60, 5 * 2 ** (attempt - 1)))
+    return f"RAVEN hat das Backup am Ziel noch nicht bestaetigt ({problem}) und holt das nach"
 
 
 def store_containers(cfg: dict[str, Any], run_dir: str, containers: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -4043,7 +4236,8 @@ def execute_application_backup(cfg: dict[str, Any], order: dict[str, Any], run_i
     for warning in plan["warnings"]:
         LOG.warning("%s", warning)
     warnings = list(plan["warnings"])
-    ssh(cfg, f"umask 077; mkdir -- {shlex.quote(run_dir)}", timeout=60)
+    if not cfg.get("direct"):
+        ssh(cfg, f"umask 077; mkdir -- {shlex.quote(run_dir)}", timeout=60)
     try:
         mariadb: dict[str, Any] = {}
         postgresql: dict[str, Any] = {}
@@ -4079,7 +4273,9 @@ def execute_application_backup(cfg: dict[str, Any], order: dict[str, Any], run_i
             if volumes["failed"]:
                 raise RuntimeError("; ".join(f"Docker-Volume {item['instance']}: {item['reason']}" for item in volumes["failed"]))
         phase("finalize")
-        run_bytes = int(ssh(cfg, f"du -sb -- {shlex.quote(run_dir)}", capture=True, timeout=1800).stdout.split()[0])
+        direct = cfg.get("direct")
+        run_bytes = sum(RUN_FILE_SIZES.values()) if direct else int(
+            ssh(cfg, f"du -sb -- {shlex.quote(run_dir)}", capture=True, timeout=1800).stdout.split()[0])
         finished = datetime.now().astimezone()
         report = {
             "status": "ok",
@@ -4089,7 +4285,8 @@ def execute_application_backup(cfg: dict[str, Any], order: dict[str, Any], run_i
             "order_id": order_id,
             "run_id": run_id,
             "source_hostname": socket.getfqdn(),
-            "target_hostname": str(cfg["backup"]["expected_remote_hostname"]),
+            "target_hostname": direct["target"] if direct else str(cfg["backup"]["expected_remote_hostname"]),
+            "direct": bool(direct),
             "started_at": started.isoformat(),
             "finished_at": finished.isoformat(),
             "duration_seconds": round((finished - started).total_seconds(), 3),
@@ -4106,10 +4303,20 @@ def execute_application_backup(cfg: dict[str, Any], order: dict[str, Any], run_i
             "docker_volumes": volumes,
             "warnings": warnings,
         }
+        if direct:
+            # The portal compares the target with this list and then writes the marker itself.
+            report["files"] = {path.removeprefix(run_dir + "/"): size for path, size in RUN_FILE_SIZES.items()}
         retry("Abschluss des Laufs", attempts, lambda: write_remote_json(cfg, f"{run_dir}/manifest.json", report))
-        retry("Abschluss des Laufs", attempts, lambda: write_remote_json(cfg, f"{run_dir}/.backup-ok", report))
+        if not direct:
+            retry("Abschluss des Laufs", attempts, lambda: write_remote_json(cfg, f"{run_dir}/.backup-ok", report))
+        elif waiting := seal_direct(cfg, run_id):
+            LOG.warning("%s", waiting)
+            warnings.append(waiting)
         return report
     except BaseException:
+        if cfg.get("direct"):
+            # The portal takes the ticket back and clears away what is left.
+            raise
         # Half a run is of no use and would only take space until the portal clears it away.
         try:
             ssh(cfg, f"rm -rf -- {shlex.quote(run_dir)}", timeout=600)
@@ -4134,6 +4341,7 @@ def application_summary(report: dict[str, Any]) -> dict[str, Any]:
         "containers": report["containers"],
         "sqlite_databases": report["sqlite"]["database_count"],
         "warnings": report["warnings"][:50],
+        "direct": report["direct"],
         "run_content_sha256": report["run_content_sha256"],
     }
 
@@ -4191,6 +4399,7 @@ def run_application(cfg: dict[str, Any], order: dict[str, Any]) -> int:
     run_id = started.strftime("%Y%m%d%H%M%S") + f"{started.microsecond // 1000:03d}"
     CURRENT_RUN_ID, CURRENT_PHASE = run_id, "start"
     RUN_CONTENT_HASHES.clear()
+    RUN_FILE_SIZES.clear()
     report: dict[str, Any] | None = None
     message = ""
     order_id = int(order["id"])
@@ -4200,7 +4409,12 @@ def run_application(cfg: dict[str, Any], order: dict[str, Any]) -> int:
         LOG.error("Das Portal kennt den Auftrag %s nicht mehr; es wird nichts gesichert", order_id)
         return 2
     try:
-        report = execute_application_backup(application_config(cfg, order), order, run_id)
+        own = application_config(cfg, order)
+        with (
+            direct_access(own, application_endpoint(cfg, f"/runs/{order_id}"), run_id, f"{order['target']}/{run_id}")
+            if order.get("direct") else nullcontext()
+        ):
+            report = execute_application_backup(own, order, run_id)
         message = f"{application_contents(report)}, {format_size(int(report['logical_run_bytes']))}"
         if report["warnings"]:
             message += "; Warnung: " + "; ".join(report["warnings"][:3])

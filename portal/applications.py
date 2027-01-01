@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import backup_schedule
+import tickets
 
 from core import HOME_ROOT, LOG, db, now_iso, parsed_timestamp, smtp_configuration
 
@@ -97,7 +98,7 @@ APPLICATION_QUERY = (
     "COALESCE(a.retention_days,p.retention_days) AS effective_retention_days,"
     "COALESCE(a.minimum_backups_to_keep,p.minimum_backups_to_keep) AS effective_minimum_backups,"
     "NULLIF(COALESCE(a.target_override,p.target_id,0),0) AS effective_target_id,"
-    "p.mail_on_success,p.mail_on_failure "
+    "p.mail_on_success,p.mail_on_failure,p.direct "
     "FROM applications a JOIN clients c ON c.id=a.client_id JOIN application_policies p ON p.id=a.policy_id "
 )
 
@@ -231,6 +232,14 @@ def target_names(paths: list[str]) -> dict[str, str]:
     return names
 
 
+def direct_target(connection: sqlite3.Connection, application: sqlite3.Row) -> sqlite3.Row | None:
+    """Return the target the agent may write to itself, or None if this host takes the backup."""
+    if not application["direct"] or not application["effective_target_id"]:
+        return None
+    target = connection.execute("SELECT * FROM storage_targets WHERE id=?", (application["effective_target_id"],)).fetchone()
+    return target if target and not tickets.obstacle(target) else None
+
+
 def run_payload(connection: sqlite3.Connection, application: sqlite3.Row, run: sqlite3.Row) -> dict[str, Any]:
     """Build the order as the agent gets it; it needs no configuration of its own."""
     sources = load_sources(connection, application["id"])
@@ -241,7 +250,9 @@ def run_payload(connection: sqlite3.Connection, application: sqlite3.Row, run: s
         "reason": run["reason"],
         "application": {"id": int(application["id"]), "slug": application["slug"], "name": application["name"]},
         "policy": {"id": int(application["policy_id"]), "name": application["policy_name"]},
+        # Where it goes without a ticket; an agent that cannot use one knows no other way.
         "target": str(application_directory(application["slug"])),
+        "direct": direct_target(connection, application) is not None,
         "sources": [
             {"kind": row["kind"], "container": row["container"], "value": row["value"],
              **({"target_name": names[row["value"]]} if row["kind"] == "path" else {})}
@@ -302,10 +313,15 @@ def close_dead_runs(connection: sqlite3.Connection, client_id: int, message: str
     """Settle runs whose agent ended without reporting the outcome.
 
     The report can be lost while the backup is complete, for example when the
-    portal restarts at that moment. The marker on disk decides.
+    portal restarts at that moment. The marker on disk decides. A run that went
+    straight to a target counts if it was signed off there; if not, it is looked at
+    there later, which may turn it around.
     """
     rows = connection.execute(
-        "SELECT r.id,r.run_id,a.slug FROM application_runs r JOIN applications a ON a.id=r.application_id "
+        "SELECT r.id,r.run_id,a.slug,(SELECT COUNT(*) FROM storage_tickets k WHERE k.application_run_id=r.id "
+        "AND k.closed_at IS NULL) AS tickets,(SELECT b.size_bytes FROM storage_tickets k JOIN backups b ON b.kind=k.kind "
+        "AND b.slug=k.slug AND b.run_id=k.run_id AND b.target_id=k.target_id WHERE k.application_run_id=r.id "
+        "AND k.outcome='sealed') AS sealed_bytes FROM application_runs r JOIN applications a ON a.id=r.application_id "
         "WHERE r.client_id=? AND r.status='running'",
         (client_id,),
     ).fetchall()
@@ -316,8 +332,13 @@ def close_dead_runs(connection: sqlite3.Connection, client_id: int, message: str
             # The next poll decides; this one still has to bring the server backup.
             LOG.warning("Abschluss von %s/%s nicht lesbar: %s", row["slug"], row["run_id"], exc)
             continue
+        if marker is None and row["sealed_bytes"] is not None:
+            marker = {"logical_run_bytes": row["sealed_bytes"]}
         if marker is None:
-            finish_run(connection, row["id"], "failure", message=message)
+            finish_run(connection, row["id"], "failure", message=message + (
+                "; ob am Ziel ein vollständiges Backup liegt, wird noch geprüft" if row["tickets"] else ""))
+            if row["tickets"]:
+                APPLICATION_WAKEUP.set()
             continue
         connection.execute(
             "UPDATE application_runs SET status='success',finished_at=?,message=?,size_bytes=?,duration_seconds=? "

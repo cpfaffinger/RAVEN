@@ -139,7 +139,7 @@ class RcloneAdapter(StorageAdapter):
         return self.launch([RCLONE, *arguments], self.environment, timeout, stdin, MISSING_RCLONE)
 
     def launch(
-        self, command: list[str], environment: dict[str, str], timeout: int, stdin: str | None, missing: str,
+        self, command: list[str], environment: dict[str, str], timeout: int, stdin: str | bytes | None, missing: str,
         limited: bool = True,
     ) -> tuple[int, str, str]:
         if self.bandwidth_mbytes and limited:
@@ -147,7 +147,7 @@ class RcloneAdapter(StorageAdapter):
             command = [*command, f"--bwlimit={int(self.bandwidth_mbytes)}M"]
         # Files instead of pipes: a listing can outgrow a pipe while nobody reads it.
         with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
-            source.write((stdin or "").encode("utf-8"))
+            source.write(stdin if isinstance(stdin, bytes) else (stdin or "").encode("utf-8"))
             source.seek(0)
             try:
                 process = subprocess.Popen(
@@ -234,7 +234,15 @@ class RcloneAdapter(StorageAdapter):
             return None
 
     def delete_file(self, path: str) -> None:
-        self.run("deletefile", self.remote(path), missing_ok=True)
+        try:
+            self.run("deletefile", self.remote(path), missing_ok=True)
+        except StorageStopped:
+            raise
+        except StorageError:
+            # rclone has no status of its own for a file that is not there, so the folder has to tell.
+            folder, _, name = path.rpartition("/")
+            if name in self.run("lsf", self.remote(folder), missing_ok=True).splitlines():
+                raise
 
     def delete_folder(self, path: str) -> None:
         if not path.strip("/"):
@@ -411,17 +419,24 @@ class SftpAdapter(RcloneAdapter):
             raise StorageError((lines[0] if lines else f"rsync endete mit Status {code}")[:500])
         return text
 
+    def shell(self, command: str, stdin: str | bytes | None = None, timeout: int = QUICK_TIMEOUT) -> str:
+        """Run a command on the server and return its output; a server without a shell refuses."""
+        shell, environment = self.ssh()
+        code, text, detail = self.launch(
+            [*shlex.split(shell), self.values["host"], command], environment, timeout, stdin,
+            "ssh ist auf dem Portalserver nicht installiert", limited=False,
+        )
+        if code != 0:
+            lines = [line.strip() for line in detail.splitlines() if line.strip()]
+            raise StorageError((lines[-1] if lines else f"Der Befehl endete am Ziel mit Status {code}")[:500])
+        return text
+
     def usage(self) -> int:
         """Let the server count. It does so in seconds and counts hard links once, which SFTP cannot."""
-        shell, environment = self.ssh()
-        host, _, folder = self.place("").partition(":")
+        folder = self.place("").partition(":")[2]
         try:
-            code, text, _detail = self.launch(
-                [*shlex.split(shell), host, f"du -s -B1 -- {shlex.quote(folder)}"],
-                environment, LISTING_TIMEOUT, None, "ssh ist auf dem Portalserver nicht installiert", limited=False,
-            )
-            if code == 0:
-                return mirror_module.parse_used_space(text)
+            return mirror_module.parse_used_space(
+                self.shell(f"du -s -B1 -- {shlex.quote(folder)}", timeout=LISTING_TIMEOUT))
         except StorageStopped:
             raise
         except (StorageError, ValueError):

@@ -8,15 +8,19 @@ import pwd
 import re
 import secrets
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+import application_inventory
 import applications
 import copies
+import tickets
 
 from core import (
     CONFIG, HOST_RE, LOG, PUBLIC_KEY_RE, agent_script_asset, application_settings,
@@ -24,6 +28,7 @@ from core import (
     smtp_configuration, token_hash,
 )
 from auth import audit
+from storage import StorageError
 from workers import client_schedule_state, close_dead_run, policy_payload
 
 
@@ -539,6 +544,78 @@ async def agent_application_query(request: Request, run_id: int):
     return JSONResponse({"run": applications.public_run(run)})
 
 
+# Servers whose agent has RAVEN look at a target right now. That takes a while and holds a thread all the time.
+AT_TARGETS: set[int] = set()
+
+
+@contextmanager
+def one_at_a_time(client: sqlite3.Row) -> Iterator[None]:
+    if client["id"] in AT_TARGETS:
+        raise HTTPException(503, "Eine Anfrage dieses Servers zu einem Ziel läuft noch")
+    AT_TARGETS.add(client["id"])
+    try:
+        yield
+    finally:
+        AT_TARGETS.discard(client["id"])
+
+
+def direct_run(client: sqlite3.Row, order_id: int, backup_id: str) -> tuple[sqlite3.Row, sqlite3.Row]:
+    """Return an open run of an agent and its application for the two requests around a ticket."""
+    # A name from the future would count as the newest backup for good; this leaves room for every time zone.
+    latest = (datetime.now(timezone.utc) + timedelta(hours=15)).strftime("%Y%m%d%H%M%S")
+    if not applications.RUN_RE.fullmatch(backup_id) or backup_id[:14] > latest:
+        raise HTTPException(400, "Invalid run id")
+    with db() as connection:
+        run = connection.execute(
+            "SELECT * FROM application_runs WHERE id=? AND client_id=?", (order_id, client["id"])
+        ).fetchone()
+        if not run:
+            raise HTTPException(404, "Run not found")
+        if run["status"] != "running" or run["run_id"] != backup_id:
+            raise HTTPException(409, "Run is not under way with this id")
+        return run, applications.load_application(connection, int(run["application_id"]))
+
+
+@router.post("/api/agent/applications/runs/{run_id}/ticket")
+async def agent_application_ticket(request: Request, run_id: int):
+    """Let the agent write this run to the main target itself; it goes on with this host if that is refused."""
+    client = authenticated_agent(request)
+    data = await agent_json(request)
+    backup_id = str(data.get("run_id") or "")
+    run, application = direct_run(client, run_id, backup_id)
+    try:
+        key = tickets.public_key(str(data.get("public_key", "")))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    with db() as connection:
+        if not applications.direct_target(connection, application):
+            raise HTTPException(409, "Direktes Schreiben ist für diese Applikation nicht möglich")
+    try:
+        with one_at_a_time(client):
+            ticket = await run_in_threadpool(application_inventory.issue_ticket, application, run, backup_id, key)
+    except (StorageError, OSError) as exc:
+        LOG.warning("Kein Zugangsticket für %s: %s", application["slug"], exc)
+        raise HTTPException(409, f"Kein Zugangsticket: {exc}") from exc
+    return JSONResponse(ticket)
+
+
+@router.post("/api/agent/applications/runs/{run_id}/seal")
+async def agent_application_seal(request: Request, run_id: int):
+    """Compare what the agent wrote to a target with its manifest and make the backup count."""
+    client = authenticated_agent(request)
+    data = await agent_json(request)
+    backup_id = str(data.get("run_id") or "")
+    _run, application = direct_run(client, run_id, backup_id)
+    try:
+        with one_at_a_time(client):
+            await run_in_threadpool(application_inventory.settle, str(application["slug"]), backup_id)
+    except application_inventory.Unfinished as exc:
+        raise HTTPException(409, f"Das Backup ist am Ziel nicht vollständig: {exc}") from exc
+    except (StorageError, OSError) as exc:
+        raise HTTPException(503, f"Das Ziel antwortet nicht: {exc}") from exc
+    return JSONResponse({"status": "sealed"})
+
+
 @router.post("/api/agent/applications/runs/{run_id}")
 async def agent_application_state(request: Request, run_id: int):
     """Take the progress and the outcome of an application backup.
@@ -575,6 +652,8 @@ async def agent_application_state(request: Request, run_id: int):
         if status == "running":
             if run["status"] not in applications.OPEN_STATES:
                 raise HTTPException(409, "Run has already ended")
+            if run["run_id"] and backup_id and backup_id != run["run_id"]:
+                raise HTTPException(409, "Run has another id")
             connection.execute(
                 "UPDATE application_runs SET status='running',started_at=COALESCE(started_at,?),"
                 "run_id=COALESCE(?,run_id),phase=?,message=? WHERE id=?",
@@ -592,6 +671,7 @@ async def agent_application_state(request: Request, run_id: int):
                     bool(data.get("truncated", False)), report_json, run_id,
                 ),
             )
-    if status == "success":
+    # Also after a failure: a ticket may still have to be taken back.
+    if status != "running":
         applications.APPLICATION_WAKEUP.set()
     return JSONResponse({"status": "accepted"})
