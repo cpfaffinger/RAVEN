@@ -1129,6 +1129,23 @@ class ReceiverTests(ServerTestCase):
         self.assertIn("nimmt nur mit Zugangsticket an", command["message"])
         self.assertIn("kaputt", command["message"])
 
+    def test_a_table_from_the_first_tickets_takes_one_for_this_host(self):
+        """That release allowed none without a target, and its table is there already."""
+        self.backup()
+        with portal_core.db() as connection:
+            made = connection.execute("SELECT sql FROM sqlite_master WHERE name='storage_tickets'").fetchone()[0]
+            held = [tuple(row) for row in connection.execute("SELECT * FROM storage_tickets")]
+            connection.execute("DROP TABLE storage_tickets")
+            connection.execute(made.replace("target_id INTEGER REFERENCES", "target_id INTEGER NOT NULL REFERENCES"))
+            connection.execute(f"INSERT INTO storage_tickets VALUES({','.join('?' * len(held[0]))})",
+                               [self.target_id if value is None and place == 1 else value for place, value in enumerate(held[0])])
+        for _start in range(2):
+            portal_core.init_db()
+        self.assertEqual([row["id"] for row in self.rows("SELECT * FROM storage_tickets")], [held[0][0]])
+        self.assertEqual(self.backup()["status"], "success")
+        self.assertEqual(self.rows("SELECT * FROM storage_tickets ORDER BY created_at")[-1]["outcome"], "sealed")
+        self.assertTrue(self.row("SELECT 1 FROM sqlite_master WHERE name='idx_storage_tickets_run'"))
+
     def test_only_this_host_waits_for_its_disk(self):
         """A busy target takes minutes to confirm a handful of small files."""
         said = {}

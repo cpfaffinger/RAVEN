@@ -396,6 +396,24 @@ def rename_backups(connection: sqlite3.Connection) -> None:
     connection.execute("ALTER TABLE application_backups RENAME TO backups")
 
 
+def tickets_for_this_host(connection: sqlite3.Connection) -> None:
+    """Let a ticket do without a storage target, which the first release with tickets did not allow.
+
+    SQLite cannot change a column, so the table is made anew with what it holds, all of it or nothing.
+    """
+    if not any(row[1] == "target_id" and row[3] for row in connection.execute("PRAGMA table_info(storage_tickets)")):
+        return
+    made = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='storage_tickets'").fetchone()[0]
+    connection.execute("SAVEPOINT tickets_for_this_host")
+    connection.execute(made.replace("storage_tickets", "storage_tickets_new", 1).replace(
+        "target_id INTEGER NOT NULL", "target_id INTEGER", 1))
+    connection.execute("INSERT INTO storage_tickets_new SELECT * FROM storage_tickets")
+    connection.execute("DROP TABLE storage_tickets")
+    connection.execute("ALTER TABLE storage_tickets_new RENAME TO storage_tickets")
+    connection.execute("CREATE INDEX idx_storage_tickets_run ON storage_tickets(kind,slug,run_id)")
+    connection.execute("RELEASE tickets_for_this_host")
+
+
 def mirrors_to_copies(connection: sqlite3.Connection) -> None:
     """Turn the mirrors of former releases into copies of every server policy, with their schedule and history."""
     columns = {row[1] for row in connection.execute("PRAGMA table_info(mirror_targets)")}
@@ -1125,6 +1143,7 @@ def init_db() -> None:
         if "command_id" not in ticket_columns:
             connection.execute(
                 "ALTER TABLE storage_tickets ADD COLUMN command_id INTEGER REFERENCES backup_commands(id) ON DELETE SET NULL")
+        tickets_for_this_host(connection)
         for column in ("direct_status TEXT NOT NULL DEFAULT ''", "direct_note TEXT NOT NULL DEFAULT ''", "direct_checked_at TEXT"):
             if column.split()[0] not in storage_columns:
                 connection.execute(f"ALTER TABLE storage_targets ADD COLUMN {column}")
