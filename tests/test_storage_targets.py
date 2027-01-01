@@ -115,5 +115,58 @@ class MirrorTargetTests(PortalTestCase):
             self.assertNotIn("GEHEIM", self.admin.get(path).text)
 
 
+class StoragePageTests(PortalTestCase):
+    def setUp(self):
+        super().setUp()
+        self.admin = self.session("admin")
+
+    def test_the_page_names_every_place_and_who_uses_it(self):
+        self.add_client("web")
+        mirror = self.add_mirror_target("Zweitkopie", last_status="success", quota_bytes=1000 * 1024**3, used_bytes=250 * 1024**3)
+        self.add_storage_target("Frei", pin="")
+        page = self.admin.get("/storage").text
+        self.assertLess(page.index("RAVEN-Server"), page.index(">Frei</a>"))
+        for text in ("1 Server", f'<a href="/mirrors/{mirror}">Spiegel Zweitkopie</a>', "mirror@mirror.raven.test:/srv/raven",
+                     "250.00 GB von 1000.00 GB", "Erreichbar", "Hostschlüssel fehlt", "noch niemandem",
+                     '<a href="/storage" class="active" aria-current="page">'):
+            with self.subTest(text):
+                self.assertIn(text, page)
+
+    def test_a_target_a_mirror_uses_stays(self):
+        mirror = self.add_mirror_target()
+        target = self.mirror_target(mirror)["storage_target_id"]
+        self.assertIn(f'href="/mirrors/{mirror}"', self.admin.get(f"/storage/{target}").text)
+        self.assertEqual(self.admin.submit(f"/storage/{target}/delete").status_code, 409)
+        self.assertEqual(self.admin.submit(f"/mirrors/{mirror}/delete").status_code, 303)
+        self.assertEqual(self.admin.submit(f"/storage/{target}/delete").status_code, 303)
+        self.assertEqual(self.count("storage_targets"), 0)
+
+    def test_a_changed_address_reaches_the_mirror_and_voids_what_was_known(self):
+        mirror = self.add_mirror_target(used_bytes=5, total_bytes=10, free_bytes=5)
+        target = self.mirror_target(mirror)["storage_target_id"]
+        form = {"name": "box1", "field_host": "neu.raven.test", "field_port": "22", "field_username": "mirror",
+                "field_path": "/srv/raven", "field_login": "key", "quota_gb": "900"}
+        key = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n"
+        response = self.admin.submit(f"/storage/{target}", field_private_key=key, **form)
+        self.assertEqual(response.status_code, 303, response.text)
+        record = self.mirror_target(mirror)
+        self.assertEqual((record["host"], record["private_key"], record["quota_bytes"], record["used_bytes"]),
+                         ("neu.raven.test", key, 900 * 1024**3, None))
+        self.assertIn("Hostschlüssel", record["obstacle"])
+
+    def test_former_addresses_lead_to_the_new_ones(self):
+        target = self.add_storage_target()
+        for former, now in (
+            ("/applications/targets", "/storage"), ("/applications/targets/new?adapter=s3", "/storage/new?adapter=s3"),
+            (f"/applications/targets/{target}?tab=settings", f"/storage/{target}?tab=settings"),
+        ):
+            self.assertEqual(self.admin.get(former).headers["location"], now)
+
+    def test_only_an_administrator_sees_it(self):
+        viewer = self.session("viewer")
+        self.assertEqual(viewer.get("/storage").status_code, 403)
+        self.assertNotIn('href="/storage"', viewer.get("/").text)
+
+
 if __name__ == "__main__":
     unittest.main()

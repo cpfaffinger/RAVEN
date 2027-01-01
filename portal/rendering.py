@@ -110,6 +110,7 @@ NAV_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("policies", ("/policies",)),
     ("applications", ("/applications",)),
     ("checker", ("/checker",)),
+    ("storage", ("/storage",)),
     ("mirrors", ("/mirrors",)),
     ("snapshots", ("/snapshots",)),
     ("processes", ("/processes",)),

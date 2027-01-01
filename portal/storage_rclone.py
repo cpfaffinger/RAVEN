@@ -140,8 +140,9 @@ class RcloneAdapter(StorageAdapter):
 
     def launch(
         self, command: list[str], environment: dict[str, str], timeout: int, stdin: str | None, missing: str,
+        limited: bool = True,
     ) -> tuple[int, str, str]:
-        if self.bandwidth_mbytes:
+        if self.bandwidth_mbytes and limited:
             # rclone and rsync happen to agree on this one.
             command = [*command, f"--bwlimit={int(self.bandwidth_mbytes)}M"]
         # Files instead of pipes: a listing can outgrow a pipe while nobody reads it.
@@ -202,6 +203,25 @@ class RcloneAdapter(StorageAdapter):
 
     def download_folder(self, path: str, destination: str) -> None:
         self.run("copy", self.remote(path), destination, timeout=TRANSFER_TIMEOUT)
+
+    def move_folder(self, source: str, destination: str) -> None:
+        self.run("moveto", self.remote(source), self.remote(destination), timeout=TRANSFER_TIMEOUT)
+        parent = source.rpartition("/")[0]
+        if parent:
+            try:
+                # Only succeeds with the last folder in it.
+                self.run("rmdir", self.remote(parent), missing_ok=True)
+            except StorageStopped:
+                raise
+            except StorageError:
+                pass
+
+    def usage(self) -> int:
+        told = self.run("size", "--json", self.remote(""), timeout=LISTING_TIMEOUT, missing_ok=True)
+        try:
+            return int(json.loads(told)["bytes"]) if told else 0
+        except (ValueError, KeyError, TypeError) as exc:
+            raise StorageError("Die Belegung des Ziels ist nicht lesbar") from exc
 
     def space(self) -> tuple[int, int] | None:
         # S3 knows no such thing, and a folder that does not exist yet has no disk.
@@ -390,6 +410,24 @@ class SftpAdapter(RcloneAdapter):
             lines = [line.strip() for line in detail.splitlines() if line.strip()]
             raise StorageError((lines[0] if lines else f"rsync endete mit Status {code}")[:500])
         return text
+
+    def usage(self) -> int:
+        """Let the server count. It does so in seconds and counts hard links once, which SFTP cannot."""
+        shell, environment = self.ssh()
+        host, _, folder = self.place("").partition(":")
+        try:
+            code, text, _detail = self.launch(
+                [*shlex.split(shell), host, f"du -s -B1 -- {shlex.quote(folder)}"],
+                environment, LISTING_TIMEOUT, None, "ssh ist auf dem Portalserver nicht installiert", limited=False,
+            )
+            if code == 0:
+                return mirror_module.parse_used_space(text)
+        except StorageStopped:
+            raise
+        except (StorageError, ValueError):
+            pass
+        # No shell, no du or no folder yet.
+        return super().usage()
 
     def can_rsync(self) -> bool:
         """Find out once per connection whether the server runs rsync and sees the same folder with it.

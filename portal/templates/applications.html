@@ -1,13 +1,13 @@
 {% extends "base.html" %}
 {% from "macros.html" import tabs %}
-{% from "application_macros.html" import policy_fields, source_list, usage %}
+{% from "application_macros.html" import policy_fields, source_list %}
 {% block title %}Applikationen · RAVEN{% endblock %}
 {% block content %}
 {% set admin = user.role == 'admin' %}
-{% set tab = 'api' if new_token else page_tab(request, ['applications', 'policies', 'targets', 'api'] if admin else ['applications', 'policies']) %}
+{% set tab = 'api' if new_token else page_tab(request, ['applications', 'policies', 'api'] if admin else ['applications', 'policies']) %}
 <div class="page-head"><div><h1>Applikationen</h1><p class="muted">Zwischenstände einzelner Anwendungen: Datenbanken, Ordner, Volumes und Container. Sie ergänzen das Backup des ganzen Servers und ersetzen es nicht.</p></div>{% if admin %}<div class="page-actions"><a class="primary button" href="/applications/new">Applikation anlegen</a></div>{% endif %}</div>
 {% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
-{{ tabs(tab, [('applications', 'Applikationen', applications|length), ('policies', 'Policies', policies|length)] + ([('targets', 'Speicherziele', targets|length), ('api', 'API', tokens|length)] if admin else [])) }}
+{{ tabs(tab, [('applications', 'Applikationen', applications|length), ('policies', 'Policies', policies|length)] + ([('api', 'API', tokens|length)] if admin else [])) }}
 
 {% if tab == 'applications' %}
 <section class="policy-grid">{% for item in applications %}<article class="panel record-card">
@@ -30,13 +30,6 @@
     <div class="setting-actions"><button class="primary">Policy anlegen</button></div>
   </form>
 </details>{% endif %}
-
-{% elif tab == 'targets' %}
-<section class="policy-grid">{% for target in targets %}<article class="panel record-card">
-  <div class="panel-head"><h2><a href="/applications/targets/{{ target.id }}">{{ target.name }}</a></h2><span class="status {{ 'stale' if not target.ready else {'ok': 'ok', 'error': 'error'}.get(target.last_index_status, 'unknown') }}">{{ 'Hostschlüssel fehlt' if not target.ready else {'ok': 'Erreichbar', 'error': 'Nicht erreichbar'}.get(target.last_index_status, 'Ungeprüft') }}</span></div>
-  <dl><dt>Art</dt><dd>{{ target.title }}</dd><dt>Ziel</dt><dd><code>{{ target.address }}</code></dd><dt>Backups</dt><dd>{{ target.backups }}{% if target.size_bytes %}, {{ target.size_bytes|size }}{% endif %}</dd><dt>Belegt</dt><dd class="usage">{{ usage(target) }}</dd><dt>Letzter Re-Index</dt><dd>{{ target.last_index_at|ago if target.last_index_at else 'noch keiner' }}</dd></dl>
-</article>{% else %}<div class="panel empty">Noch kein Speicherziel. Alle Applikations-Backups liegen auf dem RAVEN-Server.</div>{% endfor %}</section>
-<div class="actions"><a class="secondary button" href="/applications/targets/new">Speicherziel anlegen</a></div>
 
 {% else %}
 {% if new_token %}<section class="panel"><div class="panel-head"><h2>Token „{{ new_token.name }}“</h2></div><p class="muted">Jetzt kopieren: Gespeichert wird nur die Prüfsumme, angezeigt wird er nie wieder.</p><div class="inline-form"><label>API-Token<input id="api-token" class="command-field" value="{{ new_token.value }}" readonly></label><button type="button" class="primary" data-copy-target="api-token">Kopieren</button></div></section>{% endif %}

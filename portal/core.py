@@ -668,6 +668,8 @@ def init_db() -> None:
               total_bytes INTEGER, free_bytes INTEGER, space_checked_at TEXT,
               -- How the adapter copies to this server, as far as there is a choice.
               transfer_method TEXT NOT NULL DEFAULT '',
+              -- 0: application backups may still lie where former releases put them, see application_inventory.
+              app_layout INTEGER NOT NULL DEFAULT 1,
               created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
             -- Every application backup RAVEN knows of and where it lies; no target means this host.
@@ -1007,6 +1009,9 @@ def init_db() -> None:
         if not {"used_bytes", "transfer_method"} <= storage_columns:
             # Nobody has asked these targets yet.
             connection.execute("UPDATE storage_targets SET reindex_requested=1")
+        if "app_layout" not in storage_columns:
+            connection.execute("ALTER TABLE storage_targets ADD COLUMN app_layout INTEGER NOT NULL DEFAULT 1")
+            connection.execute("UPDATE storage_targets SET app_layout=0")
         if "storage_target_id" not in mirror_columns:
             connection.execute(
                 "ALTER TABLE mirror_targets ADD COLUMN storage_target_id INTEGER REFERENCES storage_targets(id)")

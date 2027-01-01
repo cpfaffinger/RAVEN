@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% from "macros.html" import space_bar %}
+{% from "application_macros.html" import target_users, usage %}
+{% block title %}Speicherziele · RAVEN{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Speicherziele</h1><p class="muted">Alle Orte, an denen Backups liegen. Zugang, Hostschlüssel und Kontingent stehen nur hier; Spiegel und Applikationen wählen ein Ziel aus dieser Liste.</p></div><div class="page-actions"><a class="primary button" href="/storage/new">Speicherziel anlegen</a></div></div>
+{% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
+<section class="policy-grid"><article class="panel record-card">
+  <div class="panel-head"><h2>RAVEN-Server</h2><span class="status {{ portal_storage.status }}">{{ 'Eingebaut' if portal_storage.status == 'ok' else 'Platz wird knapp' }}</span></div>
+  <dl><dt>Art</dt><dd>Platte dieses Servers</dd><dt>Ziel</dt><dd><code>{{ portal_storage.path }}</code></dd><dt>Verwendet von</dt><dd>{{ servers }} {{ 'Server' }}{% for item in local_applications %}, <a href="/applications/{{ item.id }}">{{ item.name }}</a>{% endfor %}</dd><dt>Belegt</dt><dd class="usage"><strong>{{ portal_storage.used }} von {{ portal_storage.total }}</strong>{{ space_bar(portal_storage.used_percent, portal_storage.free ~ ' frei von ' ~ portal_storage.total, full=portal_storage.status != 'ok') }}<small>{{ portal_storage.free }} frei ({{ portal_storage.free_percent }} %)</small></dd></dl>
+</article>{% for target in targets %}<article class="panel record-card">
+  <div class="panel-head"><h2><a href="/storage/{{ target.id }}">{{ target.name }}</a></h2><span class="status {{ target.state }}">{{ target.state_label }}</span></div>
+  <dl><dt>Art</dt><dd>{{ target.title }}</dd><dt>Ziel</dt><dd><code>{{ target.address }}</code></dd><dt>Verwendet von</dt><dd>{{ target_users(target) }}{% if target.backups %}<small>{{ target.backups }} Applikations-Backups</small>{% endif %}</dd><dt>Belegt</dt><dd class="usage">{{ usage(target) }}</dd></dl>
+</article>{% endfor %}</section>
+{% endblock %}

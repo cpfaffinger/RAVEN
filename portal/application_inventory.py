@@ -39,6 +39,16 @@ DEEPEST_FOLDER = 200
 STAGING = ".transfer"
 STAGING_RESERVE = 1024 ** 3
 
+# The targets an application needs: as main place, for copies, or because something of it lies there.
+TARGETS_IN_USE = (
+    "SELECT target_id FROM application_policies WHERE target_id IS NOT NULL "
+    "UNION SELECT target_id FROM application_policy_copies "
+    "UNION SELECT target_override FROM applications WHERE target_override>0 "
+    "UNION SELECT target_id FROM application_backups WHERE target_id IS NOT NULL"
+)
+# Measuring what a mirror left at a target takes the server behind it a while, and the mirror does it itself.
+MIRRORED_USAGE_HOURS = 7 * 24
+
 STATE_LABELS = {
     "stored": "Vollständig", "incomplete": "Unvollständig", "missing": "Nicht mehr vorhanden",
     "deleting": "Wird gelöscht",
@@ -48,6 +58,45 @@ STATE_LABELS = {
 def readable(exc: BaseException) -> str:
     """Return an error as text SQLite takes; a file name in it need not be valid UTF-8."""
     return str(exc).encode("utf-8", "replace").decode("utf-8")[:500]
+
+
+def place(slug: str, run_id: str = "") -> str:
+    """Return where the backups of an application lie at every target, the same as on this host.
+
+    The store of its own keeps them apart from the accounts of the servers,
+    which a mirror brings there and deletes again.
+    """
+    return "/".join(part for part in (applications.APPLICATION_STORE, slug, run_id) if part)
+
+
+def settle_layout(storage: StorageAdapter, target_id: int) -> None:
+    """Move what a former release put directly into the folder of a target to its place.
+
+    Before that is done nothing else may happen there: backups would seem to be
+    missing. An interrupted move goes on with what is still at the old place.
+    """
+    with db() as connection:
+        if connection.execute("SELECT app_layout FROM storage_targets WHERE id=?", (target_id,)).fetchone()[0]:
+            return
+    runs = set()
+    for path in storage.list_files():
+        slug, _, rest = path.partition("/")
+        run_id, _, name = rest.partition("/")
+        if name and applications.SLUG_RE.fullmatch(slug) and applications.RUN_RE.fullmatch(run_id):
+            runs.add((slug, run_id))
+    for slug, run_id in sorted(runs):
+        storage.move_folder(f"{slug}/{run_id}", place(slug, run_id))
+    with db() as connection:
+        connection.execute("UPDATE storage_targets SET app_layout=1 WHERE id=?", (target_id,))
+    LOG.info("Speicherziel %s: %d Applikations-Backups liegen jetzt unter %s", target_id, len(runs), place(""))
+
+
+@contextmanager
+def opened(target: sqlite3.Row) -> Iterator[StorageAdapter]:
+    """Connect to a target with every backup at its place."""
+    with connect(target, applications.APPLICATION_STOP) as storage:
+        settle_layout(storage, int(target["id"]))
+        yield storage
 
 
 def record(
@@ -132,7 +181,7 @@ def local_slugs() -> list[str]:
 def marker_time(storage: StorageAdapter, slug: str, run_id: str) -> str | None:
     """Read from a marker on a target when its backup was finished; None if it signs nothing off."""
     try:
-        payload = json.loads(storage.read_file(f"{slug}/{run_id}/{applications.MARKER}"))
+        payload = json.loads(storage.read_file(f"{place(slug, run_id)}/{applications.MARKER}"))
     except ValueError:
         return None
     if not isinstance(payload, dict) or payload.get("status") != "ok" or payload.get("run_id") != run_id:
@@ -154,11 +203,9 @@ def reindex_target(target: sqlite3.Row) -> bool:
     """
     target_id = int(target["id"])
     try:
-        with connect(target, applications.APPLICATION_STOP) as storage:
+        with opened(target) as storage:
             runs: dict[tuple[str, str], dict[str, int]] = {}
-            used = 0
-            for path, size in storage.list_files().items():
-                used += size
+            for path, size in storage.list_files(place("")).items():
                 slug, _, rest = path.partition("/")
                 run_id, _, name = rest.partition("/")
                 if name and applications.SLUG_RE.fullmatch(slug) and applications.RUN_RE.fullmatch(run_id):
@@ -189,6 +236,7 @@ def reindex_target(target: sqlite3.Row) -> bool:
                     )
                 seen.append((slug, run_id, entry))
             measure_space(storage, target_id)
+            used = storage.usage() if usage_due(target) else None
             method = storage.transfer_method()
     except StorageStopped:
         return False
@@ -210,8 +258,9 @@ def reindex_target(target: sqlite3.Row) -> bool:
                     (before["id"],),
                 )
         connection.execute(
-            "UPDATE storage_targets SET used_bytes=?,used_checked_at=?,transfer_method=? WHERE id=?",
-            (used, now_iso(), method, target_id),
+            "UPDATE storage_targets SET transfer_method=?,used_bytes=COALESCE(?,used_bytes),"
+            "used_checked_at=CASE WHEN ? IS NULL THEN used_checked_at ELSE ? END WHERE id=?",
+            (method, used, used, now_iso(), target_id),
         )
     complete = sum(entry["state"] == "stored" for _slug, _run_id, entry in seen)
     missing = sum(key not in runs and row["state"] != "deleting" for key, row in known.items())
@@ -219,6 +268,16 @@ def reindex_target(target: sqlite3.Row) -> bool:
                  + (f", {len(seen) - complete} unvollständig" if len(seen) > complete else "")
                  + (f", {missing} fehlen" if missing else ""))
     return True
+
+
+def usage_due(target: sqlite3.Row) -> bool:
+    """Tell whether a re-index has to measure a target or a mirror does so anyway."""
+    with db() as connection:
+        mirrored = connection.execute(
+            "SELECT 1 FROM mirror_targets WHERE storage_target_id=? AND enabled=1", (target["id"],)).fetchone()
+    measured = parsed_timestamp(target["used_checked_at"])
+    return not mirrored or not measured \
+        or datetime.now(timezone.utc) - measured >= timedelta(hours=MIRRORED_USAGE_HOURS)
 
 
 def finish_index(target_id: int, status: str, message: str) -> None:
@@ -312,8 +371,8 @@ def fetched_source(row: sqlite3.Row) -> Iterator[tuple[str, dict[str, int]]]:
         needed = int(row["size_bytes"] or 0) + STAGING_RESERVE
         if shutil.disk_usage(staging).free < needed:
             raise StorageError(f"Auf dem RAVEN-Server sind für die Kopie keine {format_size(needed)} frei")
-        with connect(load_target(row["target_id"]), applications.APPLICATION_STOP) as storage:
-            listed = fetch_folder(storage, f"{row['slug']}/{row['run_id']}", str(staging), applications.MARKER)
+        with opened(load_target(row["target_id"])) as storage:
+            listed = fetch_folder(storage, place(row["slug"], row["run_id"]), str(staging), applications.MARKER)
         if (sum(listed.values()), len(listed)) != (row["size_bytes"], row["file_count"]):
             raise StorageError("Das Backup am Hauptziel hat sich seit der Übertragung verändert")
         descriptor = os.open(staging, applications.DIRECTORY_FLAGS)
@@ -379,9 +438,9 @@ def store_at(row: sqlite3.Row, target: sqlite3.Row, source: str, expected: dict[
         reserve_room(storage, target_id, needed)
         sent = needed
 
-    with connect(target, applications.APPLICATION_STOP) as storage:
+    with opened(target) as storage:
         arrived = store_folder(
-            storage, source, f"{row['slug']}/{row['run_id']}", applications.MARKER, expected, reserve
+            storage, source, place(row["slug"], row["run_id"]), applications.MARKER, expected, reserve
         )
     changed_use(target_id, sent)
     with db() as connection:
@@ -492,8 +551,8 @@ def copy_onward(application: sqlite3.Row) -> None:
         # Asked once and first: fetching a backup for a target that does not answer is wasted.
         for target in copies:
             try:
-                with connect(target, applications.APPLICATION_STOP) as storage:
-                    storage.list_files(slug)
+                with opened(target) as storage:
+                    storage.list_files(place(slug))
             except StorageStopped:
                 return
             except Exception as exc:
@@ -507,8 +566,8 @@ def copy_onward(application: sqlite3.Row) -> None:
         if ready:
             transfer_state(row["id"], "running")
             try:
-                opened = fetched_source(row) if row["target_id"] else local_source(slug, str(row["run_id"]))
-                with opened as (source, expected):
+                origin = fetched_source(row) if row["target_id"] else local_source(slug, str(row["run_id"]))
+                with origin as (source, expected):
                     errors += store_copies(row, ready, source, expected)
             except StorageStopped:
                 transfer_state(row["id"], "")
@@ -598,8 +657,8 @@ def remove_backup(row: sqlite3.Row) -> None:
     if row["target_id"] is None:
         remove_local(row["slug"], row["run_id"])
     else:
-        with connect(load_target(row["target_id"]), applications.APPLICATION_STOP) as storage:
-            remove_folder(storage, f"{row['slug']}/{row['run_id']}", applications.MARKER)
+        with opened(load_target(row["target_id"])) as storage:
+            remove_folder(storage, place(row["slug"], row["run_id"]), applications.MARKER)
         changed_use(int(row["target_id"]), -int(row["size_bytes"] or 0))
     with db() as connection:
         connection.execute("DELETE FROM application_backups WHERE id=?", (row["id"],))
@@ -662,7 +721,10 @@ def housekeeping() -> None:
     finish_deletions()
     with db() as connection:
         ids = [row["id"] for row in connection.execute("SELECT id FROM applications ORDER BY id").fetchall()]
-        targets = connection.execute("SELECT * FROM storage_targets ORDER BY id").fetchall()
+        # The others hold no application backup; they are read only if someone asks for it.
+        targets = connection.execute(
+            f"SELECT * FROM storage_targets WHERE reindex_requested=1 OR id IN ({TARGETS_IN_USE}) ORDER BY id"
+        ).fetchall()
         connection.execute(
             "DELETE FROM application_runs WHERE status IN ('success','failure') AND id NOT IN ("
             "SELECT id FROM (SELECT id,ROW_NUMBER() OVER (PARTITION BY application_id ORDER BY id DESC) AS n "
@@ -783,6 +845,7 @@ def application_states(unreadable: dict[str, str]) -> dict[str, Any]:
         targets = [
             {"name": row["name"], "status": row["last_index_status"], "message": row["last_index_message"][:300],
              "last_index_at": row["last_index_at"], "used_bytes": row["used_bytes"], "quota_bytes": row["quota_bytes"]}
-            for row in connection.execute("SELECT * FROM storage_targets WHERE last_index_status<>'' ORDER BY name")
+            for row in connection.execute(
+                f"SELECT * FROM storage_targets WHERE last_index_status<>'' AND id IN ({TARGETS_IN_USE}) ORDER BY name")
         ]
     return {"applications": states, "targets": targets}

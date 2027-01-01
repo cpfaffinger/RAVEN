@@ -39,7 +39,7 @@ PAGES_FOR_EVERY_USER = {
 }
 ADMIN_PAGES = (
     "/users", "/mirrors", "/snapshots", "/snapshots/accounts", "/snapshots/targets/new", "/processes", "/settings/smtp", "/settings/application",
-    "/certificates", "/clients/new", "/explorer", "/applications/new", "/applications/targets/new",
+    "/certificates", "/clients/new", "/explorer", "/applications/new", "/storage/new",
 )
 LOGIN_POSTS = {"/login", "/login/passkey/options", "/login/passkey"}
 POSTS_FOR_EVERY_USER = {
@@ -1941,12 +1941,12 @@ class ErrorPageTests(PortalTestCase):
     def test_a_browser_gets_a_page_and_everything_else_json(self):
         admin = self.session("admin")
         form = {"csrf_token": admin.csrf_token, "name": "x"}
-        page = admin.post("/applications/targets", data={**form, "adapter": "<b>"}, headers=self.HTML)
+        page = admin.post("/storage", data={**form, "adapter": "<b>"}, headers=self.HTML)
         self.assertEqual(page.status_code, 400)
         self.assertIn("Eingabe ungültig", page.text)
         self.assertIn("data-history-back", page.text)
-        self.assertIn("detail", admin.post("/applications/targets", data={**form, "adapter": "x"}).json())
-        missing = admin.post("/applications/targets", data=form, headers=self.HTML)
+        self.assertIn("detail", admin.post("/storage", data={**form, "adapter": "x"}).json())
+        missing = admin.post("/storage", data=form, headers=self.HTML)
         self.assertEqual(missing.status_code, 422)
         self.assertIn("Eine Angabe fehlt", missing.text)
         unknown = admin.get("/gibt-es-nicht", headers=self.HTML)

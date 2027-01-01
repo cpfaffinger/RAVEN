@@ -42,6 +42,18 @@ print(sum(connection.execute(query).fetchone()[0] for query in queries))
 PY
 }
 
+# Overwrites the second database with the first, whatever either has in its write-ahead log.
+copy_database() {
+    "$app/venv/bin/python" - "$1" "$2" <<'PY'
+import sqlite3
+import sys
+
+source, target = sqlite3.connect(sys.argv[1]), sqlite3.connect(sys.argv[2])
+source.backup(target)
+target.close()
+PY
+}
+
 ready() {
     curl -fsSk -o /dev/null --max-time 5 \
         --resolve "$fqdn:$portal_port:127.0.0.1" "https://$fqdn:$portal_port/readyz"
@@ -99,13 +111,7 @@ fi
 mkdir -p "$backups"
 previous="$backups/$(date -u +%Y%m%dT%H%M%SZ)-before-$sha"
 snapshot "$previous"
-"$app/venv/bin/python" - "$database" "$database.pre-$sha" <<'PY'
-import sqlite3
-import sys
-
-source, target = sqlite3.connect(sys.argv[1]), sqlite3.connect(sys.argv[2])
-source.backup(target)
-PY
+copy_database "$database" "$database.pre-$sha"
 chmod 0600 "$database.pre-$sha"
 
 printf '{"version": "%s", "build": "%s", "commit": "%s", "deployed_at": "%s"}\n' \
@@ -118,8 +124,11 @@ systemctl restart raven
 
 if ! wait_ready; then
     echo "deploy: /readyz antwortet nicht, setze den vorherigen Stand zurück" >&2
+    # A release may have changed the database in a way the former one does not know.
+    systemctl stop raven
     install_tree "$previous"
-    systemctl restart raven
+    copy_database "$database.pre-$sha" "$database"
+    systemctl start raven
     wait_ready || die "Auch der vorherige Stand startet nicht"
     die "Stand $sha zurückgerollt"
 fi

@@ -1,4 +1,4 @@
-"""The pages of the storage targets application backups are moved to.
+"""The pages of the storage targets: every place RAVEN keeps backups at, for mirrors and applications alike.
 
 They know no protocol: which fields a target has, what is valid and how it is
 reached is up to its adapter.
@@ -12,13 +12,14 @@ import subprocess
 from typing import Any
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 import applications
 import mirror as mirror_module
 import storage
 
 from application_inventory import inventory, usable
+from workers import backup_target_storage
 from core import db, encrypt_deployment_token, now_iso
 from auth import audit, require_user, verify_csrf
 from rendering import render
@@ -74,7 +75,78 @@ def form_fields(adapter: type[storage.StorageAdapter], values: dict[str, str] | 
     ]
 
 
-@router.get("/applications/targets/new", response_class=HTMLResponse)
+def target_state(target: sqlite3.Row, mirrors: list[sqlite3.Row]) -> tuple[str, str]:
+    """Say in a class and a word whether a target works, by the last time anyone talked to it."""
+    if not usable(target):
+        return "stale", "Hostschlüssel fehlt"
+    known = {"ok": ("ok", "Erreichbar"), "error": ("error", "Nicht erreichbar")}
+    if target["last_index_status"] in known:
+        return known[target["last_index_status"]]
+    # A target only a mirror uses is not read; a replication that went through says the same.
+    if any(mirror["last_status"] == "success" for mirror in mirrors):
+        return known["ok"]
+    return "unknown", "Ungeprüft"
+
+
+def target_users(connection: sqlite3.Connection, target_id: int) -> dict[str, list[sqlite3.Row]]:
+    """Return everything that stores something at a target."""
+    return {
+        "mirrors": connection.execute(
+            "SELECT id,name,last_status FROM mirror_targets WHERE storage_target_id=? ORDER BY name", (target_id,),
+        ).fetchall(),
+        "policies": connection.execute(
+            "SELECT id,name FROM application_policies p WHERE target_id=? OR EXISTS (SELECT 1 FROM "
+            "application_policy_copies c WHERE c.policy_id=p.id AND c.target_id=?) ORDER BY name", (target_id, target_id),
+        ).fetchall(),
+        "applications": connection.execute(
+            applications.APPLICATION_QUERY + "WHERE COALESCE(a.target_override,p.target_id)=? OR EXISTS (SELECT 1 "
+            "FROM application_policy_copies x WHERE x.policy_id=p.id AND x.target_id=?) ORDER BY a.name",
+            (target_id, target_id),
+        ).fetchall(),
+    }
+
+
+def target_view(target: sqlite3.Row, users: dict[str, list[sqlite3.Row]]) -> dict[str, Any]:
+    """Return what the pages show of a target, without its secrets."""
+    adapter = adapter_of(target)
+    state, label = target_state(target, users["mirrors"])
+    return {
+        **{key: target[key] for key in target.keys() if key != "values_ciphertext"}, **space_view(target), **users,
+        "title": adapter.title, "address": adapter.address(target_values(target)), "ready": usable(target),
+        "state": state, "state_label": label, "in_use": any(users.values()),
+    }
+
+
+@router.get("/applications/targets")
+@router.get("/applications/targets/{rest:path}")
+def former_address(request: Request, rest: str = ""):
+    require_user(request, admin=True)
+    query = f"?{request.url.query}" if request.url.query else ""
+    return RedirectResponse(("/storage/" + rest.lstrip("/")).rstrip("/") + query, status_code=303)
+
+
+@router.get("/storage", response_class=HTMLResponse)
+def storage_page(request: Request):
+    require_user(request, admin=True)
+    with db() as connection:
+        targets = [
+            {**target_view(row, target_users(connection, row["id"])), "backups": row["backups"]}
+            for row in connection.execute(
+                "SELECT t.*,(SELECT COUNT(*) FROM application_backups b WHERE b.target_id=t.id AND b.state='stored') "
+                "AS backups FROM storage_targets t ORDER BY t.name"
+            ).fetchall()
+        ]
+        servers = connection.execute("SELECT COUNT(*) FROM clients WHERE active=1").fetchone()[0]
+        local = connection.execute(
+            applications.APPLICATION_QUERY + "WHERE COALESCE(a.target_override,p.target_id,0)=0 ORDER BY a.name"
+        ).fetchall()
+    return render(request, "storage.html", {
+        "targets": targets, "servers": servers, "local_applications": local, "portal_storage": backup_target_storage(),
+        "message": request.query_params.get("message", ""),
+    })
+
+
+@router.get("/storage/new", response_class=HTMLResponse)
 def storage_target_new(request: Request):
     require_user(request, admin=True)
     wanted = request.query_params.get("adapter", "")
@@ -84,7 +156,7 @@ def storage_target_new(request: Request):
     })
 
 
-@router.post("/applications/targets")
+@router.post("/storage")
 def storage_target_create(
     request: Request,
     name: str = Form(...),
@@ -101,7 +173,8 @@ def storage_target_create(
     if not kind:
         raise HTTPException(400, "Unbekannte Art von Speicherziel")
     columns, values = checked_columns(kind, name, submitted, bandwidth_mbytes, reindex_hours, quota_gb)
-    columns["created_at"] = now_iso()
+    # There may be backups already, and nothing but a re-index would find them.
+    columns.update(created_at=now_iso(), reindex_requested=1)
     try:
         with db() as connection:
             target_id = connection.execute(
@@ -113,10 +186,10 @@ def storage_target_create(
     audit(request, "storage_target.create", columns["name"], kind.address(values), user_id=user["id"])
     applications.APPLICATION_WAKEUP.set()
     following = "den Hostschlüssel abrufen" if kind.pinned else "die Verbindung prüfen"
-    return back(f"/applications/targets/{target_id}", f"Speicherziel angelegt. Jetzt {following}")
+    return back(f"/storage/{target_id}", f"Speicherziel angelegt. Jetzt {following}")
 
 
-@router.post("/applications/targets/detect")
+@router.post("/storage/detect")
 def storage_target_detect(
     request: Request,
     field: str = Form(...),
@@ -156,34 +229,25 @@ def storage_target_detect(
     return JSONResponse({"value": value, "message": message})
 
 
-@router.get("/applications/targets/{target_id}", response_class=HTMLResponse)
+@router.get("/storage/{target_id}", response_class=HTMLResponse)
 def storage_target_detail(request: Request, target_id: int):
     require_user(request, admin=True)
     with db() as connection:
         target = require_target(connection, target_id)
         backups = inventory(connection, "b.target_id=?", target_id)
-        policies = connection.execute(
-            "SELECT id,name FROM application_policies p WHERE target_id=? OR EXISTS (SELECT 1 FROM "
-            "application_policy_copies c WHERE c.policy_id=p.id AND c.target_id=?) ORDER BY name", (target_id, target_id),
-        ).fetchall()
-        assigned = connection.execute(
-            applications.APPLICATION_QUERY + "WHERE COALESCE(a.target_override,p.target_id)=? OR EXISTS (SELECT 1 "
-            "FROM application_policy_copies x WHERE x.policy_id=p.id AND x.target_id=?) ORDER BY a.name",
-            (target_id, target_id),
-        ).fetchall()
+        users = target_users(connection, target_id)
     adapter, values = adapter_of(target), target_values(target)
     complete = [row for row in backups if row["state"] == "stored"]
     return render(request, "storage_target.html", {
-        "target": {**{key: target[key] for key in target.keys() if key != "values_ciphertext"}, **space_view(target)},
-        "title": adapter.title, "help": adapter.help, "pinned": adapter.pinned, "address": adapter.address(values),
-        "ready": usable(target), "fields": form_fields(adapter, values),
+        "target": target_view(target, users), "help": adapter.help, "pinned": adapter.pinned,
+        "fields": form_fields(adapter, values),
         "backups": backups[:BACKUPS_SHOWN], "backup_count": len(backups), "complete": len(complete),
         "stored_size": sum(row["size_bytes"] or 0 for row in complete),
-        "policies": policies, "applications": assigned, "message": request.query_params.get("message", ""),
+        "message": request.query_params.get("message", ""),
     })
 
 
-@router.post("/applications/targets/{target_id}")
+@router.post("/storage/{target_id}")
 def storage_target_update(
     request: Request,
     target_id: int,
@@ -220,10 +284,10 @@ def storage_target_update(
         raise HTTPException(409, "Ein Speicherziel mit diesem Namen gibt es bereits") from exc
     audit(request, "storage_target.update", columns["name"], adapter.address(values), user_id=user["id"])
     applications.APPLICATION_WAKEUP.set()
-    return back(f"/applications/targets/{target_id}?tab=settings", "Speicherziel gespeichert")
+    return back(f"/storage/{target_id}?tab=settings", "Speicherziel gespeichert")
 
 
-@router.post("/applications/targets/{target_id}/host-key")
+@router.post("/storage/{target_id}/host-key")
 def storage_target_host_key(request: Request, target_id: int, csrf_token: str = Form(...)):
     """Pin the identity of a target; without it nothing is sent there."""
     user = require_user(request, admin=True)
@@ -243,10 +307,10 @@ def storage_target_host_key(request: Request, target_id: int, csrf_token: str = 
         )
     audit(request, "storage_target.host_key", target["name"], user_id=user["id"])
     applications.APPLICATION_WAKEUP.set()
-    return back(f"/applications/targets/{target_id}", "Hostschlüssel übernommen. Jetzt die Verbindung prüfen")
+    return back(f"/storage/{target_id}", "Hostschlüssel übernommen. Jetzt die Verbindung prüfen")
 
 
-@router.post("/applications/targets/{target_id}/test")
+@router.post("/storage/{target_id}/test")
 def storage_target_test(request: Request, target_id: int, csrf_token: str = Form(...)):
     user = require_user(request, admin=True)
     verify_csrf(user, csrf_token)
@@ -264,10 +328,10 @@ def storage_target_test(request: Request, target_id: int, csrf_token: str = Form
     except (storage.StorageError, OSError) as exc:
         message = f"Verbindung fehlgeschlagen: {exc}"
     audit(request, "storage_target.test", target["name"], message, user_id=user["id"])
-    return back(f"/applications/targets/{target_id}", message)
+    return back(f"/storage/{target_id}", message)
 
 
-@router.post("/applications/targets/{target_id}/reindex")
+@router.post("/storage/{target_id}/reindex")
 def storage_target_reindex(request: Request, target_id: int, csrf_token: str = Form(...)):
     user = require_user(request, admin=True)
     verify_csrf(user, csrf_token)
@@ -276,10 +340,10 @@ def storage_target_reindex(request: Request, target_id: int, csrf_token: str = F
         connection.execute("UPDATE storage_targets SET reindex_requested=1 WHERE id=?", (target_id,))
     audit(request, "storage_target.reindex", target["name"], user_id=user["id"])
     applications.APPLICATION_WAKEUP.set()
-    return back(f"/applications/targets/{target_id}", "Re-Index angefordert; er läuft, sobald der Worker frei ist")
+    return back(f"/storage/{target_id}", "Re-Index angefordert; er läuft, sobald der Worker frei ist")
 
 
-@router.post("/applications/targets/{target_id}/delete")
+@router.post("/storage/{target_id}/delete")
 def storage_target_delete(request: Request, target_id: int, csrf_token: str = Form(...)):
     """Forget a target and its inventory. The backups on it stay where they are."""
     user = require_user(request, admin=True)
@@ -290,9 +354,10 @@ def storage_target_delete(request: Request, target_id: int, csrf_token: str = Fo
         if connection.execute(
             "SELECT 1 FROM application_policies WHERE target_id=? UNION ALL "
             "SELECT 1 FROM application_policy_copies WHERE target_id=? UNION ALL "
-            "SELECT 1 FROM applications WHERE target_override=?", (target_id, target_id, target_id),
+            "SELECT 1 FROM applications WHERE target_override=? UNION ALL "
+            "SELECT 1 FROM mirror_targets WHERE storage_target_id=?", (target_id,) * 4,
         ).fetchone():
-            raise HTTPException(409, "Das Speicherziel wird noch von einer Policy oder Applikation verwendet")
+            raise HTTPException(409, "Das Speicherziel wird noch von einem Spiegel, einer Policy oder Applikation verwendet")
         connection.execute("DELETE FROM storage_targets WHERE id=?", (target_id,))
     audit(request, "storage_target.delete", target["name"], user_id=user["id"])
-    return back("/applications?tab=targets", "Speicherziel entfernt; die Backups dort bleiben liegen")
+    return back("/storage", "Speicherziel entfernt; die Backups dort bleiben liegen")

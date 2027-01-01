@@ -19,8 +19,6 @@ from application_inventory import index_local, inventory, usable
 from core import db, now_iso, token_hash
 from auth import audit, require_user, verify_csrf
 from rendering import render, validated_schedule
-from storage_adapters import adapter_of, target_values
-from routes_mirrors import space_view
 from routes_policies import validated_exclusion, validated_policy_path, validated_retention
 
 
@@ -197,21 +195,14 @@ def overview(request: Request, admin: bool, new_token: dict[str, str] | None = N
                 "FROM application_policies p ORDER BY p.name"
             ).fetchall()
         ]
-        targets = connection.execute(
-            "SELECT t.*,(SELECT COUNT(*) FROM application_backups b WHERE b.target_id=t.id AND b.state='stored') AS backups,"
-            "(SELECT SUM(size_bytes) FROM application_backups b WHERE b.target_id=t.id AND b.state='stored') AS size_bytes "
-            "FROM storage_targets t ORDER BY t.name"
-        ).fetchall()
+        targets = target_choices(connection)
         tokens = connection.execute(
             "SELECT t.*,a.name AS application_name,u.username AS created_by_name FROM api_tokens t "
             "LEFT JOIN applications a ON a.id=t.application_id LEFT JOIN users u ON u.id=t.created_by ORDER BY t.name"
         ).fetchall()
     return render(request, "applications.html", {
         "applications": listed, "policies": policies, "tokens": tokens, "new_token": new_token,
-        "targets": [{
-            **dict(row), "title": adapter_of(row).title, "address": adapter_of(row).address(target_values(row)),
-            "ready": usable(row), **space_view(row),
-        } for row in targets] if admin else [],
+        "targets": targets if admin else [],
         "interval_choices": backup_schedule.INTERVAL_CHOICES,
         "message": request.query_params.get("message", ""),
     })

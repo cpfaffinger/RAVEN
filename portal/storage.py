@@ -132,6 +132,14 @@ class StorageAdapter:
         """Delete a file; one that is already gone counts as deleted."""
         raise NotImplementedError
 
+    def move_folder(self, source: str, destination: str) -> None:
+        """Rename a folder on the target. One that was moved in part is completed."""
+        raise NotImplementedError
+
+    def usage(self) -> int:
+        """Return the bytes that lie in the folder of the target, whoever put them there."""
+        return sum(self.list_files().values())
+
     def space(self) -> tuple[int, int] | None:
         """Return the total and the free bytes of the disk behind the target, or None if it does not tell."""
         return None

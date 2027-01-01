@@ -24,7 +24,7 @@
 </div></div>
 <div class="setting"><div><h2>Ablage</h2><p class="muted">Jedes Backup landet zuerst auf dem RAVEN-Server. Ein Speicherziel als Hauptziel bekommt es nach dem Abschluss, hier verschwindet es dann.</p>{% if targets %}<p class="muted">Was am Hauptziel liegt, kopiert RAVEN auf alle weiteren Ziele, auch bereits vorhandene Stände. Die Aufbewahrung gilt überall gleich.</p>{% endif %}</div><div class="setting-body">
   <label>Hauptziel<select name="target_id"><option value="">RAVEN-Server</option>{% for target in targets %}<option value="{{ target.id }}"{% if target.id == policy.target_id %} selected{% endif %}>{{ target.name }}</option>{% endfor %}</select></label>
-  {% if targets %}<div class="options"><p class="muted">Kopien auf weitere Ziele</p>{% for target in targets %}<label><input type="checkbox" name="copy_ids" value="{{ target.id }}"{% if target.id in (policy.copy_ids or []) %} checked{% endif %}><span>{{ target.name }}</span></label>{% endfor %}</div>{% else %}<p class="muted">Weitere Ziele stehen hier zur Wahl, sobald unter Applikationen → Speicherziele eines angelegt ist.</p>{% endif %}
+  {% if targets %}<div class="options"><p class="muted">Kopien auf weitere Ziele</p>{% for target in targets %}<label><input type="checkbox" name="copy_ids" value="{{ target.id }}"{% if target.id in (policy.copy_ids or []) %} checked{% endif %}><span>{{ target.name }}</span></label>{% endfor %}</div>{% else %}<p class="muted">Weitere Ziele stehen hier zur Wahl, sobald unter <a href="/storage">Speicherziele</a> eines angelegt ist.</p>{% endif %}
 </div></div>
 <div class="setting"><div><h2>Mail</h2><p class="muted">Empfänger sind die Portal-Benutzer mit aktivierter Mailoption.</p></div><div class="setting-body options">
   {{ option('mail_on_success', 'Bei erfolgreichem Backup', policy.mail_on_success) }}
@@ -42,9 +42,9 @@
 </div></div>
 <div class="setting"><div><h2>Betrieb</h2><p class="muted">Der Re-Index liest das Ziel und gleicht das Inventar ab: Fehlende Backups fallen auf, bereits vorhandene werden übernommen.</p></div><div class="setting-body"><div class="form-grid">
   <label>Re-Index<small>Abstand in Stunden</small><input type="number" name="reindex_hours" min="1" max="720" value="{{ reindex_hours }}" required></label>
-  <label>Bandbreite in MB/s<small>Leer ist unbegrenzt</small><input type="number" name="bandwidth_mbytes" min="1" max="10000" value="{{ bandwidth or '' }}"></label>
+  <label>Bandbreite in MB/s<small>Gilt für alles, was dorthin geht; leer ist unbegrenzt</small><input type="number" name="bandwidth_mbytes" min="1" max="10000" value="{{ bandwidth or '' }}"></label>
 </div></div></div>
-<div class="setting"><div><h2>Speicherkontingent</h2><p class="muted">Viele Anbieter zeigen die Platte des ganzen Servers, vergeben aber nur einen Teil davon. Mit einem Kontingent zählt nur noch dein Anteil: RAVEN zeigt ihn als Volumen und verrechnet ihn mit dem, was im Zielordner liegt. Passt ein Backup nicht mehr hinein, bleibt es, wo es ist, und der Checker meldet es. Gelöscht wird deswegen nichts.</p></div><div class="setting-body">
+<div class="setting"><div><h2>Speicherkontingent</h2><p class="muted">Viele Anbieter zeigen die Platte des ganzen Servers, vergeben aber nur einen Teil davon. Mit einem Kontingent zählt nur noch dein Anteil: RAVEN zeigt ihn als Volumen und verrechnet ihn mit dem, was im Zielordner liegt. Passt etwas nicht mehr hinein, bleibt es, wo es ist, und der Checker meldet es. Gelöscht wird deswegen nichts.</p></div><div class="setting-body">
   <label>Kontingent in GB (Quota)<small>Leer oder 0: der freie Platz des Servers gilt. 1 TB = 1024 GB, wie in der Anzeige; etwas Reserve unter dem Vertragswert lassen, und mehr, wenn auf dem Konto noch anderes liegt.</small><input type="text" inputmode="decimal" name="quota_gb" value="{{ quota_gb }}" maxlength="12" placeholder="500"></label>
 </div></div>
 {%- endmacro %}
@@ -54,8 +54,15 @@
 <strong>{{ target.used or '–' }}{% if target.quota and target.used %} von {{ target.quota }}{% endif %}</strong>
 {%- if target.quota and target.free_percent is not none %}{{ space_bar([target.used_percent, 100]|min, target.free ~ ' frei von ' ~ target.total, full=target.over_quota or target.used_percent >= 95) }}<small>{% if target.over_quota %}Kontingent überschritten{% else %}{{ target.free }} frei ({{ target.free_percent }} %){% endif %}</small>
 {%- elif target.quota %}<small>Kontingent {{ target.quota }}</small>
-{%- else %}<small>Kein Kontingent gesetzt. <a href="/applications/targets/{{ target.id }}?tab=settings">Kontingent eintragen</a></small>{% if target.free_percent is not none %}<small>Ganzer Server: {{ target.free }} frei von {{ target.total }}</small>{% endif %}{% endif %}
-{%- if target.used_checked_at %}<small>Gemessen {{ target.used_checked_at|stamp }}</small>{% else %}<small>Wird beim nächsten Re-Index gemessen</small>{% endif %}
+{%- else %}<small>Kein Kontingent gesetzt. <a href="/storage/{{ target.id }}?tab=settings">Kontingent eintragen</a></small>{% if target.free_percent is not none %}<small>Ganzer Server: {{ target.free }} frei von {{ target.total }}</small>{% endif %}{% endif %}
+{%- if target.used_checked_at %}<small>Gemessen {{ target.used_checked_at|stamp }}</small>{% else %}<small>Noch nicht gemessen</small>{% endif %}
+{%- endmacro %}
+
+{# Who stores something at a target, each with a link. #}
+{% macro target_users(target) -%}
+{%- for item in target.mirrors %}<a href="/mirrors/{{ item.id }}">Spiegel {{ item.name }}</a>{{ ', ' if not loop.last or target.applications }}{% endfor -%}
+{%- for item in target.applications %}<a href="/applications/{{ item.id }}">{{ item.name }}</a>{{ ', ' if not loop.last }}{% endfor -%}
+{%- if not target.mirrors and not target.applications %}{{ 'noch niemandem' if not target.policies else 'keiner Applikation' }}{% endif -%}
 {%- endmacro %}
 
 {% macro backup_table(backups, with_application=false) -%}

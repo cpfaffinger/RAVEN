@@ -290,7 +290,24 @@ Applikations-Backups liegen getrennt von den Servern unter `/home/app-backups/<k
 
 Der Checker führt jede Applikation mit Zeitplan als `APP_<kennung>` und alarmiert, wenn der letzte Stand älter ist als das Anderthalbfache des größten Abstands zwischen zwei Terminen, wenn der letzte Lauf scheiterte oder wenn die Auslagerung hängt.
 
-### Speicherziele
+### Applikation wiederherstellen
+
+Liegt der Stand auf einem Speicherziel, den ganzen Laufordner zuerst zurückkopieren. Danach gelten dieselben Schritte wie bei einem Server-Lauf, zuerst immer in eine Probedatenbank:
+
+```bash
+cd /home/app-backups/goactive/<lauf-id>/database/www_goactive_at
+mariadb -e 'CREATE DATABASE probe'
+zstdcat schema.sql.zst | mariadb probe
+zstdcat data.sql.zst | mariadb probe      # bei großen Datenbanken stattdessen die Dateien unter tables/
+```
+
+## Speicherziele
+
+Unter **Speicherziele** (admin-only) stehen alle Orte, an denen Backups liegen: der RAVEN-Server selbst und jedes andere System. Adresse, Zugangsdaten, Hostschlüssel, Kontingent und Bandbreite gibt es nur hier. Applikations-Policies und Spiegel wählen ein Ziel aus dieser Liste; die Seite zeigt, wer ein Ziel verwendet. Löschen lässt sich nur eines, das niemand mehr verwendet.
+
+Ein Ziel kann Spiegel und Applikations-Backups zugleich aufnehmen. Im Zielordner liegen die Server unter `backup_<server>/<lauf-id>/` und die Applikationen unter `app-backups/<kennung>/<lauf-id>/`, genau wie unter `/home` auf dem RAVEN-Server. Ein Spiegel fasst nur `backup_*` an, der Re-Index der Applikationen nur `app-backups`. Backups, die frühere Versionen direkt in den Zielordner gelegt haben, verschiebt RAVEN beim ersten Kontakt dorthin, durch Umbenennen am Ziel und ohne neue Übertragung.
+
+### Applikations-Backups auslagern
 
 Fertige Applikations-Backups kann RAVEN auf ein anderes System verschieben. Der RAVEN-Server ist dann nur Zwischenspeicher: Nach dem Lauf kopiert er den Stand zum Ziel, vergleicht dort Dateien und Größen und löscht erst danach die eigene Kopie. Scheitert das, bleibt der Stand lokal liegen, und der nächste Durchgang (stündlich) versucht es erneut.
 
@@ -308,7 +325,7 @@ Fertige Applikations-Backups kann RAVEN auf ein anderes System verschieben. Der 
 
 RAVEN führt ein **Inventar** aller Stände und liest jedes Ziel regelmäßig neu ein (Standard: alle 24 Stunden, jederzeit von Hand). Der Re-Index erkennt fehlende und beschädigte Stände und nimmt auf, was schon am Ziel lag. Ist ein Ziel nicht erreichbar, ändert sich am Inventar nichts. Die Aufbewahrung gilt über alle Orte hinweg; vor jedem Löschen wird das Ziel neu gelesen.
 
-**Nutzung und Kontingent:** Jeder Re-Index misst, wie viel im Zielordner liegt, fremde Dateien eingeschlossen. Dazwischen rechnet RAVEN jede Kopie und jede Löschung mit. Ein SFTP-Server nennt meist auch den Platz seiner Platte, S3 nicht. Bei vielen Anbietern gehört diese Platte aber dem ganzen Server. Mit einem **Kontingent in GB** je Ziel zeigt RAVEN deshalb nur noch dieses Volumen mit Belegung und Rest, wie bei den Spiegelservern, und prüft vor jeder Kopie, ob sie noch hineinpasst. Passt sie nicht, bleibt das Backup, wo es ist, der Checker meldet die Applikation, und RAVEN versucht es stündlich wieder. Um Platz zu schaffen, löscht RAVEN nichts außer der Reihe; Platz entsteht nur durch die Aufbewahrung oder ein höheres Kontingent. Liegt schon mehr am Ziel, als das Kontingent erlaubt, meldet der Checker das Ziel selbst.
+**Nutzung und Kontingent:** Jeder Re-Index misst, wie viel im Zielordner liegt, fremde Dateien eingeschlossen; füllt auch ein Spiegel das Ziel, misst der bei jedem Lauf und der Re-Index nur einmal pro Woche. Dazwischen rechnet RAVEN jede Kopie und jede Löschung mit. Ein SFTP-Server nennt meist auch den Platz seiner Platte, S3 nicht. Bei vielen Anbietern gehört diese Platte aber dem ganzen Server. Mit einem **Kontingent in GB** je Ziel zeigt RAVEN deshalb nur noch dieses Volumen mit Belegung und Rest, wie bei den Spiegelservern, und prüft vor jeder Kopie, ob sie noch hineinpasst. Passt sie nicht, bleibt das Backup, wo es ist, der Checker meldet die Applikation, und RAVEN versucht es stündlich wieder. Um Platz zu schaffen, löscht RAVEN nichts außer der Reihe; Platz entsteht nur durch die Aufbewahrung oder ein höheres Kontingent. Liegt schon mehr am Ziel, als das Kontingent erlaubt, meldet der Checker das Ziel selbst.
 
 **rsync:** Kann ein SFTP-Server auch rsync, überträgt RAVEN die Ordner damit. Eine abgebrochene Datei wird dann fortgesetzt und nicht von vorn begonnen, und die Dateien am Ziel sind nur für das eigene Konto lesbar (`600`, Ordner `700`). Eine Einstellung gibt es dafür nicht: RAVEN legt per SFTP eine Testdatei an und prüft, ob rsync sie am selben Ort findet. Geht das nicht oder bricht rsync ab, läuft die Übertragung per SFTP weiter. Auflisten, Prüfen und Löschen bleiben immer bei SFTP. Was ein Ziel nutzt, steht auf seiner Seite und im Ergebnis von **Verbindung prüfen**; die Bandbreitengrenze gilt für beide Wege.
 
@@ -316,22 +333,13 @@ Beim Anlegen eines SFTP-Ziels trägt **Home-Ordner ermitteln** den Home-Ordner d
 
 Zugangsdaten liegen verschlüsselt in SQLite und gehen nur über die Umgebung an `rclone`, nie über die Kommandozeile. Für rsync liegt der SSH-Schlüssel während der Verbindung in einem privaten temporären Ordner; ein Passwort bekommt `ssh` über die Umgebung. Die Backups selbst sind am Ziel **nicht zusätzlich verschlüsselt**. Ohne rsync bestimmt bei SFTP der Zielserver die Dateirechte; der Ordner sollte nur dem verwendeten Konto offenstehen (`chmod 700`).
 
-**Neuen Adapter ergänzen:** eine Klasse nach dem Interface `StorageAdapter` in `portal/storage.py` schreiben und in `portal/storage_adapters.py` eintragen. Sie nennt ihre Felder und setzt acht Operationen um (auflisten, lesen, schreiben, Datei und Ordner hochladen, Ordner herunterladen, Datei und Ordner löschen). Formular, Verschlüsselung, Übertragung, Inventar und Aufbewahrung kommen ohne Änderung damit zurecht. Für alles, was `rclone` spricht (WebDAV, SMB, Azure), reicht eine Unterklasse von `RcloneAdapter`.
+### Neuen Adapter ergänzen
 
-### Applikation wiederherstellen
-
-Liegt der Stand auf einem Speicherziel, den ganzen Laufordner zuerst zurückkopieren. Danach gelten dieselben Schritte wie bei einem Server-Lauf, zuerst immer in eine Probedatenbank:
-
-```bash
-cd /home/app-backups/goactive/<lauf-id>/database/www_goactive_at
-mariadb -e 'CREATE DATABASE probe'
-zstdcat schema.sql.zst | mariadb probe
-zstdcat data.sql.zst | mariadb probe      # bei großen Datenbanken stattdessen die Dateien unter tables/
-```
+Eine Klasse nach dem Interface `StorageAdapter` in `portal/storage.py` schreiben und in `portal/storage_adapters.py` eintragen. Sie nennt ihre Felder und setzt neun Operationen um (auflisten, lesen, schreiben, Datei und Ordner hochladen, Ordner herunterladen, Ordner umbenennen, Datei und Ordner löschen). Formular, Verschlüsselung, Übertragung, Inventar und Aufbewahrung kommen ohne Änderung damit zurecht. Für alles, was `rclone` spricht (WebDAV, SMB, Azure), reicht eine Unterklasse von `RcloneAdapter`.
 
 ## Spiegelserver
 
-Der Zielserver hält die Sicherungen so lange vor, wie es seine Rotation zulässt. Für eine zweite Kopie oder eine längere Historie repliziert RAVEN den Bestand aus `/home` per rsync auf beliebig viele entfernte Spiegel. Verwaltet werden sie admin-only unter **Spiegelserver**.
+Der Zielserver hält die Sicherungen so lange vor, wie es seine Rotation zulässt. Für eine zweite Kopie oder eine längere Historie repliziert RAVEN den Bestand aus `/home` per rsync auf beliebig viele entfernte Spiegel. Verwaltet werden sie admin-only unter **Spiegelserver**; wohin ein Spiegel schreibt, wählt man aus den [Speicherzielen](#speicherziele). Geeignet ist ein SFTP-Ziel mit Shell, Anmeldung per Schlüssel und absolutem Zielordner; je Ziel gibt es höchstens einen Spiegel.
 
 Je Ziel wird eine **Strategie** gewählt:
 
@@ -361,9 +369,9 @@ Bei dieser Strategie setzt RAVEN den Zeitpunkt der Löschung selbst. Aus den rsy
 
 Repliziert werden ausschließlich die Zielkonten des Backupsystems, also die Ordner unterhalb des Home-Roots, die mit dem konfigurierten Benutzerpräfix beginnen. Alles andere im Home-Root – Freigaben, Handablagen, fremde Benutzerordner – bleibt außen vor. Hat ein früherer Lauf solche Ordner bereits kopiert, bleiben sie auf dem Spiegel unverändert liegen und werden im Laufprotokoll benannt; RAVEN löscht auf einem fremden Server nichts von sich aus.
 
-Je Ziel werden Hostname, SSH-Port, Benutzer, Zielpfad und ein privater OpenSSH-Schlüssel hinterlegt. Der Schlüssel liegt mit dem Portal-Master-Secret verschlüsselt in SQLite, wird nach dem Speichern nie wieder angezeigt und existiert während eines Laufs nur als root-only Datei unterhalb von `/run`, die danach wieder verschwindet.
+Der private SSH-Schlüssel des Speicherziels liegt mit dem Portal-Master-Secret verschlüsselt in SQLite, wird nach dem Speichern nie wieder angezeigt und existiert während eines Laufs nur als root-only Datei unterhalb von `/run`, die danach wieder verschwindet.
 
-Vor dem ersten Lauf muss der **Hostschlüssel** des Ziels gepinnt werden; der Knopf holt ihn per `ssh-keyscan` und zeigt den Fingerabdruck an. Repliziert wird ausschließlich mit `StrictHostKeyChecking=yes` gegen genau diesen Eintrag, und eine geänderte Adresse verwirft ihn wieder. Ohne Schlüsselpaar läuft kein Ziel an.
+Vor dem ersten Lauf muss der **Hostschlüssel** auf der Seite des Speicherziels gepinnt werden; der Knopf holt ihn per `ssh-keyscan` und zeigt den Fingerabdruck an. Repliziert wird ausschließlich mit `StrictHostKeyChecking=yes` gegen genau diesen Eintrag, und eine geänderte Adresse verwirft ihn wieder. Ohne Schlüssel oder Hostschlüssel läuft kein Spiegel an; bei einem, der schon gelaufen ist, gilt das als Fehler, den der Checker meldet.
 
 Jedes Ziel hat sein eigenes **Intervall**, seine eigenen **rsync-Optionen** und seine eigene **Aufbewahrung**. So entstehen unterschiedlich lange Historien nebeneinander – etwa ein Spiegel über acht und ein zweiter über dreißig Tage:
 
