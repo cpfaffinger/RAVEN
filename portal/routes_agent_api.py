@@ -395,11 +395,8 @@ async def agent_status(request: Request):
             "last_success_at=CASE WHEN ?='success' THEN ? ELSE last_success_at END WHERE id=?",
             (event, now_iso(), serialized, event, now_iso(), client["id"]),
         )
-        if event in {"success", "failure"}:
-            copies.COPY_WAKEUP.set()
-            if client["receiver"] != home_side.SHELL or client["username"] in copies.outside_accounts(connection):
-                # A backup that came here has to be moved, and a ticket may have to be taken back.
-                applications.APPLICATION_WAKEUP.set()
+        # A backup that came here has to be moved, and a ticket may have to be taken back.
+        elsewhere = client["receiver"] != home_side.SHELL or client["username"] in copies.outside_accounts(connection)
         if command_id and event in {"started", "success", "failure"}:
             command_status = "running" if event == "started" else event
             connection.execute(
@@ -420,6 +417,11 @@ async def agent_status(request: Request):
                     command_status,
                 ),
             )
+    # Only now: who wakes up before this is stored sees a backup that still runs, and looks again in an hour.
+    if event in {"success", "failure"}:
+        copies.COPY_WAKEUP.set()
+        if elsewhere:
+            applications.APPLICATION_WAKEUP.set()
     return JSONResponse({"status": "accepted"})
 
 

@@ -1136,6 +1136,16 @@ class ReceiverTests(ServerTestCase):
         self.assertIn("nimmt nur mit Zugangsticket an", command["message"])
         self.assertIn("kaputt", command["message"])
 
+    def test_the_worker_wakes_up_to_a_backup_that_is_over(self):
+        """Woken any earlier it sees one that still runs, and the key stays for another hour."""
+        seen = []
+        self.execute("UPDATE clients SET receiver='trying',receiver_since=?", portal_core.now_iso())
+        with mock.patch.object(portal_applications.APPLICATION_WAKEUP, "set", side_effect=lambda: seen.append(
+                (self.client_row()["last_event"], self.row("SELECT status FROM backup_commands ORDER BY id DESC")["status"]))):
+            self.assertEqual(self.backup()["status"], "success")
+        self.assertIn(("success", "success"), seen)
+        self.assertNotIn(("started", "running"), seen)
+
     def test_a_table_from_the_first_tickets_takes_one_for_this_host(self):
         """That release allowed none without a target, and its table is there already."""
         self.backup()
