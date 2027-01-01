@@ -612,6 +612,8 @@ def init_db() -> None:
               -- What lies in the folder of the target, what RAVEN may fill, and the disk behind it if it tells.
               used_bytes INTEGER, used_checked_at TEXT, quota_bytes INTEGER,
               total_bytes INTEGER, free_bytes INTEGER, space_checked_at TEXT,
+              -- How the adapter copies to this server, as far as there is a choice.
+              transfer_method TEXT NOT NULL DEFAULT '',
               created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
             -- Every application backup RAVEN knows of and where it lies; no target means this host.
@@ -944,12 +946,12 @@ def init_db() -> None:
         storage_columns = {row[1] for row in connection.execute("PRAGMA table_info(storage_targets)")}
         for column in (
             "used_bytes INTEGER", "used_checked_at TEXT", "quota_bytes INTEGER", "total_bytes INTEGER",
-            "free_bytes INTEGER", "space_checked_at TEXT",
+            "free_bytes INTEGER", "space_checked_at TEXT", "transfer_method TEXT NOT NULL DEFAULT ''",
         ):
             if column.split()[0] not in storage_columns:
                 connection.execute(f"ALTER TABLE storage_targets ADD COLUMN {column}")
-        if "used_bytes" not in storage_columns:
-            # Nobody has measured these targets yet.
+        if not {"used_bytes", "transfer_method"} <= storage_columns:
+            # Nobody has asked these targets yet.
             connection.execute("UPDATE storage_targets SET reindex_requested=1")
         checker_defaults = CONFIG.get("checker", {})
         checker_interval = max(5, min(1440, int(checker_defaults.get("interval_minutes", 60))))

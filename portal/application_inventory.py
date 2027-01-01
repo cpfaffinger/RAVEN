@@ -189,6 +189,7 @@ def reindex_target(target: sqlite3.Row) -> bool:
                     )
                 seen.append((slug, run_id, entry))
             measure_space(storage, target_id)
+            method = storage.transfer_method()
     except StorageStopped:
         return False
     except Exception as exc:
@@ -209,7 +210,8 @@ def reindex_target(target: sqlite3.Row) -> bool:
                     (before["id"],),
                 )
         connection.execute(
-            "UPDATE storage_targets SET used_bytes=?,used_checked_at=? WHERE id=?", (used, now_iso(), target_id)
+            "UPDATE storage_targets SET used_bytes=?,used_checked_at=?,transfer_method=? WHERE id=?",
+            (used, now_iso(), method, target_id),
         )
     complete = sum(entry["state"] == "stored" for _slug, _run_id, entry in seen)
     missing = sum(key not in runs and row["state"] != "deleting" for key, row in known.items())
@@ -346,13 +348,13 @@ def measure_space(storage: StorageAdapter, target_id: int) -> int | None:
 
 
 def reserve_room(storage: StorageAdapter, target_id: int, needed: int) -> None:
-    """Refuse a copy that would not fit the limit of a target or its disk."""
+    """Refuse a copy that would not fit the quota of a target or its disk."""
     free = measure_space(storage, target_id)
     target = load_target(target_id)
     used, quota = int(target["used_bytes"] or 0), target["quota_bytes"]
     if quota and used + needed > quota:
         raise StorageError(
-            f"Das Limit von {format_size(quota)} reicht nicht: {format_size(used)} sind belegt, "
+            f"Das Kontingent von {format_size(quota)} reicht nicht: {format_size(used)} sind belegt, "
             f"{format_size(needed)} kämen dazu"
         )
     if free is not None and needed > free:

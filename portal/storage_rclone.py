@@ -1,9 +1,14 @@
 """Storage adapters that leave the protocol to rclone: SFTP and S3.
 
+An SFTP server that also runs rsync gets its folders by rsync, which picks up
+an interrupted file where it stopped. rclone keeps doing everything else there
+and takes over whenever rsync fails.
+
 rclone speaks SFTP without needing a shell on the other side and S3 with
 multipart uploads, and compares checksums wherever the target offers them. It
 gets the connection through its environment, so no secret shows up in a command
-line or lies in a file.
+line or lies in a file. Only the ssh below rsync needs its key as a file; it lies
+in a private folder as long as the connection is open.
 
 Another protocol rclone knows, such as WebDAV, is a subclass of RcloneAdapter
 with its fields and the rclone options they translate to.
@@ -12,7 +17,11 @@ with its fields and the rclone options they translate to.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
+import secrets
+import shlex
 import subprocess
 import tempfile
 import time
@@ -23,7 +32,10 @@ import mirror as mirror_module
 from storage import Field, StorageAdapter, StorageError, StorageStopped
 
 
+LOG = logging.getLogger("backup-portal")
+
 RCLONE = "/usr/bin/rclone"
+RSYNC = "/usr/bin/rsync"
 REMOTE = "raven"
 NOT_FOUND_CODES = {3, 4}
 LOG_TIME_RE = re.compile(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d ")
@@ -124,19 +136,24 @@ class RcloneAdapter(StorageAdapter):
 
     def execute(self, arguments: list[str], timeout: int, stdin: str | None = None) -> tuple[int, str, str]:
         """Run rclone with the connection of this target; return its status, its output and the end of its log."""
-        command = [RCLONE, *arguments]
+        return self.launch([RCLONE, *arguments], self.environment, timeout, stdin, MISSING_RCLONE)
+
+    def launch(
+        self, command: list[str], environment: dict[str, str], timeout: int, stdin: str | None, missing: str,
+    ) -> tuple[int, str, str]:
         if self.bandwidth_mbytes:
-            command.append(f"--bwlimit={int(self.bandwidth_mbytes)}M")
+            # rclone and rsync happen to agree on this one.
+            command = [*command, f"--bwlimit={int(self.bandwidth_mbytes)}M"]
         # Files instead of pipes: a listing can outgrow a pipe while nobody reads it.
         with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
             source.write((stdin or "").encode("utf-8"))
             source.seek(0)
             try:
                 process = subprocess.Popen(
-                    command, stdin=source, stdout=output, stderr=errors, env=self.environment, cwd="/",
+                    command, stdin=source, stdout=output, stderr=errors, env=environment, cwd="/",
                 )
             except FileNotFoundError as exc:
-                raise StorageError(MISSING_RCLONE) from exc
+                raise StorageError(missing) from exc
             try:
                 code = self.wait(process, timeout)
             finally:
@@ -208,7 +225,7 @@ class RcloneAdapter(StorageAdapter):
 class SftpAdapter(RcloneAdapter):
     key = "sftp"
     title = "SFTP über SSH"
-    help = "Jeder Server mit SSH-Zugang und SFTP. Eine Shell ist nicht nötig; mit Shell werden zusätzlich Prüfsummen verglichen. Der Ordner sollte nur diesem Konto offenstehen (chmod 700), denn die Rechte der Dateien vergibt der Zielserver."
+    help = "Jeder Server mit SSH-Zugang und SFTP. Eine Shell ist nicht nötig. Kann der Server rsync, überträgt RAVEN damit, sonst per SFTP; das erkennt es selbst. Der Ordner sollte nur diesem Konto offenstehen (chmod 700)."
     pinned = True
     fields = (
         Field("host", "Hostname", placeholder="storage.example.com"),
@@ -277,6 +294,9 @@ class SftpAdapter(RcloneAdapter):
         self.known_hosts = tempfile.NamedTemporaryFile("w", prefix="raven-known-hosts-", encoding="utf-8")
         self.known_hosts.write(self.pin.strip() + "\n")
         self.known_hosts.flush()
+        self.private: tempfile.TemporaryDirectory[str] | None = None
+        # Unknown until the first folder is copied.
+        self.rsync: bool | None = None
         try:
             super().__enter__()
         except BaseException:
@@ -287,6 +307,8 @@ class SftpAdapter(RcloneAdapter):
     def __exit__(self, *details: object) -> None:
         super().__exit__(*details)
         self.known_hosts.close()
+        if self.private:
+            self.private.cleanup()
 
     def detect(self, key: str, current: str) -> tuple[str, str]:
         """Find out the home of the user. SFTP has no variable for it; rclone names it when it logs in."""
@@ -322,6 +344,104 @@ class SftpAdapter(RcloneAdapter):
 
     def base(self) -> str:
         return self.values["path"]
+
+    # rsync
+
+    def ssh(self) -> tuple[str, dict[str, str]]:
+        """Return the ssh command rsync has to use and the environment it needs."""
+        if self.private is None:
+            self.private = tempfile.TemporaryDirectory(prefix="raven-rsync-")
+            by_key = self.values["login"] == "key"
+            name, mode, content = (
+                ("key", 0o600, self.values["private_key"].strip() + "\n") if by_key
+                # ssh takes a password from a program only.
+                else ("password", 0o700, '#!/bin/sh\nprintf "%s\\n" "$RAVEN_STORAGE_PASSWORD"\n')
+            )
+            with open(
+                os.open(f"{self.private.name}/{name}", os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w", encoding="utf-8"
+            ) as file:
+                file.write(content)
+        folder = self.private.name
+        program, *options = mirror_module.ssh_transport(f"{folder}/key", self.known_hosts.name, int(self.values["port"]))
+        environment = dict(BASE_ENVIRONMENT)
+        # The first value of an option counts for ssh.
+        first = ["-F", "none", "-l", self.values["username"]]
+        if self.values["login"] == "password":
+            first += ["-o", "BatchMode=no", "-o", "PubkeyAuthentication=no", "-o", "NumberOfPasswordPrompts=1",
+                      "-o", "PreferredAuthentications=password,keyboard-interactive"]
+            environment.update(
+                SSH_ASKPASS=f"{folder}/password", SSH_ASKPASS_REQUIRE="force",
+                RAVEN_STORAGE_PASSWORD=self.values["password"],
+            )
+        return shlex.join([program, *first, *options]), environment
+
+    def place(self, path: str) -> str:
+        folder = f"{self.base()}/{path}".rstrip("/")
+        # A relative folder must not pass for an option.
+        return f"{self.values['host']}:{folder if folder.startswith('/') else './' + folder}/"
+
+    def run_rsync(self, *arguments: str, timeout: int = TRANSFER_TIMEOUT) -> str:
+        shell, environment = self.ssh()
+        code, text, detail = self.launch(
+            [RSYNC, "--recursive", "--timeout=300", "-e", shell, *arguments], environment, timeout, None,
+            "rsync ist auf dem Portalserver nicht installiert",
+        )
+        if code != 0:
+            lines = [line.strip() for line in detail.splitlines() if line.strip()]
+            raise StorageError((lines[0] if lines else f"rsync endete mit Status {code}")[:500])
+        return text
+
+    def can_rsync(self) -> bool:
+        """Find out once per connection whether the server runs rsync and sees the same folder with it.
+
+        A server may show SFTP another root than its shell. So rsync has to find
+        what was written by SFTP; nothing may end up in some other place.
+        """
+        if self.rsync is None:
+            self.rsync = False
+            folder = f"raven-test-{secrets.token_hex(8)}"
+            try:
+                self.write_file(f"{folder}/rsync", "rsync")
+                try:
+                    listing = self.run_rsync("--list-only", self.place(folder), timeout=QUICK_TIMEOUT)
+                    self.rsync = any(line.endswith(" rsync") for line in listing.splitlines())
+                finally:
+                    self.delete_folder(folder)
+            except StorageStopped:
+                raise
+            except StorageError as exc:
+                LOG.info("%s überträgt per SFTP, rsync geht nicht: %s", self.values["host"], exc)
+        return self.rsync
+
+    def transfer_method(self) -> str:
+        return "rsync" if self.can_rsync() else "SFTP"
+
+    def copied_by_rsync(self, *arguments: str) -> bool:
+        """Copy with rsync if the server can; False leaves the work to SFTP."""
+        if not self.can_rsync():
+            return False
+        try:
+            # In place: an interrupted file goes on where it stopped and leaves no second one behind.
+            self.run_rsync("--times", "--omit-dir-times", "--inplace", *arguments)
+        except StorageStopped:
+            raise
+        except StorageError as exc:
+            LOG.warning("rsync mit %s abgebrochen, weiter per SFTP: %s", self.values["host"], exc)
+            self.rsync = False
+        return self.rsync
+
+    def upload_folder(self, source: str, path: str, exclude: str) -> None:
+        if self.can_rsync():
+            # rsync creates the last folder of a path only.
+            self.run("mkdir", self.remote(path))
+        if not self.copied_by_rsync(
+            f"--exclude=/{exclude}", "--perms", "--chmod=D700,F600", source.rstrip("/") + "/", self.place(path)
+        ):
+            super().upload_folder(source, path, exclude)
+
+    def download_folder(self, path: str, destination: str) -> None:
+        if not self.copied_by_rsync(self.place(path), destination.rstrip("/") + "/"):
+            super().download_folder(path, destination)
 
 
 class S3Adapter(RcloneAdapter):

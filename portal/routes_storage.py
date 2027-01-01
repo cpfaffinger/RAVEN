@@ -207,6 +207,7 @@ def storage_target_update(
         # Measured at the former place.
         columns.update(dict.fromkeys(
             ("used_bytes", "used_checked_at", "total_bytes", "free_bytes", "space_checked_at")))
+        columns["transfer_method"] = ""
     # The place may be a different one now, so the inventory is read anew.
     columns["reindex_requested"] = 1
     try:
@@ -254,7 +255,12 @@ def storage_target_test(request: Request, target_id: int, csrf_token: str = Form
     try:
         with connect(target) as adapter:
             storage.probe(adapter)
+            method = adapter.transfer_method()
         message = "Verbindung in Ordnung: Schreiben, Lesen und Löschen funktionieren"
+        if method:
+            message += f". Übertragen wird per {method}"
+            with db() as connection:
+                connection.execute("UPDATE storage_targets SET transfer_method=? WHERE id=?", (method, target_id))
     except (storage.StorageError, OSError) as exc:
         message = f"Verbindung fehlgeschlagen: {exc}"
     audit(request, "storage_target.test", target["name"], message, user_id=user["id"])

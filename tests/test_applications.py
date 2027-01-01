@@ -3,6 +3,7 @@
 import functools
 import json
 import os
+import shlex
 import shutil
 import sys
 import unittest
@@ -1030,7 +1031,7 @@ class CopyTests(ApplicationTestCase):
         self.store(RUN)
         inventory.housekeeping()
         self.assertEqual(self.places(), {RUN: ["Drei", "Haupt"]})
-        self.assertIn("Kopie nach Zwei: Das Limit von 150 B reicht nicht", self.errors()[0])
+        self.assertIn("Kopie nach Zwei: Das Kontingent von 150 B reicht nicht", self.errors()[0])
         self.assertEqual(list(self.roots["Zwei"].rglob("*")), [])
         self.execute("UPDATE storage_targets SET quota_bytes=NULL")
         inventory.housekeeping()
@@ -1081,7 +1082,7 @@ class CopyTests(ApplicationTestCase):
         self.assertIn('name="quota_gb" value="1.5"', self.admin.get(path + "?tab=settings").text)
         self.execute("UPDATE storage_targets SET used_bytes=?,used_checked_at=? WHERE name='Zwei'", 3 * 1024 ** 3, hours_ago(1))
         for page in (path, "/applications?tab=targets"):
-            self.assertIn("Limit überschritten", self.admin.get(page).text)
+            self.assertIn("Kontingent überschritten", self.admin.get(page).text)
         result = {item.user: item for item in backup_check.storage_target_results([
             {**dict(self.usage("Zwei")), "status": "ok", "message": "1 vollständige Backups"}])}["STORAGE_Zwei"]
         self.assertEqual(result.status, "ERROR")
@@ -1090,8 +1091,30 @@ class CopyTests(ApplicationTestCase):
         self.admin.submit(path, quota_gb="", name="Zwei", field_root=str(self.scratch / "neu"))
         self.assertEqual((self.usage("Zwei")["quota_bytes"], self.usage("Zwei")["used_bytes"]), (None, None))
 
+    def test_without_a_quota_the_disk_is_called_that_of_the_server(self):
+        path = f"/applications/targets/{self.ids['Zwei']}"
+        self.execute("UPDATE storage_targets SET used_bytes=?,total_bytes=?,free_bytes=?,transfer_method='rsync'",
+                     1024 ** 3, 235 * 1024 ** 4, 112 * 1024 ** 4)
+        page = self.admin.get(path).text
+        self.assertIn("Ganzer Server: 112.00 TB frei von 235.00 TB", page)
+        self.assertIn("vom Server unterstützt", page)
+        self.execute("UPDATE storage_targets SET quota_bytes=?", 500 * 1024 ** 3)
+        for page in (self.admin.get(path).text, self.admin.get("/applications?tab=targets").text):
+            self.assertIn("1.00 GB von 500.00 GB", page)
+            self.assertIn("499.00 GB frei (99.8 %)", page)
+            self.assertNotIn("235.00 TB", page)
+
+    def test_the_way_of_the_transfer_is_noted(self):
+        with mock.patch.object(FolderAdapter, "transfer_method", return_value="rsync"):
+            self.execute("UPDATE storage_targets SET reindex_requested=1 WHERE name='Haupt'")
+            inventory.housekeeping()
+            self.assertEqual(self.usage("Haupt")["transfer_method"], "rsync")
+            response = self.admin.submit(f"/applications/targets/{self.ids['Drei']}/test")
+        self.assertIn("rsync", response.headers["location"])
+        self.assertEqual(self.usage("Drei")["transfer_method"], "rsync")
+
     def test_an_older_database_gets_the_columns(self):
-        for column in ("used_bytes", "used_checked_at", "quota_bytes", "total_bytes", "free_bytes", "space_checked_at"):
+        for column in ("transfer_method", "used_bytes", "used_checked_at", "quota_bytes", "total_bytes", "free_bytes", "space_checked_at"):
             self.execute(f"ALTER TABLE storage_targets DROP COLUMN {column}")
         core.init_db()
         self.assertIsNone(self.usage("Haupt")["quota_bytes"])
@@ -1188,6 +1211,91 @@ class RcloneAdapterTests(unittest.TestCase):
     def test_without_a_pinned_key_nothing_is_sent(self):
         with self.assertRaises(storage.StorageError), storage_rclone.SftpAdapter(self.sftp()):
             pass
+
+
+class RsyncTests(unittest.TestCase):
+    """An SFTP server that can also do rsync, played by a stand-in for both programs."""
+
+    sftp = RcloneAdapterTests.sftp
+    KEY = RcloneAdapterTests.KEY
+
+    def setUp(self):
+        self.calls, self.failing, self.listing = [], {}, "-rw-------   5 2027/01/01 12:00:00 rsync\n"
+        self.files = {}
+        patcher = mock.patch.object(storage_rclone.subprocess, "Popen", side_effect=self.popen)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def popen(self, command, **kwargs):
+        rsync = command[0] == storage_rclone.RSYNC
+        what = ("list" if "--list-only" in command else "rsync") if rsync else command[1]
+        self.calls.append((what, command, kwargs["env"]))
+        if what == "list":
+            kwargs["stdout"].write(self.listing.encode())
+            ssh = shlex.split(command[command.index("-e") + 1])
+            folder = Path(ssh[ssh.index("-i") + 1]).parent
+            self.files = {item.name: (oct(item.stat().st_mode & 0o777), item.read_text()) for item in folder.iterdir()}
+            self.folder = folder
+        code = self.failing.get(what, 0)
+        if code:
+            kwargs["stderr"].write(b"rsync: command not found\nrsync error: unexplained\n")
+        return mock.Mock(wait=mock.Mock(return_value=code), poll=mock.Mock(return_value=code))
+
+    def connection(self, **values):
+        return storage_rclone.SftpAdapter(
+            self.sftp(**values), pin="box ssh-ed25519 AAAA", bandwidth_mbytes=8)
+
+    def names(self):
+        return [name for name, _command, _environment in self.calls]
+
+    def test_folders_go_by_rsync_if_the_server_can(self):
+        with self.connection() as adapter:
+            adapter.upload_folder("/src", "shop/1", ".backup-ok")
+            adapter.download_folder("shop/1", "/out")
+            self.assertEqual(adapter.transfer_method(), "rsync")
+        self.assertEqual(self.names(), ["rcat", "list", "purge", "mkdir", "rsync", "rsync"])
+        up, down = (command for name, command, _environment in self.calls if name == "rsync")
+        self.assertEqual(up[-3:], ["/src/", "box.example.com:/srv/raven/shop/1/", "--bwlimit=8M"])
+        self.assertIn("--exclude=/.backup-ok", up)
+        self.assertEqual(down[-3:-1], ["box.example.com:/srv/raven/shop/1/", "/out/"])
+        self.assertEqual(self.files["key"], ("0o600", self.KEY + "\n"))
+        self.assertFalse(self.folder.exists())
+
+    def test_a_server_without_rsync_is_served_by_sftp(self):
+        for failing, listing in (({"list": 127}, ""), ({}, "-rw------- 5 2027/01/01 12:00:00 anderes\n")):
+            with self.subTest(failing):
+                self.calls, self.failing, self.listing = [], failing, listing
+                with self.connection() as adapter:
+                    adapter.upload_folder("/src", "shop/1", ".backup-ok")
+                    adapter.download_folder("shop/1", "/out")
+                    self.assertEqual(adapter.transfer_method(), "SFTP")
+                self.assertEqual(self.names(), ["rcat", "list", "purge", "copy", "copy"])
+
+    def test_sftp_takes_over_when_rsync_breaks_off(self):
+        self.failing = {"rsync": 12}
+        with self.connection() as adapter, self.assertLogs("backup-portal", "WARNING") as logs:
+            adapter.upload_folder("/src", "shop/1", ".backup-ok")
+            adapter.upload_folder("/src", "shop/2", ".backup-ok")
+        self.assertEqual(self.names(), ["rcat", "list", "purge", "mkdir", "rsync", "copy", "copy"])
+        self.assertIn("rsync: command not found", logs.output[0])
+
+    def test_a_password_goes_to_ssh_through_the_environment(self):
+        with mock.patch.object(storage_rclone, "obscured", return_value="verschleiert"), \
+                self.connection(login="password", password="geheim $x", path="raven") as adapter:
+            self.assertTrue(adapter.can_rsync())
+        _name, command, environment = next(call for call in self.calls if call[0] == "list")
+        self.assertEqual(environment["RAVEN_STORAGE_PASSWORD"], "geheim $x")
+        self.assertNotIn("geheim", " ".join(command) + str(self.files))
+        self.assertEqual(self.files["password"][0], "0o700")
+        self.assertIn("box.example.com:./raven/raven-test-", command[-2])
+
+    def test_a_shutdown_ends_the_transfer_for_good(self):
+        with self.connection() as adapter:
+            adapter.rsync = True
+            with mock.patch.object(adapter, "run_rsync", side_effect=storage.StorageStopped("Ende")), \
+                    self.assertRaises(storage.StorageStopped):
+                adapter.download_folder("shop/1", "/out")
+        self.assertEqual(self.names(), [])
 
 
 class DetectTests(ApplicationTestCase):

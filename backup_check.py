@@ -652,7 +652,7 @@ def storage_target_results(targets: list[dict[str, Any]]) -> list[Result]:
             status, detail = "ERROR", f"Speicherziel nicht erreichbar: {target['message']}"
         elif quota and used > quota:
             status = "ERROR"
-            detail = f"Limit des Speicherziels überschritten: {used / 1024**3:.2f} GB von {quota / 1024**3:.2f} GB belegt"
+            detail = f"Kontingent des Speicherziels überschritten: {used / 1024**3:.2f} GB von {quota / 1024**3:.2f} GB belegt"
         results.append(Result(
             f"STORAGE_{target['name']}", status, "storage", target.get("last_index_at"), None, detail,
         ))

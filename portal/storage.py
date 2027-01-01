@@ -136,6 +136,10 @@ class StorageAdapter:
         """Return the total and the free bytes of the disk behind the target, or None if it does not tell."""
         return None
 
+    def transfer_method(self) -> str:
+        """Name the way folders are copied to this server if the adapter knows more than one, else ''."""
+        return ""
+
     def delete_folder(self, path: str) -> None:
         """Delete a folder with its content; one that is already gone counts as deleted."""
         raise NotImplementedError
