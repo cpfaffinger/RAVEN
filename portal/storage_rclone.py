@@ -156,6 +156,9 @@ class RcloneAdapter(StorageAdapter):
     def upload_folder(self, source: str, path: str, exclude: str) -> None:
         self.run("copy", "--checksum", f"--exclude=/{exclude}", source, self.remote(path), timeout=TRANSFER_TIMEOUT)
 
+    def download_folder(self, path: str, destination: str) -> None:
+        self.run("copy", self.remote(path), destination, timeout=TRANSFER_TIMEOUT)
+
     def delete_file(self, path: str) -> None:
         self.run("deletefile", self.remote(path), missing_ok=True)
 

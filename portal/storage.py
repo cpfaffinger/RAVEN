@@ -114,6 +114,10 @@ class StorageAdapter:
         """
         raise NotImplementedError
 
+    def download_folder(self, path: str, destination: str) -> None:
+        """Copy a folder with everything in it into an empty local one."""
+        raise NotImplementedError
+
     def delete_file(self, path: str) -> None:
         """Delete a file; one that is already gone counts as deleted."""
         raise NotImplementedError
@@ -142,6 +146,15 @@ def store_folder(adapter: StorageAdapter, source: str, path: str, marker: str, e
     arrived = adapter.list_files(path)
     check_arrival(arrived, expected)
     return arrived
+
+
+def fetch_folder(adapter: StorageAdapter, path: str, destination: str, marker: str) -> dict[str, int]:
+    """Bring a complete backup back from a target; return what it has to consist of."""
+    expected = adapter.list_files(path)
+    if marker not in expected:
+        raise StorageError("Das Backup ist am Ziel nicht mehr vollständig")
+    adapter.download_folder(path, destination)
+    return expected
 
 
 def check_arrival(arrived: dict[str, int], expected: dict[str, int]) -> None:

@@ -107,6 +107,14 @@ def load_application(connection: sqlite3.Connection, reference: int | str) -> sq
     return connection.execute(APPLICATION_QUERY + f"WHERE a.{column}=?", (reference,)).fetchone()
 
 
+def copy_targets(connection: sqlite3.Connection, policy_id: int, main_id: int | None) -> list[sqlite3.Row]:
+    """Return the targets that get a copy besides the main place; the main place itself is none."""
+    return connection.execute(
+        "SELECT t.* FROM application_policy_copies c JOIN storage_targets t ON t.id=c.target_id "
+        "WHERE c.policy_id=? AND t.id<>? ORDER BY t.name", (policy_id, main_id or 0),
+    ).fetchall()
+
+
 def load_sources(connection: sqlite3.Connection, application_id: int) -> list[sqlite3.Row]:
     return connection.execute(
         "SELECT * FROM application_sources WHERE application_id=? "

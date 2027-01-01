@@ -117,11 +117,13 @@ def storage_target_detail(request: Request, target_id: int):
         target = require_target(connection, target_id)
         backups = inventory(connection, "b.target_id=?", target_id)
         policies = connection.execute(
-            "SELECT id,name FROM application_policies WHERE target_id=? ORDER BY name", (target_id,)
+            "SELECT id,name FROM application_policies p WHERE target_id=? OR EXISTS (SELECT 1 FROM "
+            "application_policy_copies c WHERE c.policy_id=p.id AND c.target_id=?) ORDER BY name", (target_id, target_id),
         ).fetchall()
         assigned = connection.execute(
-            applications.APPLICATION_QUERY + "WHERE COALESCE(a.target_override,p.target_id)=? ORDER BY a.name",
-            (target_id,),
+            applications.APPLICATION_QUERY + "WHERE COALESCE(a.target_override,p.target_id)=? OR EXISTS (SELECT 1 "
+            "FROM application_policy_copies x WHERE x.policy_id=p.id AND x.target_id=?) ORDER BY a.name",
+            (target_id, target_id),
         ).fetchall()
     adapter, values = adapter_of(target), target_values(target)
     complete = [row for row in backups if row["state"] == "stored"]
@@ -230,7 +232,8 @@ def storage_target_delete(request: Request, target_id: int, csrf_token: str = Fo
         target = require_target(connection, target_id)
         if connection.execute(
             "SELECT 1 FROM application_policies WHERE target_id=? UNION ALL "
-            "SELECT 1 FROM applications WHERE target_override=?", (target_id, target_id),
+            "SELECT 1 FROM application_policy_copies WHERE target_id=? UNION ALL "
+            "SELECT 1 FROM applications WHERE target_override=?", (target_id, target_id, target_id),
         ).fetchone():
             raise HTTPException(409, "Das Speicherziel wird noch von einer Policy oder Applikation verwendet")
         connection.execute("DELETE FROM storage_targets WHERE id=?", (target_id,))

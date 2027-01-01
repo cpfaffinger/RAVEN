@@ -99,6 +99,20 @@ def choose_target(connection: sqlite3.Connection, value: str) -> int | None:
     return target_id
 
 
+def save_copies(connection: sqlite3.Connection, policy_id: int, main_id: int | None, values: list[str]) -> None:
+    """Store which targets get a copy. The main place itself is left out: it already has the backup."""
+    chosen = {choose_target(connection, value) for value in values} - {None, main_id}
+    connection.execute("DELETE FROM application_policy_copies WHERE policy_id=?", (policy_id,))
+    connection.executemany(
+        "INSERT INTO application_policy_copies(policy_id,target_id) VALUES(?,?)",
+        [(policy_id, target_id) for target_id in sorted(chosen)],
+    )
+
+
+def copy_names(connection: sqlite3.Connection, policy_id: int, main_id: int | None) -> list[str]:
+    return [str(row["name"]) for row in applications.copy_targets(connection, policy_id, main_id)]
+
+
 def target_choices(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     return [dict(row) for row in connection.execute("SELECT id,name FROM storage_targets ORDER BY name").fetchall()]
 
@@ -156,6 +170,7 @@ def application_entry(connection: sqlite3.Connection, row: sqlite3.Row) -> dict[
         "sources": [dict(item) for item in applications.load_sources(connection, row["id"])],
         "retention": retention_text(row, "effective_retention_days", "effective_minimum_backups"),
         "target": target_name(connection, row["effective_target_id"]),
+        "copies": copy_names(connection, row["policy_id"], row["effective_target_id"]),
     }
 
 
@@ -174,7 +189,8 @@ def overview(request: Request, admin: bool, new_token: dict[str, str] | None = N
         ]
         policies = [
             {**dict(row), "schedule": applications.describe_schedule(row), "retention": retention_text(row),
-             "target": target_name(connection, row["target_id"])}
+             "target": target_name(connection, row["target_id"]),
+             "copies": copy_names(connection, row["id"], row["target_id"])}
             for row in connection.execute(
                 "SELECT p.*,(SELECT COUNT(*) FROM applications a WHERE a.policy_id=p.id) AS application_count "
                 "FROM application_policies p ORDER BY p.name"
@@ -297,6 +313,7 @@ def application_policy_create(
     retention_days: int = Form(7),
     minimum_backups_to_keep: int = Form(3),
     target_id: str = Form(""),
+    copy_ids: list[str] = Form([]),
     mail_on_success: str | None = Form(None),
     mail_on_failure: str | None = Form(None),
     csrf_token: str = Form(...),
@@ -312,6 +329,7 @@ def application_policy_create(
                 f"INSERT INTO application_policies({','.join(values)}) VALUES({','.join('?' for _ in values)})",
                 tuple(values.values()),
             ).lastrowid
+            save_copies(connection, policy_id, values["target_id"], copy_ids)
     except sqlite3.IntegrityError as exc:
         raise HTTPException(409, "Eine Policy mit diesem Namen gibt es bereits") from exc
     audit(request, "application_policy.create", values["name"], user_id=user["id"])
@@ -328,9 +346,11 @@ def application_policy_detail(request: Request, policy_id: int):
         ).fetchall()
         targets = target_choices(connection)
         place = target_name(connection, policy["target_id"])
+        copies = applications.copy_targets(connection, policy_id, policy["target_id"])
     window = applications.schedule_window(policy, applications.local_now())
     return render(request, "application_policy.html", {
-        "policy": dict(policy), "applications": assigned, "schedule": applications.describe_schedule(policy),
+        "policy": {**dict(policy), "copy_ids": [row["id"] for row in copies]}, "applications": assigned,
+        "copies": [row["name"] for row in copies], "schedule": applications.describe_schedule(policy),
         "retention": retention_text(policy), "next_slot": window[1] if window else None,
         "targets": targets, "place": place,
         "interval_choices": backup_schedule.INTERVAL_CHOICES,
@@ -353,6 +373,7 @@ def application_policy_update(
     retention_days: int = Form(7),
     minimum_backups_to_keep: int = Form(3),
     target_id: str = Form(""),
+    copy_ids: list[str] = Form([]),
     mail_on_success: str | None = Form(None),
     mail_on_failure: str | None = Form(None),
     csrf_token: str = Form(...),
@@ -372,6 +393,7 @@ def application_policy_update(
                 f"UPDATE application_policies SET {','.join(f'{key}=?' for key in values)} WHERE id=?",
                 (*values.values(), policy_id),
             )
+            save_copies(connection, policy_id, values["target_id"], copy_ids)
     except sqlite3.IntegrityError as exc:
         raise HTTPException(409, "Eine Policy mit diesem Namen gibt es bereits") from exc
     audit(request, "application_policy.update", values["name"], user_id=user["id"])

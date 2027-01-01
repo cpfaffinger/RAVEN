@@ -13,7 +13,7 @@
   <div><span class="fact-label">Zeitplan</span><strong>{{ schedule }}</strong></div>
   <div><span class="fact-label">Nächster Termin</span><strong>{{ next_slot.strftime('%d.%m.%Y %H:%M') if next_slot else '–' }}</strong></div>
   <div><span class="fact-label">Aufbewahrung</span><strong>{{ retention }}</strong></div>
-  <div><span class="fact-label">Ablage</span><strong>{{ place or 'RAVEN-Server' }}</strong></div>
+  <div><span class="fact-label">Ablage</span><strong>{{ place or 'RAVEN-Server' }}</strong>{% if copies %}<small>Kopien auf {{ copies|join(', ') }}</small>{% endif %}</div>
   <div><span class="fact-label">Mail</span><strong>{{ ['Erfolg' if policy.mail_on_success, 'Fehler' if policy.mail_on_failure]|select|join(', ') or 'keine' }}</strong></div>
 </section>
 <section class="panel"><div class="panel-head"><h2>Applikationen mit dieser Policy</h2></div><div class="chips">{% for item in applications %}<a href="/applications/{{ item.id }}">{{ item.name }}</a>{% endfor %}</div>{% if not applications %}<p class="muted">Noch keine.</p>{% endif %}</section>

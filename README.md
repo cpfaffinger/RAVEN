@@ -14,7 +14,7 @@ RAVEN verbindet ein TLS-geschütztes Verwaltungsportal mit einem schlanken Pytho
 - geprüfte Online-Dumps aller SQLite-Datenbanken in den gesicherten Ordnern und Volumes
 - Docker-Volumes als eigene Archive; neue Volumes sind ohne Zutun dabei
 - Applikations-Backups einzelner Datenbanken, Ordner, Container und Volumes zu festen Zeiten, mit eigener Aufbewahrung und Start per Web, API oder am Server
-- Auslagerung fertiger Applikations-Backups auf SFTP- und S3-Speicher mit eigenem Inventar und Re-Index
+- Auslagerung fertiger Applikations-Backups auf SFTP- und S3-Speicher, auf Wunsch mit Kopien an mehreren Zielen, mit eigenem Inventar und Re-Index
 - zentrales Scheduling mit zufälligem Startversatz, Laufstatus, Protokolle, Rotation und Speicherwarnungen
 - Erkennung unveränderter Sicherungen über SHA-256-Prüfsummen statt über die Byte-Größe
 - Backup Explorer für Verzeichnisse, Zstandard-Archive und einzelne Downloads
@@ -299,11 +299,18 @@ Fertige Applikations-Backups kann RAVEN auf ein anderes System verschieben. Der 
 | `sftp` | jeder Server mit SSH und SFTP, per Schlüssel oder Passwort, mit gepinntem Hostschlüssel |
 | `s3` | AWS S3 und kompatible Speicher; der Bucket muss bestehen |
 
+**Mehrere Ziele:** Eine Policy hat genau ein Hauptziel, den RAVEN-Server oder ein Speicherziel, und dazu beliebig viele weitere Ziele. Jedes Backup geht zuerst zum Hauptziel. Was dort liegt, kopiert RAVEN auf die weiteren Ziele, auch Stände, die schon vor der Einstellung da waren, und Kopien, die der Re-Index als verloren meldet. Die Speicher reden nicht direkt miteinander: Die Daten laufen über den RAVEN-Server. Solange ein neuer Stand dort noch liegt, wird er gleich verteilt; später holt RAVEN ihn vom Hauptziel in den Ordner `/home/app-backups/.transfer` und löscht ihn danach wieder.
+
+- Ein weiteres Ziel, das nicht antwortet, hält weder das Hauptziel noch die anderen auf. Die Kopie wird stündlich nachgeholt, bis dahin meldet der Checker die Applikation.
+- Die Aufbewahrung gilt an allen Zielen gleich. Ein Stand zählt für die Mindestzahl nur einmal, egal wie viele Kopien es gibt. Ein Ziel, das gerade nicht erreichbar ist, wird beim Aufräumen ausgelassen und später nachgezogen.
+- Wird ein weiteres Ziel abgewählt, bleiben seine Kopien liegen, bis sie ablaufen.
+- Weicht eine Applikation beim Hauptziel von ihrer Policy ab, gelten die weiteren Ziele der Policy trotzdem.
+
 RAVEN führt ein **Inventar** aller Stände und liest jedes Ziel regelmäßig neu ein (Standard: alle 24 Stunden, jederzeit von Hand). Der Re-Index erkennt fehlende und beschädigte Stände und nimmt auf, was schon am Ziel lag. Ist ein Ziel nicht erreichbar, ändert sich am Inventar nichts. Die Aufbewahrung gilt über alle Orte hinweg; vor jedem Löschen wird das Ziel neu gelesen.
 
 Zugangsdaten liegen verschlüsselt in SQLite und gehen nur über die Umgebung an `rclone`, nie über die Kommandozeile. Die Backups selbst sind am Ziel **nicht zusätzlich verschlüsselt**. Bei SFTP bestimmt der Zielserver die Dateirechte; der Ordner sollte nur dem verwendeten Konto offenstehen (`chmod 700`).
 
-**Neuen Adapter ergänzen:** eine Klasse nach dem Interface `StorageAdapter` in `portal/storage.py` schreiben und in `portal/storage_adapters.py` eintragen. Sie nennt ihre Felder und setzt sieben Operationen um (auflisten, lesen, schreiben, Datei und Ordner hochladen, Datei und Ordner löschen). Formular, Verschlüsselung, Übertragung, Inventar und Aufbewahrung kommen ohne Änderung damit zurecht. Für alles, was `rclone` spricht (WebDAV, SMB, Azure), reicht eine Unterklasse von `RcloneAdapter`.
+**Neuen Adapter ergänzen:** eine Klasse nach dem Interface `StorageAdapter` in `portal/storage.py` schreiben und in `portal/storage_adapters.py` eintragen. Sie nennt ihre Felder und setzt acht Operationen um (auflisten, lesen, schreiben, Datei und Ordner hochladen, Ordner herunterladen, Datei und Ordner löschen). Formular, Verschlüsselung, Übertragung, Inventar und Aufbewahrung kommen ohne Änderung damit zurecht. Für alles, was `rclone` spricht (WebDAV, SMB, Azure), reicht eine Unterklasse von `RcloneAdapter`.
 
 ### Applikation wiederherstellen
 

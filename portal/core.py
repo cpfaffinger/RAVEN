@@ -636,6 +636,12 @@ def init_db() -> None:
               target_id INTEGER REFERENCES storage_targets(id),
               created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
+            -- Further targets that get a copy of what lies at the main place of a policy.
+            CREATE TABLE IF NOT EXISTS application_policy_copies (
+              policy_id INTEGER NOT NULL REFERENCES application_policies(id) ON DELETE CASCADE,
+              target_id INTEGER NOT NULL REFERENCES storage_targets(id),
+              PRIMARY KEY(policy_id,target_id)
+            );
             CREATE TABLE IF NOT EXISTS applications (
               id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
               description TEXT NOT NULL DEFAULT '',

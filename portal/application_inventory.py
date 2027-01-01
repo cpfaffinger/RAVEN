@@ -2,7 +2,8 @@
 
 This host takes every backup first. If the application has a storage target,
 the finished backup is moved there, and only a copy whose files and sizes were
-compared lets the local one go. The inventory is a cache of what is really
+compared lets the local one go. Further targets get copies of what lies at that
+main place. The inventory is a cache of what is really
 there: this host and every target are read again and again, so a backup that
 vanished, or one that was there before, shows up by itself.
 """
@@ -14,13 +15,16 @@ import os
 import shutil
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Iterator
 
 import applications
 
 from core import HOME_ROOT, LOG, db, format_size, now_iso, parsed_timestamp
-from storage import StorageAdapter, StorageError, StorageStopped, remove_folder, store_folder
+from storage import (
+    StorageAdapter, StorageError, StorageStopped, check_arrival, fetch_folder, remove_folder, store_folder,
+)
 from storage_adapters import adapter_of, connect
 
 
@@ -31,6 +35,9 @@ HOUSEKEEPING_SECONDS = 3600
 LOCAL_LOCK = threading.Lock()
 # Walking a folder holds one open file per level; nothing the agent writes comes near this.
 DEEPEST_FOLDER = 200
+# No application can have this name. On the disk of the backups, which has the room for one more.
+STAGING = ".transfer"
+STAGING_RESERVE = 1024 ** 3
 
 STATE_LABELS = {
     "stored": "Vollständig", "incomplete": "Unvollständig", "missing": "Nicht mehr vorhanden",
@@ -272,69 +279,200 @@ def sealed_folder(slug: str, run_id: str) -> int:
         os.close(store)
 
 
-def transfer(slug: str, run_id: str, target: sqlite3.Row) -> None:
-    """Move one finished backup to a target and delete the local one once the copy is proven."""
-    key = "slug=? AND run_id=? AND target_id IS NULL"
+@contextmanager
+def local_source(slug: str, run_id: str) -> Iterator[tuple[str, dict[str, int]]]:
+    """Open a backup on this host for copying: its path and the files it consists of."""
+    folder = sealed_folder(slug, run_id)
+    try:
+        # By descriptor: the account still owns the parent and could swap the folder itself.
+        yield f"/proc/{os.getpid()}/fd/{folder}", seal(folder)
+    finally:
+        os.close(folder)
+
+
+@contextmanager
+def fetched_source(row: sqlite3.Row) -> Iterator[tuple[str, dict[str, int]]]:
+    """Bring a backup back from its target, to be copied to another one.
+
+    Targets do not talk to each other, so the way from one to the next leads
+    over this host. The files go as soon as the copies are made.
+    """
+    staging = HOME_ROOT / applications.APPLICATION_STORE / STAGING
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(mode=0o700)
+    try:
+        needed = int(row["size_bytes"] or 0) + STAGING_RESERVE
+        if shutil.disk_usage(staging).free < needed:
+            raise StorageError(f"Auf dem RAVEN-Server sind für die Kopie keine {format_size(needed)} frei")
+        with connect(load_target(row["target_id"]), applications.APPLICATION_STOP) as storage:
+            listed = fetch_folder(storage, f"{row['slug']}/{row['run_id']}", str(staging), applications.MARKER)
+        if (sum(listed.values()), len(listed)) != (row["size_bytes"], row["file_count"]):
+            raise StorageError("Das Backup am Hauptziel hat sich seit der Übertragung verändert")
+        descriptor = os.open(staging, applications.DIRECTORY_FLAGS)
+        try:
+            check_arrival(seal(descriptor), listed)
+        finally:
+            os.close(descriptor)
+        yield str(staging), listed
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def transfer_state(row_id: int, status: str, error: str = "") -> None:
     with db() as connection:
         connection.execute(
-            f"UPDATE application_backups SET transfer_status='running',transfer_at=? WHERE {key}",
-            (now_iso(), slug, run_id),
+            "UPDATE application_backups SET transfer_status=?,transfer_error=?,transfer_at=? WHERE id=?",
+            (status, error[:500], now_iso(), row_id),
         )
-        row = connection.execute(f"SELECT * FROM application_backups WHERE {key}", (slug, run_id)).fetchone()
-    try:
-        folder = sealed_folder(slug, run_id)
+
+
+def store_at(row: sqlite3.Row, target: sqlite3.Row, source: str, expected: dict[str, int]) -> None:
+    """Copy an opened backup to a target and enter it there."""
+    with connect(target, applications.APPLICATION_STOP) as storage:
+        arrived = store_folder(storage, source, f"{row['slug']}/{row['run_id']}", applications.MARKER, expected)
+    with db() as connection:
+        record(
+            connection, row["slug"], row["run_id"], int(target["id"]), "stored", completed_at=row["completed_at"],
+            size=sum(arrived.values()), files=len(arrived),
+        )
+    LOG.info("Applikations-Backup %s/%s liegt jetzt auf %s", row["slug"], row["run_id"], target["name"])
+
+
+def store_copies(row: sqlite3.Row, targets: list[sqlite3.Row], source: str, expected: dict[str, int]) -> list[str]:
+    """Copy an opened backup to further targets; return what went wrong. None of them holds up another."""
+    errors = []
+    for target in targets:
         try:
-            expected = seal(folder)
-            # By descriptor: the account still owns the parent and could swap the folder itself.
-            source = f"/proc/{os.getpid()}/fd/{folder}"
-            with connect(target, applications.APPLICATION_STOP) as storage:
-                arrived = store_folder(storage, source, f"{slug}/{run_id}", applications.MARKER, expected)
-        finally:
-            os.close(folder)
+            store_at(row, target, source, expected)
+        except StorageStopped:
+            raise
+        except Exception as exc:
+            LOG.warning("Applikations-Backup %s/%s nicht auf %s kopiert: %s", row["slug"], row["run_id"], target["name"], exc)
+            errors.append(f"Kopie nach {target['name']}: {readable(exc)}")
+    return errors
+
+
+def transfer(row: sqlite3.Row, target: sqlite3.Row, copies: list[sqlite3.Row]) -> None:
+    """Move one finished backup to its main target and delete the local one once the copy is proven.
+
+    The further copies are made on the way, while the files are still here. One
+    that fails does not keep the backup on this host: it is made up for later,
+    from the main target.
+    """
+    slug, run_id = str(row["slug"]), str(row["run_id"])
+    transfer_state(row["id"], "running")
+    try:
+        with local_source(slug, run_id) as (source, expected):
+            store_at(row, target, source, expected)
+            store_copies(row, copies, source, expected)
         with db() as connection:
-            record(
-                connection, slug, run_id, int(target["id"]), "stored", completed_at=row["completed_at"],
-                size=sum(arrived.values()), files=len(arrived),
-            )
-            connection.execute(f"UPDATE application_backups SET state='deleting' WHERE {key}", (slug, run_id))
+            connection.execute("UPDATE application_backups SET state='deleting' WHERE id=?", (row["id"],))
         remove_local(slug, run_id)
         with db() as connection:
-            connection.execute(f"DELETE FROM application_backups WHERE {key}", (slug, run_id))
-        LOG.info("Applikations-Backup %s/%s nach %s ausgelagert", slug, run_id, target["name"])
+            connection.execute("DELETE FROM application_backups WHERE id=?", (row["id"],))
+    except StorageStopped:
+        transfer_state(row["id"], "")
     except Exception as exc:
-        stopped = isinstance(exc, StorageStopped)
-        if not stopped:
-            LOG.warning("Applikations-Backup %s/%s nicht ausgelagert: %s", slug, run_id, exc)
-        with db() as connection:
-            connection.execute(
-                f"UPDATE application_backups SET transfer_status=?,transfer_error=? WHERE {key}",
-                ("" if stopped else "failed", "" if stopped else readable(exc), slug, run_id),
-            )
+        LOG.warning("Applikations-Backup %s/%s nicht ausgelagert: %s", slug, run_id, exc)
+        transfer_state(row["id"], "failed", readable(exc))
+
+
+def stored_backups(slug: str) -> list[sqlite3.Row]:
+    with db() as connection:
+        return connection.execute(
+            "SELECT * FROM application_backups WHERE slug=? AND state='stored' ORDER BY run_id", (slug,)
+        ).fetchall()
 
 
 def move_finished(application: sqlite3.Row) -> None:
-    """Move every finished local backup of an application to its target."""
+    """Move every finished local backup of an application to its main target."""
     if not application["effective_target_id"]:
         return
     target = load_target(application["effective_target_id"])
     with db() as connection:
-        waiting = [row["run_id"] for row in connection.execute(
-            "SELECT run_id FROM application_backups WHERE slug=? AND target_id IS NULL AND state='stored' ORDER BY run_id",
-            (application["slug"],),
-        ).fetchall()]
-    for run_id in waiting:
+        copies = applications.copy_targets(connection, application["policy_id"], application["effective_target_id"])
+    for row in stored_backups(application["slug"]):
         if applications.APPLICATION_STOP.is_set():
             return
-        transfer(application["slug"], run_id, target)
+        if row["target_id"] is None:
+            transfer(row, target, copies)
 
 
-def expired_backups(application: sqlite3.Row, now: datetime) -> list[sqlite3.Row]:
-    """Return the complete backups of an application that outlived its retention, wherever they lie."""
+def copy_onward(application: sqlite3.Row) -> None:
+    """Give every further target the backups it does not have yet, from the place they lie at.
+
+    That is the main place, or the former one for backups made before it was
+    changed. What is about to expire is not copied any more.
+    """
+    slug, main_id = str(application["slug"]), application["effective_target_id"]
     with db() as connection:
-        rows = connection.execute(
-            "SELECT * FROM application_backups WHERE slug=? AND state='stored' ORDER BY run_id DESC",
-            (application["slug"],),
-        ).fetchall()
+        copies = applications.copy_targets(connection, application["policy_id"], main_id)
+    rows = stored_backups(slug)
+    # These still wait for their way to the main target, which comes first.
+    moving = {row["run_id"] for row in rows if row["target_id"] is None} if main_id else set()
+    expired = {row["run_id"] for row in expired_backups(application, datetime.now(timezone.utc))} \
+        if application["cleanup_enabled"] else set()
+    with db() as connection:
+        leaving = {(row["run_id"], row["target_id"]) for row in connection.execute(
+            "SELECT run_id,target_id FROM application_backups WHERE slug=? AND state='deleting'", (slug,)
+        ).fetchall()}
+    places: dict[str, dict[int | None, sqlite3.Row]] = {}
+    for row in rows:
+        if row["run_id"] not in moving | expired:
+            places.setdefault(row["run_id"], {})[row["target_id"]] = row
+    # Newest first: if time or space runs out, the latest backup has its copies.
+    pending: list[tuple[sqlite3.Row, list[sqlite3.Row]]] = []
+    for run_id, there in sorted(places.items(), reverse=True):
+        lacking = [target for target in copies if target["id"] not in there and (run_id, target["id"]) not in leaving]
+        if lacking:
+            pending.append((there.get(main_id) or next(iter(there.values())), lacking))
+    with db() as connection:
+        # An error stands as long as there is something left to do.
+        connection.execute(
+            "UPDATE application_backups SET transfer_status='',transfer_error='' WHERE slug=? AND transfer_error<>'' "
+            f"AND id NOT IN ({','.join('?' for _ in pending)}) AND NOT (target_id IS NULL AND ?)",
+            (slug, *(row["id"] for row, _lacking in pending), bool(main_id)),
+        )
+    unreachable: dict[int, str] = {}
+    if pending:
+        # Asked once and first: fetching a backup for a target that does not answer is wasted.
+        for target in copies:
+            try:
+                with connect(target, applications.APPLICATION_STOP) as storage:
+                    storage.list_files(slug)
+            except StorageStopped:
+                return
+            except Exception as exc:
+                LOG.warning("Speicherziel %s nimmt keine Kopien an: %s", target["name"], exc)
+                unreachable[int(target["id"])] = f"Kopie nach {target['name']}: {readable(exc)}"
+    for row, lacking in pending:
+        if applications.APPLICATION_STOP.is_set():
+            return
+        errors = [unreachable[target["id"]] for target in lacking if target["id"] in unreachable]
+        ready = [target for target in lacking if target["id"] not in unreachable]
+        if ready:
+            transfer_state(row["id"], "running")
+            try:
+                opened = fetched_source(row) if row["target_id"] else local_source(slug, str(row["run_id"]))
+                with opened as (source, expected):
+                    errors += store_copies(row, ready, source, expected)
+            except StorageStopped:
+                transfer_state(row["id"], "")
+                return
+            except Exception as exc:
+                LOG.warning("Applikations-Backup %s/%s nicht weiterkopiert: %s", slug, row["run_id"], exc)
+                errors.append(f"Kopie nicht möglich: {readable(exc)}")
+        transfer_state(row["id"], "failed" if errors else "", "; ".join(errors))
+
+
+def expired_backups(
+    application: sqlite3.Row, now: datetime, unknown: set[int] | None = None,
+) -> list[sqlite3.Row]:
+    """Return the complete backups of an application that outlived its retention, wherever they lie.
+
+    What lies at an ``unknown`` target neither expires nor counts as kept.
+    """
+    rows = [row for row in stored_backups(application["slug"]) if row["target_id"] not in (unknown or set())]
     newest = sorted({row["run_id"] for row in rows}, reverse=True)
     kept = set(newest[:max(1, int(application["effective_minimum_backups"]))])
     cutoff = now - timedelta(days=int(application["effective_retention_days"]))
@@ -349,7 +487,8 @@ def apply_retention(application: sqlite3.Row, fresh: set[int], now: datetime | N
 
     The newest complete backups stay whatever their age. Before anything goes,
     every target involved is read anew (``fresh`` names those that were): the
-    backups that are meant to stay have to exist.
+    backups that are meant to stay have to exist. A target that does not answer
+    is left out, so it cannot stop the others from being cleaned up.
     """
     if not application["cleanup_enabled"]:
         return 0
@@ -363,10 +502,9 @@ def apply_retention(application: sqlite3.Row, fresh: set[int], now: datetime | N
                 "AND target_id IS NOT NULL", (slug,),
             ).fetchall()}
         for target_id in involved - fresh:
-            if not reindex_target(load_target(target_id)):
-                return 0
-            fresh.add(target_id)
-        expired = expired_backups(application, now)
+            if reindex_target(load_target(target_id)):
+                fresh.add(target_id)
+        expired = expired_backups(application, now, involved - fresh)
     with db() as connection:
         # Left over from a deletion that was interrupted, and runs that never got finished.
         expired += connection.execute(
@@ -383,11 +521,21 @@ def apply_retention(application: sqlite3.Row, fresh: set[int], now: datetime | N
             "DELETE FROM application_backups WHERE slug=? AND state='missing' AND completed_at<?",
             (slug, (now - timedelta(days=int(application["effective_retention_days"]))).isoformat()),
         )
+    removed, failure = 0, None
     for row in expired:
-        remove_backup(row)
-    if expired:
-        LOG.info("Applikation %s: %d abgelaufene Backups entfernt", slug, len(expired))
-    return len(expired)
+        try:
+            remove_backup(row)
+            removed += 1
+        except StorageStopped:
+            raise
+        except StorageError as exc:
+            # One target that fails must not keep the others full.
+            failure = exc
+    if removed:
+        LOG.info("Applikation %s: %d abgelaufene Backups entfernt", slug, removed)
+    if failure:
+        raise failure
+    return removed
 
 
 def remove_backup(row: sqlite3.Row) -> None:
@@ -470,6 +618,7 @@ def housekeeping() -> None:
         try:
             if application := current(application_id):
                 move_finished(application)
+                copy_onward(application)
         except Exception:
             LOG.exception("Auslagerung der Applikation %s fehlgeschlagen", application_id)
         if applications.APPLICATION_STOP.is_set():
@@ -557,9 +706,9 @@ def application_states(unreadable: dict[str, str]) -> dict[str, Any]:
                 "SELECT MAX(completed_at) FROM application_backups WHERE slug=? AND state='stored'", (row["slug"],)
             ).fetchone()[0]
             stuck = connection.execute(
-                "SELECT transfer_error FROM application_backups WHERE slug=? AND target_id IS NULL "
-                "AND transfer_error<>'' ORDER BY run_id DESC LIMIT 1", (row["slug"],),
-            ).fetchone() if row["effective_target_id"] else None
+                "SELECT transfer_error FROM application_backups WHERE slug=? AND transfer_error<>'' "
+                "ORDER BY run_id DESC LIMIT 1", (row["slug"],),
+            ).fetchone()
             states.append({
                 "name": row["slug"], "server": row["client_slug"],
                 "max_age_hours": applications.maximum_age_hours(row), "last_success_at": newest,

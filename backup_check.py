@@ -625,7 +625,7 @@ def application_results(applications: list[dict[str, Any]], now: datetime) -> li
         detail = f"Applikation auf {application['server']}: " + ("Backup aktuell" if last_success else "noch kein Backup")
         if application.get("transfer_error"):
             status = "ERROR"
-            detail = f"Backup nicht zum Speicherziel ausgelagert: {application['transfer_error']}"
+            detail = f"Übertragung zum Speicherziel fehlgeschlagen: {application['transfer_error']}"
         if application.get("last_status") == "failure":
             status = "ERROR"
             detail = f"letztes Applikations-Backup fehlgeschlagen: {application.get('last_message') or 'unbekannt'}"
