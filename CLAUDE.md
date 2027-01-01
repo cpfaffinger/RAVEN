@@ -1,4 +1,6 @@
-# RAVEN – Arbeitsregeln für Claude
+# RAVEN – Arbeitsregeln für Agents
+
+`CLAUDE.md` und `AGENTS.md` haben denselben Inhalt. Wer eine ändert, ändert beide.
 
 ## Nach jeder Änderung: committen, pushen, deployen
 
@@ -31,17 +33,18 @@ Hier stehen nur **Fundorte**, keine Zugangsdaten. Die Schlüssel liegen außerha
   bash deploy/deploy.sh
   ```
 
-  Das Script verweigert den Lauf, solange Backup-, Cleanup- oder Mirror-Läufe aktiv sind, legt
+  Das Script verweigert den Lauf, solange Backup-, Cleanup-, Mirror- oder Applikations-Läufe aktiv sind, legt
   Snapshot und `portal.db.pre-<sha>` an, prüft `/readyz` und rollt bei Fehler zurück.
 - Auf dem Server gibt es kein `sqlite3`-CLI; Abfragen über `/opt/raven/venv/bin/python`.
 - Mirror-Box `backupbox1` verträgt rsync nur mit `--bwlimit=8M`.
 
 ## Tests
 
-`fastapi` und `pwd` fehlen unter Windows. Die Suite läuft in WSL mit dem vorhandenen venv:
+`fastapi` und `pwd` fehlen unter Windows. Die Suite läuft in WSL mit dem vorhandenen venv, aufgerufen
+im Ordner des Repositorys (WSL übernimmt ihn):
 
 ```bash
-wsl -d Debian -- bash -lc 'cd "/mnt/c/Users/cp/Claude Code/raven" && ~/raven-venv/bin/python -m unittest discover -s tests'
+wsl -d Debian -- bash -lc '~/raven-venv/bin/python -m unittest discover -s tests'
 ```
 
 CI (`.github/workflows`) führt dasselbe plus `bash -n` auf den Shell-Skripten aus.
