@@ -1,6 +1,6 @@
 # Speicherkonzept: ein Ort für alle Ziele
 
-Stand: 01.01.2027. Status: Entwurf. Schritt 0 (Probe) ist erledigt, gebaut ist noch nichts.
+Stand: 01.01.2027. Status: freigegeben und umgesetzt (Schritte 1 bis 5).
 
 ## Worum es geht
 
