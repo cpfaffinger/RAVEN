@@ -1,131 +1,48 @@
 #!/usr/bin/env python3
-"""Replication of the backup store to remote mirror servers.
+"""The commands that copy the backups of servers from this host to a storage target with a shell.
 
-A mirror either holds only the newest complete run of every host or the whole
-store with every run directory.
-
-The portal keeps the credentials and the schedule; this module owns everything
-that turns those settings into commands. It is deliberately free of database
-and web dependencies so the command construction can be tested on its own.
-
-The rsync options are operator supplied, so they pass an allowlist first. rsync
-can execute arbitrary programs through options such as ``-e`` or
-``--rsync-path``; only flags that describe *what* is transferred are accepted,
-never ones that describe *how* the remote side is reached.
+The portal keeps the connections and the schedule; this module turns them into
+commands. It is free of database and web dependencies, so what a command does
+can be tested on its own.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
-from collections.abc import Iterable
+import stat
+from collections.abc import Collection, Iterable
 from pathlib import Path
 from typing import Any
 
 
-DEFAULT_RSYNC_OPTIONS = "-a --delete --stats"
+# What a transfer does is up to RAVEN. The previous run at the target has to survive until the new one is
+# complete, and --inplace would write into the hard links that seed the new run from the old one.
+RSYNC_OPTIONS = ["-a", "--stats", "--delete-after", "--delay-updates"]
 
-# Keeps run directories that the source has already rotated away, so the mirror
-# can hold a longer history than the target server itself. Pair it with a
-# retention on the mirror, otherwise the copy grows without a bound.
-HISTORY_RSYNC_OPTIONS = "-a --delete --stats --filter='P backup_*/[0-9]*'"
-MAX_RSYNC_OPTIONS = 40
-
-# Short flags that only affect the transfer itself.
-SAFE_SHORT_FLAGS = set("avzhHAXPS")
-
-SAFE_LONG_FLAGS = {
-    "--archive", "--verbose", "--compress", "--human-readable", "--hard-links",
-    "--acls", "--xattrs", "--partial", "--progress", "--stats", "--itemize-changes",
-    "--delete", "--delete-before", "--delete-during", "--delete-delay", "--delete-after",
-    "--delete-excluded", "--prune-empty-dirs", "--numeric-ids", "--sparse", "--inplace",
-    "--whole-file", "--no-whole-file", "--checksum", "--one-file-system", "--quiet",
-    "--ignore-existing", "--size-only", "--omit-dir-times", "--links", "--perms",
-    "--times", "--group", "--owner", "--devices", "--specials", "--recursive",
+KEEP = {
+    "latest": "nur den neuesten Stand",
+    "same": "wie am Hauptziel",
+    "days": "eigene Frist",
 }
-
-# Filter rules that only decide which files take part. "merge" and "dir-merge"
-# would read a rule file from disk, so they stay out.
-SAFE_FILTER_RULE = re.compile(
-    r"^--filter=(P|protect|H|hide|S|show|R|risk|\+|include|-|exclude) [^\s`$;&|<>()]{1,200}$"
-)
-
-SAFE_VALUE_FLAGS = (
-    re.compile(r"^--bwlimit=\d{1,9}[KMG]?$"),
-    re.compile(r"^--compress-level=\d$"),
-    re.compile(r"^--timeout=\d{1,6}$"),
-    re.compile(r"^--contimeout=\d{1,6}$"),
-    re.compile(r"^--max-delete=\d{1,9}$"),
-    re.compile(r"^--exclude=[^\s`$;&|<>()]{1,200}$"),
-    re.compile(r"^--include=[^\s`$;&|<>()]{1,200}$"),
-    re.compile(r"^--partial-dir=[A-Za-z0-9._/-]{1,100}$"),
-)
-
-# Options that hand rsync a command to run or a path to reach the peer.
-FORBIDDEN_FLAGS = {
-    "-e", "--rsh", "--rsync-path", "-M", "--remote-option", "--files-from",
-    "--daemon", "--config", "--log-file", "--log-file-format", "--out-format",
-    "--password-file", "--copy-dest", "--link-dest", "--compare-dest", "--temp-dir",
-}
-
-# "latest" keeps only the newest complete run of every host on the mirror,
-# "full" replicates the whole store with every run directory.
-STRATEGIES = {
-    "latest": "Nur den neuesten Stand je Host",
-    "full": "Gesamten Bestand mit allen Ständen",
-}
-DEFAULT_STRATEGY = "latest"
-
-# The latest strategy sets the timing of deletions itself: the previous run on
-# the mirror has to survive until the new one is complete. --inplace would
-# also write into the hard links that seed the new run from the old one.
-LATEST_DROPPED_FLAGS = {
-    "--delete", "--delete-before", "--delete-during", "--delete-delay", "--delete-after", "--inplace",
-}
-LATEST_RSYNC_FLAGS = ["--delete-after", "--delay-updates"]
 RUN_NAME_PATTERN = re.compile(r"^[0-9]{8,20}$")
 # The portal creates lower case names only, but imports every Linux account.
 ACCOUNT_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 # The agent names its runs down to the millisecond; shorter dates are older layouts.
 AGENT_RUN_PATTERN = re.compile(r"^[0-9]{17}$")
 # Sync-mode sources live outside the run directories and always hold the
-# newest state, so they belong to the latest stand of a host.
+# newest state, so they belong to every copy of a host.
 SYNC_DIRECTORY = "current"
 SEED_PREFIX = ".raven-seed-"
+MARKER = ".backup-ok"
 
 HOST_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}[A-Za-z0-9]$")
 ABSOLUTE_PATH_PATTERN = re.compile(r"^/[A-Za-z0-9._/-]{0,200}$")
-RUN_DIRECTORY_PATTERN = r".*/backup_[^/]+/[0-9]{8,20}"
-
-
-def validated_rsync_options(raw: str) -> list[str]:
-    """Return the operator's rsync options, rejecting anything that could run code."""
-    try:
-        tokens = shlex.split(raw.strip())
-    except ValueError as exc:
-        raise ValueError(f"rsync-Optionen sind nicht lesbar: {exc}") from exc
-    if len(tokens) > MAX_RSYNC_OPTIONS:
-        raise ValueError(f"Hoechstens {MAX_RSYNC_OPTIONS} rsync-Optionen sind erlaubt")
-    for token in tokens:
-        base = token.split("=", 1)[0]
-        if token in FORBIDDEN_FLAGS or base in FORBIDDEN_FLAGS:
-            raise ValueError(f"Option {token} ist nicht erlaubt, weil sie fremde Befehle ausfuehren kann")
-        if not token.startswith("-"):
-            raise ValueError(f"{token} ist keine Option; Quelle und Ziel setzt RAVEN selbst")
-        if token in SAFE_LONG_FLAGS:
-            continue
-        if any(pattern.fullmatch(token) for pattern in SAFE_VALUE_FLAGS):
-            continue
-        if SAFE_FILTER_RULE.fullmatch(token):
-            continue
-        if not token.startswith("--") and len(token) > 1 and set(token[1:]) <= SAFE_SHORT_FLAGS:
-            continue
-        raise ValueError(f"Option {token} steht nicht auf der Freigabeliste")
-    return tokens
 
 
 def ssh_transport(key_path: str, known_hosts_path: str, port: int) -> list[str]:
-    """Return the ssh command rsync should use for the mirror connection."""
+    """Return the ssh command rsync should use for the connection to a target."""
     return [
         "/usr/bin/ssh",
         "-p", str(int(port)),
@@ -175,19 +92,6 @@ def describe_interval(hours: int) -> str:
     return "stündlich" if amount == 1 else f"alle {amount} Stunden"
 
 
-def scope_filters(account_prefix: str) -> list[str]:
-    """Restrict the transfer to the target accounts of the backup system.
-
-    The home root also holds directories that have nothing to do with RAVEN.
-    Both rules are anchored to the transfer root and carry no ``**``, so they
-    decide only which top level entries take part and leave every rule about
-    the content inside an account to the operator.
-    """
-    if not ACCOUNT_PREFIX_PATTERN.fullmatch(account_prefix):
-        raise ValueError("Benutzerpraefix ist fuer die Auswahl der Ordner ungueltig")
-    return [f"--filter=+ /{account_prefix}*/", "--filter=- /*"]
-
-
 def is_home(path: Path) -> bool:
     """Tell a home from a file; one that refuses to be opened, such as a dead mount, is there all the same."""
     try:
@@ -206,104 +110,74 @@ def account_homes(home_root: Path, account_prefix: str) -> list[Path]:
     ]
 
 
-def newest_complete_run(home: Path, marker: str = ".backup-ok") -> str | None:
-    """Name the newest run the agent finished; run names are timestamps, so it sorts last."""
-    return max((
-        run.name for run in home.iterdir()
-        if RUN_NAME_PATTERN.fullmatch(run.name) and run.is_dir() and (run / marker).is_file()
-    ), default=None)
+def home_runs(home: Path) -> dict[str, float | None]:
+    """Return every run of a home with the time it was finished, or None for one that is not.
 
-
-def holds_backups(home: Path) -> bool:
-    """Tell whether a home offers anything a mirror should follow.
-
-    A new account only has hidden files, and its first run creates its folder
-    and current/ hours before it is complete. If it fails, the cleanup leaves
-    current/ alone behind. Everything else counts: older layouts never wrote a
-    marker.
+    The account of the server owns the folder, so no link in it is followed.
     """
-    others = {
-        entry.name for entry in home.iterdir()
-        if not entry.name.startswith(".") and not AGENT_RUN_PATTERN.fullmatch(entry.name)
-    }
-    return bool(others - {SYNC_DIRECTORY, "lost+found"}) or newest_complete_run(home) is not None
-
-
-def kept_filters(accounts: Iterable[str]) -> list[str]:
-    """Leave the copy of these accounts on the mirror as it is.
-
-    The exclude rule alone would do, but --delete-excluded takes its effect on
-    the mirror away; the protect rule holds even then.
-    """
-    rules: list[str] = []
-    for account in accounts:
-        if not ACCOUNT_NAME_PATTERN.fullmatch(account):
-            raise ValueError(f"Kontoname {account} ist ungueltig")
-        rules.extend([f"--filter=P /{account}/", f"--filter=- /{account}/"])
-    return rules
-
-
-def latest_runs(home_root: Path, account_prefix: str, marker: str = ".backup-ok") -> dict[str, str | None]:
-    """Return the newest complete run directory of every backup account.
-
-    A run counts only once the agent wrote its marker; an account without any
-    complete run, or whose home cannot be read, maps to None, so the mirror
-    keeps whatever it already holds for it.
-    """
-    selection: dict[str, str | None] = {}
-    for account in account_homes(home_root, account_prefix):
-        try:
-            selection[account.name] = newest_complete_run(account, marker)
-        except OSError:
-            selection[account.name] = None
-    return selection
-
-
-def latest_filters(selection: dict[str, str | None]) -> list[str]:
-    """Restrict the transfer to the newest run of every account.
-
-    Older runs are hidden from the sender only; the explicit risk rule makes
-    sure no protect rule of the operator keeps them, so --delete removes them
-    from the mirror. An account without a complete run is excluded on both
-    sides and stays on the mirror as it is.
-    """
-    rules: list[str] = []
-    for account, run in sorted(selection.items()):
-        if not ACCOUNT_NAME_PATTERN.fullmatch(account):
-            raise ValueError(f"Kontoname {account} ist ungueltig")
-        if run is None:
-            rules.extend(kept_filters([account]))
+    runs: dict[str, float | None] = {}
+    for entry in os.scandir(home):
+        if not RUN_NAME_PATTERN.fullmatch(entry.name) or not entry.is_dir(follow_symlinks=False):
             continue
-        if not RUN_NAME_PATTERN.fullmatch(run):
-            raise ValueError(f"Laufname {run} ist ungueltig")
-        rules.extend([
-            f"--filter=+ /{account}/",
-            f"--filter=+ /{account}/{run}/",
-            f"--filter=+ /{account}/{SYNC_DIRECTORY}/",
-            f"--filter=H /{account}/*",
-            f"--filter=R /{account}/*",
-        ])
-    return rules
+        try:
+            marker = os.stat(os.path.join(entry.path, MARKER), follow_symlinks=False)
+        except FileNotFoundError:
+            runs[entry.name] = None
+        else:
+            runs[entry.name] = marker.st_mtime if stat.S_ISREG(marker.st_mode) else None
+    return runs
 
 
-def latest_options(options: list[str]) -> list[str]:
-    """Replace the operator's deletion timing with the one the latest strategy needs."""
-    return [option for option in options if option not in LATEST_DROPPED_FLAGS] + LATEST_RSYNC_FLAGS
+def checked_run(account: str, run: str) -> tuple[str, str]:
+    """Refuse a name that could lead a command somewhere else."""
+    if not ACCOUNT_NAME_PATTERN.fullmatch(account) or not RUN_NAME_PATTERN.fullmatch(run):
+        raise ValueError(f"{account}/{run} ist kein gueltiger Laufordner")
+    return account, run
 
 
-def seed_command(remote_path: str, selection: dict[str, str | None]) -> str:
-    """Return a remote command that prepares every new run from the previous one.
-
-    The newest run already on the mirror is hard linked under the name of the
-    new run, so rsync only transfers files that changed and the copy costs no
-    space. Its marker is removed, so an interrupted transfer never leaves a run
-    that looks complete. Every line of output names what happened to one
-    account, see parse_seed_output.
-    """
-    if not ABSOLUTE_PATH_PATTERN.fullmatch(remote_path):
+def checked_path(remote_path: str) -> str:
+    """Return the folder of a target without a slash at its end."""
+    if not ABSOLUTE_PATH_PATTERN.fullmatch(remote_path) or ".." in remote_path.split("/"):
         raise ValueError("Zielpfad ist nicht sicher genug")
+    return remote_path.rstrip("/") or "/"
+
+
+def copy_filters(selection: dict[str, list[str]], keep_others: Collection[str] = ()) -> list[str]:
+    """Restrict a transfer to some runs of some accounts.
+
+    The other runs of these accounts are hidden from the sender only, so they
+    go from the target once the new ones are there. For the accounts in
+    ``keep_others`` they stay, and the retention of the copy decides. Every other entry
+    at the target is left alone: it belongs to another policy, to the
+    applications or to nobody RAVEN knows.
+    """
+    rules: list[str] = []
+    for account, runs in sorted(selection.items()):
+        if not runs:
+            raise ValueError(f"Fuer {account} ist kein Lauf ausgewaehlt")
+        # What vanishes here after it was chosen must not take its copy with it: this host may just be cleaning up.
+        rules.append(f"P /{account}/")
+        rules.extend("P /{}/{}/".format(*checked_run(account, run)) for run in sorted(runs))
+        rules.append(f"+ /{account}/")
+        rules.extend("+ /{}/{}/".format(*checked_run(account, run)) for run in sorted(runs))
+        rules.extend([
+            f"+ /{account}/{SYNC_DIRECTORY}/",
+            f"R /{account}/{SEED_PREFIX}*",
+            f"{'-' if account in keep_others else 'H'} /{account}/*",
+        ])
+    return [f"--filter={rule}" for rule in (*rules, "- /*")]
+
+
+def seed_command(remote_path: str, selection: dict[str, list[str]]) -> str:
+    """Return a remote command that prepares every new run from the newest one there.
+
+    That one is hard linked under the name of the new run, so rsync only
+    transfers files that changed and the copy costs no space. Its marker is
+    removed, so an interrupted transfer never leaves a run that looks complete.
+    Every line of output names what happened to one run, see parse_seed_output.
+    """
     lines = [
-        f"cd {shlex.quote(remote_path.rstrip('/'))} || exit 0",
+        f"cd {shlex.quote(checked_path(remote_path))} || exit 0",
         "seed() {",
         '  [ -d "$1" ] || return 0',
         '  if [ -e "$1/$2" ]; then echo "present $1: $2"; return 0; fi',
@@ -316,20 +190,16 @@ def seed_command(remote_path: str, selection: dict[str, str | None]) -> str:
         '&& echo "seeded $1: $previous -> $2"',
         "}",
     ]
-    for account, run in sorted(selection.items()):
-        if run is None:
-            continue
-        if not ACCOUNT_NAME_PATTERN.fullmatch(account) or not RUN_NAME_PATTERN.fullmatch(run):
-            raise ValueError(f"{account}/{run} ist kein gueltiger Laufordner")
-        lines.append(f"seed {shlex.quote(account)} {shlex.quote(run)}")
+    for account, runs in sorted(selection.items()):
+        lines.extend("seed {} {}".format(*map(shlex.quote, checked_run(account, run))) for run in sorted(runs))
     return "\n".join(lines)
 
 
 def parse_seed_output(output: str) -> tuple[list[str], list[str]]:
-    """Split the seed output into seeded runs and runs the mirror already held.
+    """Split the seed output into seeded runs and runs the target already held.
 
-    A run that is already there is no failure: an earlier replication or a
-    copy made by hand brought it, and rsync only compares it.
+    A run that is already there is no failure: an earlier copy or one
+    made by hand brought it, and rsync only compares it.
     """
     seeded: list[str] = []
     present: list[str] = []
@@ -342,6 +212,59 @@ def parse_seed_output(output: str) -> tuple[list[str], list[str]]:
     return seeded, present
 
 
+def runs_command(remote_path: str, account_prefix: str) -> str:
+    """Return a remote command that lists the runs of every account, and the markers with their time."""
+    if not ACCOUNT_PREFIX_PATTERN.fullmatch(account_prefix):
+        raise ValueError("Benutzerpraefix ist fuer die Auswahl der Ordner ungueltig")
+    # Only the accounts are entered: the folder may hold others this login cannot read, such as lost+found.
+    return (
+        f"cd {shlex.quote(checked_path(remote_path))} || exit 1\n"
+        f"set -- ./{account_prefix}*\n"
+        'if [ ! -e "$1" ]; then echo end; exit 0; fi\n'
+        "find \"$@\" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' -printf 'run %p\\n' && "
+        f"find \"$@\" -mindepth 2 -maxdepth 2 -type f -name {MARKER} -printf 'done %h %T@\\n' && echo end"
+    )
+
+
+def parse_runs(output: str) -> dict[tuple[str, str], float | None]:
+    """Return the runs of a target with the time each was finished; None for one that is not.
+
+    Without its last line the answer is cut short, and what it does not name is not gone.
+    """
+    lines = output.splitlines()
+    if not lines or lines[-1].strip() != "end":
+        raise ValueError("Die Liste der Stände am Ziel ist unvollständig")
+    runs: dict[tuple[str, str], float | None] = {}
+    for line in lines[:-1]:
+        kind, _, rest = line.partition(" ")
+        folder, _, finished = rest.partition(" ")
+        account, _, run = folder.removeprefix("./").partition("/")
+        if not ACCOUNT_NAME_PATTERN.fullmatch(account) or not RUN_NAME_PATTERN.fullmatch(run):
+            continue
+        if kind == "run":
+            runs.setdefault((account, run), None)
+        elif kind == "done" and re.fullmatch(r"[0-9]+(\.[0-9]+)?", finished):
+            runs[(account, run)] = float(finished)
+    return runs
+
+
+def remove_runs_command(remote_path: str, runs: Iterable[tuple[str, str]]) -> str:
+    """Return a remote command that removes exactly these runs and names each one that is gone."""
+    lines = [f"cd {shlex.quote(checked_path(remote_path))} || exit 1"]
+    for account, run in runs:
+        folder = shlex.quote("/".join(checked_run(account, run)))
+        # Without its marker first, an interrupted removal would leave a run that looks complete.
+        lines.append(f"rm -f -- {folder}/{MARKER} && rm -rf -- {folder} && echo {folder}")
+    return "\n".join(lines)
+
+
+def remove_account_command(remote_path: str, account: str) -> str:
+    """Return a remote command that removes everything a target holds of one account."""
+    if not ACCOUNT_NAME_PATTERN.fullmatch(account):
+        raise ValueError(f"Kontoname {account} ist ungueltig")
+    return f"cd {shlex.quote(checked_path(remote_path))} && rm -rf -- {shlex.quote(account)}"
+
+
 def remote_destination(username: str, host: str, remote_path: str) -> str:
     return f"{username}@{host}:{remote_path.rstrip('/')}/"
 
@@ -352,34 +275,22 @@ def rsync_command(
     username: str,
     host: str,
     remote_path: str,
-    options: list[str],
     key_path: str,
     known_hosts_path: str,
     port: int,
-    account_prefix: str,
-    selection: dict[str, str | None] | None = None,
-    kept: Iterable[str] = (),
+    selection: dict[str, list[str]],
+    keep_others: Collection[str] = (),
+    bandwidth_mbytes: int | None = None,
 ) -> list[str]:
-    """Build the replication command for one mirror target.
-
-    The scope rules come after the operator's options so their own rules keep
-    precedence for anything inside an account. A selection of latest runs comes
-    first instead: its rules only decide the two top levels, so the operator's
-    rules still apply to everything inside a run. The accounts in kept stay on
-    the mirror as they are; a selection names its own by mapping them to None.
-    """
-    selected = kept_filters(kept)
-    if selection is not None:
-        options = latest_options(options)
-        selected = latest_filters(selection)
+    """Build the command that copies the selected runs to one target."""
     return [
         "/usr/bin/rsync",
-        *selected,
-        *options,
-        *scope_filters(account_prefix),
+        *RSYNC_OPTIONS,
+        *([f"--bwlimit={int(bandwidth_mbytes)}M"] if bandwidth_mbytes else []),
+        *copy_filters(selection, keep_others),
         "-e", shlex.join(ssh_transport(key_path, known_hosts_path, port)),
         source_path.rstrip("/") + "/",
-        remote_destination(username, host, remote_path),
+        remote_destination(username, host, checked_path(remote_path)),
     ]
 
 
@@ -404,15 +315,13 @@ def parse_disk_usage(output: str) -> tuple[int, int]:
 
 
 def used_space_command(remote_path: str) -> str:
-    """Return a remote command that reports the bytes the mirror copy occupies.
+    """Return a remote command that reports the bytes RAVEN occupies at a target.
 
-    ``du`` counts every hard linked file once, so the seeded runs of the latest
-    strategy show up with the space they really take. A target that does not
+    ``du`` counts every hard linked file once, so seeded runs show up with the
+    space they really take. A target that does not
     exist yet holds nothing.
     """
-    if not ABSOLUTE_PATH_PATTERN.fullmatch(remote_path):
-        raise ValueError("Zielpfad ist nicht sicher genug")
-    base = shlex.quote(remote_path.rstrip("/") or "/")
+    base = shlex.quote(checked_path(remote_path))
     return f"if [ -d {base} ]; then du -s -B1 -- {base}; else echo 0; fi"
 
 
@@ -497,66 +406,6 @@ def parse_file_counts(output: str) -> tuple[int | None, int | None]:
         match = re.search(rf"Number of {label} files:\s*([\d.,]+)", output)
         counts.append(int(match.group(1).replace(".", "").replace(",", "")) if match else None)
     return counts[0], counts[1]
-
-
-def foreign_entries_command(remote_path: str, account_prefix: str) -> str:
-    """Return a remote command listing entries that are not backup accounts."""
-    if not ACCOUNT_PREFIX_PATTERN.fullmatch(account_prefix):
-        raise ValueError("Benutzerpraefix ist ungueltig")
-    if not ABSOLUTE_PATH_PATTERN.fullmatch(remote_path):
-        raise ValueError("Zielpfad ist nicht sicher genug")
-    base = shlex.quote(remote_path.rstrip("/"))
-    return (
-        f"find {base} -mindepth 1 -maxdepth 1 "
-        f"! -name {shlex.quote(account_prefix + '*')} -printf '%f\n' 2>/dev/null | head -50"
-    )
-
-
-def retention_command(remote_path: str, retention_days: int, kept: Iterable[str] = ()) -> str:
-    """Return a remote command that removes run directories beyond the retention.
-
-    Only directories that look exactly like a backup run of one target account
-    are considered, so nothing else on the mirror can be touched. The accounts
-    in kept have no backup on this host any more and are passed over.
-    """
-    if retention_days < 1:
-        raise ValueError("Aufbewahrung muss mindestens einen Tag betragen")
-    if not ABSOLUTE_PATH_PATTERN.fullmatch(remote_path):
-        raise ValueError("Zielpfad ist fuer die Bereinigung nicht sicher genug")
-    base = remote_path.rstrip("/")
-    passed_over = ""
-    for account in kept:
-        if not ACCOUNT_NAME_PATTERN.fullmatch(account):
-            raise ValueError(f"Kontoname {account} ist ungueltig")
-        passed_over += f"! -path {shlex.quote(f'{base}/{account}/*')} "
-    return (
-        f"find {shlex.quote(base)} -mindepth 2 -maxdepth 2 -type d -regextype posix-extended "
-        f"-regex {shlex.quote(RUN_DIRECTORY_PATTERN)} {passed_over}-mtime +{int(retention_days)} "
-        "-print -exec rm -rf -- {} +"
-    )
-
-
-def validated_job(
-    *, interval_hours: Any, retention_days: Any, rsync_options: str, strategy: str = DEFAULT_STRATEGY,
-) -> dict[str, Any]:
-    """Validate what the operator set for a mirror; where it goes to is up to the storage target."""
-    interval = int(interval_hours)
-    if not 1 <= interval <= MAX_INTERVAL_HOURS:
-        raise ValueError(
-            f"Replikationsintervall muss zwischen 1 und {MAX_INTERVAL_HOURS} Stunden liegen"
-        )
-    retention = int(retention_days)
-    if not 0 <= retention <= 3650:
-        raise ValueError("Aufbewahrung muss zwischen 0 und 3650 Tagen liegen")
-    if strategy not in STRATEGIES:
-        raise ValueError("Replikationsstrategie ist unbekannt")
-    return {
-        "strategy": strategy,
-        "interval_hours": interval,
-        "retention_days": retention,
-        # Quoted again: a filter rule holds a blank, and the run splits the text anew.
-        "rsync_options": shlex.join(validated_rsync_options(rsync_options or DEFAULT_RSYNC_OPTIONS)),
-    }
 
 
 def normalized_private_key(raw: str) -> str:

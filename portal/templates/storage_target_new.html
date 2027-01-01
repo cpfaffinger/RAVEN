@@ -2,7 +2,7 @@
 {% from "application_macros.html" import target_fields %}
 {% block title %}Speicherziel anlegen · RAVEN{% endblock %}
 {% block content %}
-<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/storage">Speicherziele</a></p><h1>Speicherziel anlegen</h1><p class="muted">Ein Ort für Spiegel und Applikations-Backups. Was dorthin geht, legst du danach beim Spiegel oder in der Policy fest.</p></div></div>
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/storage">Speicherziele</a></p><h1>Speicherziel anlegen</h1><p class="muted">Ein Ort für die Backups von Servern und Applikationen. Was dorthin geht, legst du danach in der Policy unter Ablage fest.</p></div></div>
 <nav class="page-tabs" aria-label="Art des Speicherziels">{% for item in adapters %}<a{% if item.key == adapter.key %} class="active" aria-current="page"{% endif %} href="?adapter={{ item.key }}">{{ item.title }}</a>{% endfor %}</nav>
 <form method="post" action="/storage" class="panel settings" data-detect-url="/storage/detect"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="adapter" value="{{ adapter.key }}">
   {{ target_fields('', fields, none, 24, adapter.help) }}

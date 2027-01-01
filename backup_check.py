@@ -79,7 +79,7 @@ def parse_args() -> argparse.Namespace:
         "jeder genannte Benutzer muss ein Home haben",
     )
     parser.add_argument(
-        "--mirrors-json-file",
+        "--copies-json-file",
         help="Root-only Zustand der Spiegelserver aus dem Portal",
     )
     parser.add_argument(
@@ -568,23 +568,25 @@ def ssh_activity(since_epoch: float, unit: str) -> dict[str, float]:
     return latest
 
 
-def mirror_results(mirrors: list[dict[str, Any]], now: datetime) -> list[Result]:
-    """Judge every enabled mirror by its last run and the age of its last success."""
+def copy_results(copies: list[dict[str, Any]], now: datetime) -> list[Result]:
+    """Judge the copies of the servers at every target by their last job and the age of its last success."""
     results: list[Result] = []
-    for mirror in mirrors:
-        interval_hours = float(mirror.get("interval_hours") or 0)
-        last_success = mirror.get("last_success_at")
+    for copy in copies:
+        interval_hours = float(copy.get("interval_hours") or 0)
+        last_success = copy.get("last_success_at")
         age_hours = None
         if last_success:
             age_hours = (now - datetime.fromisoformat(str(last_success))).total_seconds() / 3600
         status, detail = "OK", "letzter Lauf erfolgreich"
-        if mirror.get("last_status") in ("failure", "interrupted"):
-            status, detail = "ERROR", f"letzter Lauf fehlgeschlagen: {mirror.get('last_message') or 'unbekannt'}"
+        if copy.get("last_status") in ("failure", "interrupted"):
+            status, detail = "ERROR", f"letzter Lauf fehlgeschlagen: {copy.get('last_message') or 'unbekannt'}"
         elif age_hours is not None and age_hours > 2 * interval_hours + 24:
             status, detail = "ERROR", f"seit {age_hours:.0f} h kein erfolgreicher Lauf"
-        elif not mirror.get("last_status"):
+        elif copy.get("missing"):
+            status, detail = "ERROR", f"{copy['missing']} Stände sind am Ziel nicht mehr vorhanden"
+        elif not copy.get("last_status"):
             detail = "noch kein Lauf"
-        results.append(Result(f"MIRROR_{mirror['name']}", status, "replica", last_success, age_hours, detail))
+        results.append(Result(f"COPY_{copy['name']}", status, "replica", last_success, age_hours, detail))
     return results
 
 
@@ -1116,12 +1118,12 @@ def main() -> int:
         state_path = Path(str(alerts.get("state_file", "/var/lib/backup-check/state.json")))
         state = load_state(state_path)
         results = evaluate(cfg, state)
-        if args.mirrors_json_file:
+        if args.copies_json_file:
             try:
-                mirrors = read_json_override(args.mirrors_json_file, "Spiegel-Override-Datei")
-                results.extend(mirror_results(list(mirrors.get("mirrors", [])), local_now()))
+                copies = read_json_override(args.copies_json_file, "Kopien-Override-Datei")
+                results.extend(copy_results(list(copies.get("copies", [])), local_now()))
             except Exception as exc:
-                results.append(Result("MIRROR_CHECK", "ERROR", "replica", None, None, str(exc)))
+                results.append(Result("COPY_CHECK", "ERROR", "replica", None, None, str(exc)))
         if args.snapshots_json_file:
             try:
                 snapshots = read_json_override(args.snapshots_json_file, "Snapshot-Override-Datei")

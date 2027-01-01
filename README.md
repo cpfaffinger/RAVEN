@@ -20,7 +20,7 @@ RAVEN verbindet ein TLS-geschütztes Verwaltungsportal mit einem schlanken Pytho
 - Backup Explorer für Verzeichnisse, Zstandard-Archive und einzelne Downloads
 - lokale Benutzer und Rollen, Anmeldung per Passwort oder Passkey, kurzlebige Deployment-Tokens sowie isolierte SSH-Zielkonten
 - integriertes SQLite, Plain-SMTP-Benachrichtigungen und Let's Encrypt per Cloudflare- oder manueller DNS-01-Challenge
-- Replikation auf beliebig viele Spiegelserver mit eigenem Intervall: nur der neueste Stand je Host oder der gesamte Bestand mit eigener Aufbewahrung
+- Kopien auf beliebig viele Speicherziele, je Policy mit eigenem Rhythmus und eigener Aufbewahrung
 - tägliche Snapshot-Rotation ganzer Server über die API des Hosters (derzeit Contabo), unabhängig von den Backups
 - Aktivitätsfeed auf der Übersicht über eingegangene Backups, Checkerläufe und Verwaltungsaktionen
 - Liveness- und Readiness-Endpunkte für externes Monitoring
@@ -286,7 +286,7 @@ Verwaltet wird das unter **Applikationen**:
 
 ### Ablage und Aufbewahrung
 
-Applikations-Backups liegen getrennt von den Servern unter `/home/app-backups/<kennung>/<lauf-id>/`. Der Ordner gehört dem Konto des Servers, damit sein Agent hineinschreiben kann. Der Aufbau entspricht dem eines Server-Laufs (`database/`, `mariadb/`, `postgresql/`, `filesystem/`, `volumes/`, `sqlite/`, dazu `containers/`). Nur Läufe mit `.backup-ok` zählen. Abgelaufene Stände löscht das Portal; die neuesten vollständigen Stände bleiben bis zur eingestellten Mindestzahl, egal wie alt sie sind. Spiegelserver und Backup Explorer erfassen nur `backup_*` und damit keine Applikations-Backups.
+Applikations-Backups liegen getrennt von den Servern unter `/home/app-backups/<kennung>/<lauf-id>/`. Der Ordner gehört dem Konto des Servers, damit sein Agent hineinschreiben kann. Der Aufbau entspricht dem eines Server-Laufs (`database/`, `mariadb/`, `postgresql/`, `filesystem/`, `volumes/`, `sqlite/`, dazu `containers/`). Nur Läufe mit `.backup-ok` zählen. Abgelaufene Stände löscht das Portal; die neuesten vollständigen Stände bleiben bis zur eingestellten Mindestzahl, egal wie alt sie sind. Der Backup Explorer erfasst nur `backup_*` und damit keine Applikations-Backups.
 
 Der Checker führt jede Applikation mit Zeitplan als `APP_<kennung>` und alarmiert, wenn der letzte Stand älter ist als das Anderthalbfache des größten Abstands zwischen zwei Terminen, wenn der letzte Lauf scheiterte oder wenn die Auslagerung hängt.
 
@@ -303,9 +303,24 @@ zstdcat data.sql.zst | mariadb probe      # bei großen Datenbanken stattdessen 
 
 ## Speicherziele
 
-Unter **Speicherziele** (admin-only) stehen alle Orte, an denen Backups liegen: der RAVEN-Server selbst und jedes andere System. Adresse, Zugangsdaten, Hostschlüssel, Kontingent und Bandbreite gibt es nur hier. Applikations-Policies und Spiegel wählen ein Ziel aus dieser Liste; die Seite zeigt, wer ein Ziel verwendet. Löschen lässt sich nur eines, das niemand mehr verwendet.
+Unter **Speicherziele** (admin-only) stehen alle Orte, an denen Backups liegen: der RAVEN-Server selbst und jedes andere System. Adresse, Zugangsdaten, Hostschlüssel, Kontingent und Bandbreite gibt es nur hier. Die Policies der Server und der Applikationen wählen ihre Ziele aus dieser Liste; die Seite zeigt, wer ein Ziel verwendet und was dort liegt. Löschen lässt sich nur eines, das niemand mehr verwendet.
 
-Ein Ziel kann Spiegel und Applikations-Backups zugleich aufnehmen. Im Zielordner liegen die Server unter `backup_<server>/<lauf-id>/` und die Applikationen unter `app-backups/<kennung>/<lauf-id>/`, genau wie unter `/home` auf dem RAVEN-Server. Ein Spiegel fasst nur `backup_*` an, der Re-Index der Applikationen nur `app-backups`. Backups, die frühere Versionen direkt in den Zielordner gelegt haben, verschiebt RAVEN beim ersten Kontakt dorthin, durch Umbenennen am Ziel und ohne neue Übertragung.
+Ein Ziel kann Server- und Applikations-Backups zugleich aufnehmen. Im Zielordner liegen die Server unter `backup_<server>/<lauf-id>/` und die Applikationen unter `app-backups/<kennung>/<lauf-id>/`, genau wie unter `/home` auf dem RAVEN-Server. Fremde Ordner am Ziel fasst RAVEN nicht an. Backups, die frühere Versionen direkt in den Zielordner gelegt haben, verschiebt RAVEN beim ersten Kontakt dorthin, durch Umbenennen am Ziel und ohne neue Übertragung.
+
+### Ablage in der Policy
+
+Jede Policy hat einen Reiter **Ablage**, für Server und Applikationen gleich aufgebaut: ein **Hauptziel** und beliebig viele **Kopien**. Server sichern auf den RAVEN-Server; bei Applikationen kann auch ein Speicherziel das Hauptziel sein. Hat eine Policy keine Kopie, weist die Seite darauf hin.
+
+| Einstellung je Kopie | Bedeutung |
+| --- | --- |
+| Rhythmus | nach jedem Backup oder alle n Stunden bzw. Tage (höchstens 30 Tage) |
+| Nur der neueste Stand | Am Ziel liegt je Server oder Applikation der letzte vollständige Stand. |
+| Dasselbe wie am Hauptziel | Am Ziel liegen dieselben Stände wie am Hauptziel; was dort abläuft, verschwindet auch hier. |
+| Eigene Frist | Stände bleiben am Ziel die eingestellten Tage, unabhängig vom Hauptziel, und mindestens die eingestellte Anzahl. |
+
+**Anhalten:** Jedes Speicherziel lässt sich anhalten, alle zusammen über **Alle Ziele anhalten**. Dann wird dorthin nichts kopiert und dort nichts aufgeräumt; was gerade läuft, läuft zu Ende.
+
+RAVEN führt ein gemeinsames **Inventar**: welcher Stand an welchem Ort liegt. Es kommt aus dem Lesen der Ziele, nicht aus den eigenen Aufzeichnungen. Fehlt am Ziel ein Stand, der dort sein sollte, meldet es der Checker.
 
 ### Applikations-Backups auslagern
 
@@ -316,16 +331,16 @@ Fertige Applikations-Backups kann RAVEN auf ein anderes System verschieben. Der 
 | `sftp` | jeder Server mit SSH und SFTP, per Schlüssel oder Passwort, mit gepinntem Hostschlüssel |
 | `s3` | AWS S3 und kompatible Speicher; der Bucket muss bestehen |
 
-**Mehrere Ziele:** Eine Policy hat genau ein Hauptziel, den RAVEN-Server oder ein Speicherziel, und dazu beliebig viele weitere Ziele. Jedes Backup geht zuerst zum Hauptziel. Was dort liegt, kopiert RAVEN auf die weiteren Ziele, auch Stände, die schon vor der Einstellung da waren, und Kopien, die der Re-Index als verloren meldet. Die Speicher reden nicht direkt miteinander: Die Daten laufen über den RAVEN-Server. Solange ein neuer Stand dort noch liegt, wird er gleich verteilt; später holt RAVEN ihn vom Hauptziel in den Ordner `/home/app-backups/.transfer` und löscht ihn danach wieder.
+**Kopien:** Jedes Backup geht zuerst zum Hauptziel. Was dort liegt, kopiert RAVEN im eingestellten Rhythmus auf die weiteren Ziele, auch Stände, die schon vor der Einstellung da waren, und Kopien, die der Re-Index als verloren meldet. Die Speicher reden nicht direkt miteinander: Die Daten laufen über den RAVEN-Server. Solange ein neuer Stand dort noch liegt, wird er gleich verteilt; später holt RAVEN ihn vom Hauptziel in den Ordner `/home/app-backups/.transfer` und löscht ihn danach wieder.
 
 - Ein weiteres Ziel, das nicht antwortet, hält weder das Hauptziel noch die anderen auf. Die Kopie wird stündlich nachgeholt, bis dahin meldet der Checker die Applikation.
-- Die Aufbewahrung gilt an allen Zielen gleich. Ein Stand zählt für die Mindestzahl nur einmal, egal wie viele Kopien es gibt. Ein Ziel, das gerade nicht erreichbar ist, wird beim Aufräumen ausgelassen und später nachgezogen.
-- Wird ein weiteres Ziel abgewählt, bleiben seine Kopien liegen, bis sie ablaufen.
-- Weicht eine Applikation beim Hauptziel von ihrer Policy ab, gelten die weiteren Ziele der Policy trotzdem.
+- Ohne eigene Frist gilt an der Kopie dieselbe Aufbewahrung wie am Hauptziel. Ein Stand zählt für die Mindestzahl nur einmal, egal wie viele Kopien es gibt. Ein Ziel, das gerade nicht erreichbar ist, wird beim Aufräumen ausgelassen und später nachgezogen.
+- Wird eine Kopie entfernt, bleiben seine Kopien liegen, bis sie ablaufen.
+- Weicht eine Applikation beim Hauptziel von ihrer Policy ab, gelten die Kopien der Policy trotzdem.
 
 RAVEN führt ein **Inventar** aller Stände und liest jedes Ziel regelmäßig neu ein (Standard: alle 24 Stunden, jederzeit von Hand). Der Re-Index erkennt fehlende und beschädigte Stände und nimmt auf, was schon am Ziel lag. Ist ein Ziel nicht erreichbar, ändert sich am Inventar nichts. Die Aufbewahrung gilt über alle Orte hinweg; vor jedem Löschen wird das Ziel neu gelesen.
 
-**Nutzung und Kontingent:** Jeder Re-Index misst, wie viel im Zielordner liegt, fremde Dateien eingeschlossen; füllt auch ein Spiegel das Ziel, misst der bei jedem Lauf und der Re-Index nur einmal pro Woche. Dazwischen rechnet RAVEN jede Kopie und jede Löschung mit. Ein SFTP-Server nennt meist auch den Platz seiner Platte, S3 nicht. Bei vielen Anbietern gehört diese Platte aber dem ganzen Server. Mit einem **Kontingent in GB** je Ziel zeigt RAVEN deshalb nur noch dieses Volumen mit Belegung und Rest, wie bei den Spiegelservern, und prüft vor jeder Kopie, ob sie noch hineinpasst. Passt sie nicht, bleibt das Backup, wo es ist, der Checker meldet die Applikation, und RAVEN versucht es stündlich wieder. Um Platz zu schaffen, löscht RAVEN nichts außer der Reihe; Platz entsteht nur durch die Aufbewahrung oder ein höheres Kontingent. Liegt schon mehr am Ziel, als das Kontingent erlaubt, meldet der Checker das Ziel selbst.
+**Nutzung und Kontingent:** Jeder Re-Index misst, wie viel im Zielordner liegt, fremde Dateien eingeschlossen; liegen dort auch Kopien von Servern, misst jede Kopie mit und der Re-Index nur einmal pro Woche. Dazwischen rechnet RAVEN jede Kopie und jede Löschung mit. Ein SFTP-Server nennt meist auch den Platz seiner Platte, S3 nicht. Bei vielen Anbietern gehört diese Platte aber dem ganzen Server. Mit einem **Kontingent in GB** je Ziel zeigt RAVEN deshalb nur noch dieses Volumen mit Belegung und Rest und prüft vor jeder Kopie, ob sie noch hineinpasst. Passt sie nicht, bleibt das Backup, wo es ist, der Checker meldet die Applikation, und RAVEN versucht es stündlich wieder. Um Platz zu schaffen, löscht RAVEN nichts außer der Reihe; Platz entsteht nur durch die Aufbewahrung oder ein höheres Kontingent. Liegt schon mehr am Ziel, als das Kontingent erlaubt, meldet der Checker das Ziel selbst.
 
 **rsync:** Kann ein SFTP-Server auch rsync, überträgt RAVEN die Ordner damit. Eine abgebrochene Datei wird dann fortgesetzt und nicht von vorn begonnen, und die Dateien am Ziel sind nur für das eigene Konto lesbar (`600`, Ordner `700`). Eine Einstellung gibt es dafür nicht: RAVEN legt per SFTP eine Testdatei an und prüft, ob rsync sie am selben Ort findet. Geht das nicht oder bricht rsync ab, läuft die Übertragung per SFTP weiter. Auflisten, Prüfen und Löschen bleiben immer bei SFTP. Was ein Ziel nutzt, steht auf seiner Seite und im Ergebnis von **Verbindung prüfen**; die Bandbreitengrenze gilt für beide Wege.
 
@@ -337,75 +352,34 @@ Zugangsdaten liegen verschlüsselt in SQLite und gehen nur über die Umgebung an
 
 Eine Klasse nach dem Interface `StorageAdapter` in `portal/storage.py` schreiben und in `portal/storage_adapters.py` eintragen. Sie nennt ihre Felder und setzt neun Operationen um (auflisten, lesen, schreiben, Datei und Ordner hochladen, Ordner herunterladen, Ordner umbenennen, Datei und Ordner löschen). Formular, Verschlüsselung, Übertragung, Inventar und Aufbewahrung kommen ohne Änderung damit zurecht. Für alles, was `rclone` spricht (WebDAV, SMB, Azure), reicht eine Unterklasse von `RcloneAdapter`.
 
-## Spiegelserver
+### Kopien der Server
 
-Der Zielserver hält die Sicherungen so lange vor, wie es seine Rotation zulässt. Für eine zweite Kopie oder eine längere Historie repliziert RAVEN den Bestand aus `/home` per rsync auf beliebig viele entfernte Spiegel. Verwaltet werden sie admin-only unter **Spiegelserver**; wohin ein Spiegel schreibt, wählt man aus den [Speicherzielen](#speicherziele). Geeignet ist ein SFTP-Ziel mit Shell, Anmeldung per Schlüssel und absolutem Zielordner; je Ziel gibt es höchstens einen Spiegel.
+Kopien der Server überträgt RAVEN per rsync von `/home`. Geeignet ist ein SFTP-Ziel mit Shell, Anmeldung per Schlüssel und absolutem Zielordner; andere Ziele bietet die Policy gar nicht erst an. Kopiert werden nur die Zielkonten der Server, deren Policy eine Kopie auf dieses Ziel hat. Sind dort mehrere Kopien fällig, erledigt ein Auftrag sie zusammen.
 
-Je Ziel wird eine **Strategie** gewählt:
+Ein Lauf, der gerade noch geschrieben wird, zählt nicht: Kopiert werden nur Ordner mit `.backup-ok`. Fehlt ein Stand am Ziel noch, legt RAVEN dort zuerst eine Hardlink-Kopie des vorherigen unter dem neuen Namen an, ohne dessen Erfolgsmarker. Gegen diese Basis überträgt rsync nur, was sich geändert hat. Unveränderte Dumps und Archive gehen also nicht noch einmal über die Leitung, und die Kopie belegt keinen zusätzlichen Platz. Das Löschen älterer Stände und das Einsetzen der neuen Dateien geschieht erst am Ende des Transfers (`--delete-after --delay-updates`). Bricht ein Auftrag ab, bleibt der vorherige Stand vollständig erhalten. Danach liest RAVEN das Ziel und trägt ins Inventar ein, was dort wirklich liegt; kam ein Stand nicht vollständig an, endet der Auftrag als Fehler.
 
-| Strategie | Was auf dem Spiegel liegt |
-| --- | --- |
-| Nur den neuesten Stand je Host (Standard für neue Ziele) | Der letzte vollständige Lauf jedes Hosts, also der neueste Ordner mit `.backup-ok`, dazu `current/`. Ältere Stände verschwinden vom Spiegel. |
-| Gesamten Bestand mit allen Ständen | Alle Laufordner, wie sie auf dem Zielserver liegen, begrenzt durch rsync-Optionen und Aufbewahrung (siehe Betriebsmuster unten) |
+**Schutz vor fehlenden Quelldaten:** Für rsync sieht ein nicht eingehängtes `/home` aus wie ein gelöschter Bestand. Vor jedem Transfer prüft RAVEN deshalb, ob die Konten da sind, und startet in zwei Fällen gar nicht erst: wenn im Home-Root kein einziges Zielkonto liegt oder wenn das Home eines registrierten Servers fehlt, dessen Linux-Konto noch besteht. Der Auftrag endet als Fehler, der Checker meldet ihn, und die Kopien bleiben unverändert.
 
-Beim **neuesten Stand** sucht RAVEN zu Beginn jedes Laufs je Zielkonto den neuesten vollständigen Lauf. Ein Lauf, der gerade noch geschrieben wird, zählt nicht. Fehlt ein Lauf auf dem Spiegel noch, legt RAVEN dort zuerst eine Hardlink-Kopie des vorherigen Stands unter dem neuen Namen an, ohne dessen Erfolgsmarker. Gegen diese Basis überträgt rsync nur, was sich geändert hat. Unveränderte Dumps und Archive gehen also nicht noch einmal über die Leitung, und die Kopie belegt keinen zusätzlichen Platz. Das Löschen des alten Stands und das Einsetzen der neuen Dateien geschieht erst am Ende des Transfers (`--delete-after --delay-updates`). Bricht ein Lauf ab, bleibt der vorherige Stand vollständig erhalten. Hat ein Konto noch gar keinen vollständigen Lauf, bleibt sein Ordner auf dem Spiegel unverändert.
+In vier weiteren Fällen laufen die übrigen Konten weiter, nur die Kopie des betroffenen Kontos bleibt samt älteren Ständen, wie sie ist:
 
-**Schutz vor fehlenden Quelldaten:** Für rsync sieht ein nicht eingehängtes `/home` aus wie ein gelöschter Bestand. Vor jedem Transfer prüft RAVEN deshalb, ob die Konten da sind, und startet in zwei Fällen gar nicht erst: wenn im Home-Root kein einziges Zielkonto liegt oder wenn das Home eines registrierten Servers fehlt, dessen Linux-Konto noch besteht. Der Lauf endet als Fehler und der Checker meldet ihn, der Spiegel bleibt unverändert.
-
-In vier weiteren Fällen laufen die übrigen Konten weiter, nur die Kopie des betroffenen Kontos bleibt samt älteren Ständen auf dem Spiegel, wie sie ist:
-
-- Home und Linux-Konto fehlen, der Server steht aber noch im Portal, etwa nach dem Neuaufbau des Zielservers.
+- Home und Linux-Konto fehlen, der Server steht aber noch im Portal, etwa nach dem Neuaufbau des RAVEN-Servers.
 - Das Home enthält noch keinen vollständigen Lauf oder lässt sich nicht lesen.
 - Der zuletzt als erfolgreich gemeldete Lauf fehlt im Home und es gibt keinen neueren, etwa weil unter dem Mountpunkt noch ein alter Stand liegt. Wurde dieser Lauf absichtlich gelöscht, gleicht RAVEN das Konto erst nach dem nächsten erfolgreichen Backup wieder ab.
 - Das Home ist ein symbolischer Link; ihm folgt rsync nicht. Für eine andere Platte deshalb einen Mount verwenden.
 
-Die Abschlussmeldung des Laufs nennt diese Konten unter „nicht abgeglichen“, das Protokoll den Grund. Erst wenn der Server aus dem Portal entfernt ist und sein Home fehlt, kann der nächste Lauf auch seine Kopie löschen; mit Schutzregel für die Laufordner oder ohne `--delete` bleibt sie liegen.
+Die Abschlussmeldung nennt diese Konten unter „nicht abgeglichen“, das Protokoll den Grund.
 
-Eine laufende Rücksicherung erkennt RAVEN nicht: rsync legt den Erfolgsmarker eines Laufs an, bevor dessen Daten zurück sind. **Vor einer Rücksicherung vom Spiegel und nach einem Neuaufbau des Zielservers deshalb alle Spiegel pausieren**, bis die Homes vollständig und die Server wieder angelegt sind.
+**Was übrig bleibt:** Entfernt man eine Kopie aus der Policy, bekommt ein Server eine andere Policy oder wird er aus dem Portal entfernt, bleiben seine Stände am Ziel liegen. Die Seite des Speicherziels zeigt sie mit dem Hinweis „wird nicht mehr kopiert“; nur dort lassen sie sich löschen.
 
-Schlägt ein Lauf fehl oder wird er durch einen Portal-Neustart unterbrochen, versucht RAVEN es nach 12 Stunden erneut, statt bis zum nächsten regulären Termin zu warten. Der Checker meldet einen solchen Lauf wie ein überfälliges Backup, siehe [Benachrichtigungen](#benachrichtigungen).
+Eine laufende Rücksicherung erkennt RAVEN nicht: rsync legt den Erfolgsmarker eines Laufs an, bevor dessen Daten zurück sind. **Vor einer Rücksicherung von einem Speicherziel und nach einem Neuaufbau des RAVEN-Servers deshalb alle Ziele anhalten**, bis die Homes vollständig und die Server wieder angelegt sind.
 
-Bei dieser Strategie setzt RAVEN den Zeitpunkt der Löschung selbst. Aus den rsync-Optionen entfallen dafür `--delete*` und `--inplace`. Schutzregeln für Laufordner und die Aufbewahrung wirken hier nicht.
+Schlägt ein Auftrag fehl oder unterbricht ihn ein Portal-Neustart, versucht RAVEN es nach 12 Stunden erneut, statt bis zum nächsten regulären Termin zu warten. Der Checker meldet ihn wie ein überfälliges Backup, siehe [Benachrichtigungen](#benachrichtigungen).
 
-Repliziert werden ausschließlich die Zielkonten des Backupsystems, also die Ordner unterhalb des Home-Roots, die mit dem konfigurierten Benutzerpräfix beginnen. Alles andere im Home-Root – Freigaben, Handablagen, fremde Benutzerordner – bleibt außen vor. Hat ein früherer Lauf solche Ordner bereits kopiert, bleiben sie auf dem Spiegel unverändert liegen und werden im Laufprotokoll benannt; RAVEN löscht auf einem fremden Server nichts von sich aus.
+Ein Ziel, das nur alle paar Wochen eine Kopie bekommt, verzögert auch Schaden: Wird der Bestand auf dem RAVEN-Server verschlüsselt oder gelöscht, liegt dort bis zur nächsten Kopie der alte Stand.
 
-Der private SSH-Schlüssel des Speicherziels liegt mit dem Portal-Master-Secret verschlüsselt in SQLite, wird nach dem Speichern nie wieder angezeigt und existiert während eines Laufs nur als root-only Datei unterhalb von `/run`, die danach wieder verschwindet.
+Der private SSH-Schlüssel liegt mit dem Portal-Master-Secret verschlüsselt in SQLite, wird nach dem Speichern nie wieder angezeigt und existiert während eines Auftrags nur als root-only Datei unterhalb von `/run`, die danach wieder verschwindet. Der **Hostschlüssel** muss auf der Seite des Speicherziels gepinnt sein; der Knopf holt ihn per `ssh-keyscan` und zeigt den Fingerabdruck an. Übertragen wird nur mit `StrictHostKeyChecking=yes` gegen genau diesen Eintrag, und eine geänderte Adresse verwirft ihn wieder.
 
-Vor dem ersten Lauf muss der **Hostschlüssel** auf der Seite des Speicherziels gepinnt werden; der Knopf holt ihn per `ssh-keyscan` und zeigt den Fingerabdruck an. Repliziert wird ausschließlich mit `StrictHostKeyChecking=yes` gegen genau diesen Eintrag, und eine geänderte Adresse verwirft ihn wieder. Ohne Schlüssel oder Hostschlüssel läuft kein Spiegel an; bei einem, der schon gelaufen ist, gilt das als Fehler, den der Checker meldet.
-
-Jedes Ziel hat sein eigenes **Intervall**, seine eigenen **rsync-Optionen** und seine eigene **Aufbewahrung**. So entstehen unterschiedlich lange Historien nebeneinander – etwa ein Spiegel über acht und ein zweiter über dreißig Tage:
-
-| Einstellung | Bedeutung |
-| --- | --- |
-| Intervall | Stunden zwischen zwei Replikationsläufen dieses Ziels |
-| rsync-Optionen | Übertragungsverhalten, z. B. `-a --delete --stats` oder `-avz --bwlimit=50M` |
-| Aufbewahrung | Nur beim gesamten Bestand: Tage, nach denen Laufordner auf dem Spiegel entfernt werden; `0` entfernt nichts |
-
-Die rsync-Optionen sind operatorseitig, laufen aber gegen eine Freigabeliste: erlaubt sind Optionen, die beschreiben *was* übertragen wird, niemals solche, die bestimmen *wie* die Gegenseite erreicht wird. `-e`, `--rsh`, `--rsync-path`, `--files-from` und Verwandte werden abgelehnt, weil sie fremde Programme starten könnten; Quelle, Ziel und SSH-Transport setzt RAVEN selbst.
-
-Ein Lauf darf bis zu 24 Stunden dauern, weil ein Spiegel nach langem Intervall alle seither entstandenen Laufordner nachholen muss. Meldet das Ziel weniger als 1 GiB freien Speicher, startet die Replikation gar nicht erst und der Lauf nennt den vollen Zielspeicher als Ursache.
-
-Die Aufbewahrung greift ausschließlich auf Verzeichnisse, die exakt wie ein Backup-Lauf eines Zielkontos aussehen (`<ziel>/backup_*/<lauf-id>`). Alles andere auf dem Spiegel bleibt unberührt, auch `current`-Spiegel und fremde Verzeichnisse.
-
-### Drei Betriebsmuster für den gesamten Bestand
-
-Wie weit die Historie eines Spiegels reicht, ergibt sich aus dem Zusammenspiel von rsync-Optionen und Intervall. Der Zielserver selbst rotiert vollständige datierte Stände nach der Retention der jeweils zugewiesenen Policy.
-
-| Muster | Einstellung | Ergebnis |
-| --- | --- | --- |
-| Zweite Kopie | `-a --delete --stats`, kurzes Intervall | Ausfallsicherheit; die Historie entspricht der des Zielservers |
-| Zeitversetzte Kopie | `-a --delete --stats`, langes Intervall | eingefrorener Stand des letzten Laufs; Größe begrenzt sich selbst |
-| Durchgehende Historie | `-a --delete --stats --filter='P backup_*/[0-9]*'` plus Aufbewahrung | lückenlose Historie über die eingestellten Tage |
-
-**Zeitversetzt:** Läuft ein Spiegel nur alle 30 Tage, hält er bis zum nächsten Lauf den Bestand von damals – kurz vor dem nächsten Lauf also Stände, die auf dem Zielserver seit über drei Wochen rotiert sind. Das kostet nichts an Platz und verzögert außerdem Schaden: Wird der Bestand auf dem Zielserver verschlüsselt oder gelöscht, bleibt bis zum nächsten Lauf Zeit, das zu bemerken. Der Preis ist eine Lücke: Zwischen dem eingefrorenen Stand und dem aktuellen Fenster des Zielservers liegt ein Zeitraum, aus dem nirgends mehr etwas wiederherstellbar ist, und beim nächsten Lauf verschwinden die alten Stände auf einen Schlag.
-
-**Durchgehend:** Die Schutzregel `P backup_*/[0-9]*` nimmt die Laufordner von der Löschung aus. Der Zielserver rotiert weiter, auf dem Spiegel bleiben die älteren Stände liegen, und `current`-Spiegel folgen der Quelle trotzdem exakt, weil sie nicht geschützt sind. Begrenzt wird der Spiegel dann durch seine eigene **Aufbewahrung**; ohne gesetzte Aufbewahrung wüchse er unbegrenzt. Dieses Muster ist das einzige, das jeden Tag innerhalb des Fensters abdeckt.
-
-Filterregeln sind auf die auswertenden Typen begrenzt (`P`/`protect`, `+`/`include`, `-`/`exclude`, `H`, `S`, `R`); `merge` und `dir-merge` sind ausgeschlossen, weil sie eine Regeldatei von der Platte lesen würden.
-
-Ein eigener Portal-Worker führt immer nur eine Replikation gleichzeitig aus. Zu Beginn jedes Laufs wird der freie Speicher des Ziels über `df` ermittelt und in der Oberfläche ausgewiesen. Status, Dauer, übertragenes Volumen und die vollständige rsync-Ausgabe stehen je Lauf zur Verfügung, ein Lauf lässt sich jederzeit manuell auslösen, und die Ergebnisse erscheinen zusätzlich im Aktivitätsfeed der Übersicht. rsync-Status 24 gilt als Erfolg: er bedeutet nur, dass während des Laufs eine Datei verschwunden ist, was auf einem aktiven Backupbestand regelmäßig vorkommt.
-
-Wird ein Ziel im Portal entfernt, verschwinden Zugangsdaten, Zeitplan und Historie – die bereits replizierten Daten auf dem Spiegel bleiben liegen.
+Es läuft immer nur ein Auftrag gleichzeitig, höchstens 24 Stunden lang. Meldet das Ziel weniger als 1 GiB freien Speicher, startet er nicht. Status, Dauer, Volumen und die vollständige rsync-Ausgabe stehen auf der Seite des Speicherziels, dort lässt er sich mit **Jetzt kopieren** auch sofort auslösen. rsync-Status 24 gilt als Erfolg: Er bedeutet nur, dass während des Laufs eine Datei verschwunden ist, was auf einem aktiven Backupbestand regelmäßig vorkommt.
 
 ## Snapshots
 
@@ -572,7 +546,7 @@ Damit ein hängender Transfer die Laufsperre nicht festhält, bricht der Agent j
 
 Ein Server bleibt in der Übersicht, solange sein Linux-Zielkonto besteht – der Bestandsimport beim Portalstart würde einen gelöschten Eintrag ohnehin wieder anlegen. Wurde das Konto auf dem Zielserver entfernt, meldet die Übersicht **Systemkonto fehlt** und zählt den Eintrag unter **Fehler**; auch der Checker meldet den Server als Fehler. Über **Entfernen** in der Zeile oder die Einstellungen des Servers lässt er sich dann dauerhaft löschen; entfernt werden Eintrag, Aufträge, Ereignisse, Laufprotokolle und Deployment-Tokens.
 
-Das Home-Verzeichnis rührt RAVEN dabei nicht an. Sind dort noch Sicherungen abgelegt, weist das Portal darauf hin und die Daten bleiben liegen, bis sie bewusst entfernt werden; auch das tägliche Cleanup lässt sie in Ruhe. Der Checker meldet ein solches Home weiter als Fehler, bis das Konto in `backup-check.toml` unter `[monitor].ignore` steht oder die Daten entfernt sind. Mit dem Home verschwindet je nach Strategie beim nächsten Spiegellauf auch die Kopie auf den Spiegelservern.
+Das Home-Verzeichnis rührt RAVEN dabei nicht an. Sind dort noch Sicherungen abgelegt, weist das Portal darauf hin und die Daten bleiben liegen, bis sie bewusst entfernt werden; auch das tägliche Cleanup lässt sie in Ruhe. Der Checker meldet ein solches Home weiter als Fehler, bis das Konto in `backup-check.toml` unter `[monitor].ignore` steht oder die Daten entfernt sind. Kopien auf Speicherzielen bleiben ebenfalls liegen und lassen sich auf der Seite des Ziels löschen.
 
 ## Benachrichtigungen
 
@@ -596,7 +570,7 @@ Der zentrale Checker richtet sich nach den Einstellungen unter **Checker**:
 | Erinnerungsabstand | Abstand, in dem ein weiterhin bestehendes Problem erneut gemeldet wird | 24 Stunden |
 | Unveränderter Inhalt | Wertet zwei Läufe mit identischer Prüfsumme als Problem | aus |
 
-Auch die Spiegelserver sind Teil dieser Prüfung, und zwar als eigene Einträge `MIRROR_<Name>`. Jeder aktive Spiegel gilt als Problem, wenn sein letzter Lauf fehlgeschlagen oder unterbrochen ist oder wenn der letzte Erfolg länger als das doppelte Intervall plus einen Tag zurückliegt.
+Auch die Kopien der Server sind Teil dieser Prüfung, je Speicherziel als eigener Eintrag `COPY_<Name>`. Er gilt als Problem, wenn der letzte Auftrag fehlschlug oder unterbrochen wurde, wenn der letzte Erfolg länger als das doppelte Intervall plus einen Tag zurückliegt oder wenn am Ziel ein Stand fehlt, der dort sein sollte. Angehaltene Ziele werden nicht gemeldet.
 
 Ein Force-Report versendet die Ergebnismail unabhängig von diesen Schaltern, ein Dry-Run versendet nie. Das Portal übergibt die Werte bei jedem Lauf; die Angaben in `backup-check.toml` greifen nur beim direkten Aufruf des Skripts.
 
@@ -610,7 +584,7 @@ Vorhandene Sicherungen werden nach folgendem Schema abgelegt:
 - `/etc/backup-portal/backup-check.toml.bak.<UTC-Zeitstempel>`
 - `/var/lib/backup-portal/portal.db.bak.<UTC-Zeitstempel>`
 
-Eine laufende Installation lässt sich auch ohne `install.sh` aktualisieren. `deploy/deploy.sh` überträgt den committeten und gepushten Stand, sichert vorher Programmdateien und Datenbank, startet den Dienst neu und setzt den vorherigen Stand zurück, falls `/readyz` nicht antwortet. Läuft gerade ein Backup, Spiegel, Checker oder Cleanup, bricht das Skript ab. Von beiden Sicherungen bleiben die letzten fünf erhalten. Jedes Deployment schreibt eine `build.json` neben die Programmdateien: Version aus der Datei `VERSION` (von Hand erhöhen), Buildnummer als Anzahl der Commits auf `master` und den Commit-Hash. Das Portal zeigt sie dezent auf der Anmeldeseite und in der Seitenleiste unter dem Benutzernamen; `/readyz` meldet sie ebenfalls.
+Eine laufende Installation lässt sich auch ohne `install.sh` aktualisieren. `deploy/deploy.sh` überträgt den committeten und gepushten Stand, sichert vorher Programmdateien und Datenbank, startet den Dienst neu und setzt den vorherigen Stand zurück, falls `/readyz` nicht antwortet. Läuft gerade ein Backup, eine Kopie, der Checker oder ein Cleanup, bricht das Skript ab. Von beiden Sicherungen bleiben die letzten fünf erhalten. Jedes Deployment schreibt eine `build.json` neben die Programmdateien: Version aus der Datei `VERSION` (von Hand erhöhen), Buildnummer als Anzahl der Commits auf `master` und den Commit-Hash. Das Portal zeigt sie dezent auf der Anmeldeseite und in der Seitenleiste unter dem Benutzernamen; `/readyz` meldet sie ebenfalls.
 
 ```bash
 RAVEN_SSH_TARGET=root@backup.example.com RAVEN_SSH_KEY=~/.ssh/raven deploy/deploy.sh

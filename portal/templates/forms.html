@@ -45,22 +45,3 @@
   {{ option('mail_on_skipped', 'Bei abgelehntem Backup', policy.mail_on_skipped, 'Das Intervall war noch nicht abgelaufen') }}
 </div></div>
 {%- endmacro %}
-
-{% macro mirror_fields(target, choices, strategies, max_days, presets=none) -%}
-<div class="setting"><div><h2>Ziel</h2><p class="muted">Adresse, Schlüssel, Hostschlüssel und Kontingent gehören zum Speicherziel und werden dort gepflegt.</p></div><div class="setting-body">
-  <label>Name<input name="name" value="{{ target.name }}" minlength="3" maxlength="60" required placeholder="Zweite Kopie"></label>
-  <label>Speicherziel<small>Braucht SSH-Zugang mit Schlüssel und einen absoluten Zielordner</small><select name="storage_target_id" required>{% for item in choices %}<option value="{{ item.id }}"{% if item.id == target.storage_target_id %} selected{% endif %}>{{ item.name }}</option>{% endfor %}</select></label>
-</div></div>
-<div class="setting"><div><h2>Was gespiegelt wird</h2><p class="muted"><strong>Neuester Stand je Host</strong> hält nur den letzten vollständigen Lauf. Nur geänderte Dateien werden übertragen, der alte Stand wird erst danach gelöscht.</p><p class="muted"><strong>Gesamter Bestand</strong> spiegelt alles und kann eine eigene Historie aufbauen.</p></div><div class="setting-body">
-  <label>Strategie<select name="strategy">{% for key, label in strategies.items() %}<option value="{{ key }}"{% if key == target.strategy %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
-  <label>rsync-Optionen<small>Nur Übertragungsoptionen wie --bwlimit= oder --exclude=; Quelle, Ziel und Transport setzt RAVEN</small><input name="rsync_options" value="{{ target.rsync_options }}" maxlength="500" required{% if presets %} list="rsync-presets"{% endif %}>{% if presets %}<datalist id="rsync-presets"><option value="{{ presets[0] }}">Exakte Kopie</option><option value="{{ presets[1] }}">Längere Historie</option></datalist>{% endif %}</label>
-  <details class="more"><summary>Drei Betriebsmuster für den gesamten Bestand</summary><ul class="plain-list"><li><strong>Zweite Kopie:</strong> <code>-a --delete --stats</code> mit kurzem Intervall. Die Historie entspricht der des Zielservers.</li><li><strong>Zeitversetzt:</strong> dieselben Optionen mit langem Intervall. Hält Stände, die der Zielserver längst rotiert hat, und verzögert Schaden um bis zu ein Intervall. Beim nächsten Lauf verschwinden die alten Stände.</li><li><strong>Durchgehend:</strong> zusätzlich <code>--filter='P backup_*/[0-9]*'</code> und eine Aufbewahrung. Laufordner bleiben trotz <code>--delete</code> erhalten, <code>current</code> folgt exakt.</li></ul></details>
-</div></div>
-<div class="setting"><div><h2>Zeitplan und Aufbewahrung</h2><p class="muted">Die Aufbewahrung wirkt nur beim gesamten Bestand.</p></div><div class="setting-body">
-  <div class="form-grid">
-    <label>Intervall<small>Höchstens {{ max_days }} Tage</small><span class="interval-input"><input type="number" name="interval_value" min="1" max="{{ max_days * 24 }}" value="{{ target.interval_value }}" required aria-label="Anzahl"><select name="interval_unit" aria-label="Einheit"><option value="hours"{% if target.interval_unit == 'hours' %} selected{% endif %}>Stunden</option><option value="days"{% if target.interval_unit == 'days' %} selected{% endif %}>Tage</option></select></span></label>
-    <label>Aufbewahrung in Tagen<small>0 lässt alles liegen</small><input type="number" name="retention_days" min="0" max="3650" value="{{ target.retention_days }}" required></label>
-  </div>
-  <div class="options">{{ option('enabled', 'Automatisch replizieren', target.enabled) }}</div>
-</div></div>
-{%- endmacro %}

@@ -26,7 +26,7 @@
 <details class="panel disclosure"{% if not policies %} open{% endif %}>
   <summary>Policy anlegen</summary>
   <form method="post" action="/applications/policies"><input type="hidden" name="csrf_token" value="{{ csrf }}">
-    {{ policy_fields(blank, interval_choices, targets) }}
+    {{ policy_fields(blank, interval_choices) }}
     <div class="setting-actions"><button class="primary">Policy anlegen</button></div>
   </form>
 </details>{% endif %}

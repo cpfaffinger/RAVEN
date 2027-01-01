@@ -41,8 +41,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 
 PORTAL_DIR = Path(__file__).resolve().parents[1] / "portal"
-WORKER_THREADS = {"backup-scheduler", "checker-worker", "mirror-worker", "snapshot-worker", "storage-worker", "application-worker"}
-WORKER_LOOPS = ("scheduler_loop", "checker_loop", "mirror_loop", "snapshot_loop", "storage_loop", "application_loop")
+WORKER_THREADS = {"backup-scheduler", "checker-worker", "copy-worker", "snapshot-worker", "storage-worker", "application-worker"}
+WORKER_LOOPS = ("scheduler_loop", "checker_loop", "snapshot_loop", "storage_loop", "application_loop")
 AGENT_SCRIPT = b"#!/usr/bin/env python3\nprint('agent')\n"
 
 _ROOT = tempfile.TemporaryDirectory(prefix="raven-portal-tests-")
@@ -155,7 +155,8 @@ import routes_auth as portal_routes_auth  # noqa: E402
 import routes_settings as portal_routes_settings  # noqa: E402
 import routes_checker as portal_routes_checker  # noqa: E402
 import routes_dashboard as portal_routes_dashboard  # noqa: E402
-import routes_mirrors as portal_routes_mirrors  # noqa: E402
+import copies as portal_copies  # noqa: E402
+import routes_copies as portal_routes_copies  # noqa: E402
 import routes_snapshots as portal_routes_snapshots  # noqa: E402
 import routes_explorer as portal_routes_explorer  # noqa: E402
 import archive_index as portal_archive_index  # noqa: E402
@@ -171,7 +172,7 @@ import routes_api as portal_routes_api  # noqa: E402
 PORTAL_MODULES = (
     portal_app, portal_core, portal_auth, portal_rendering, portal_workers, portal_system_status,
     portal_routes_auth, portal_routes_settings, portal_routes_checker, portal_routes_dashboard,
-    portal_routes_mirrors, portal_routes_snapshots, portal_routes_explorer, portal_routes_policies, portal_routes_clients,
+    portal_copies, portal_routes_copies, portal_routes_snapshots, portal_routes_explorer, portal_routes_policies, portal_routes_clients,
     portal_routes_agent_api, portal_applications, portal_inventory, portal_routes_applications, portal_routes_storage,
     portal_routes_api,
 )
@@ -245,11 +246,12 @@ class PortalTestCase(unittest.TestCase):
         self.provisioned = self.patch(
             portal_routes_clients, "provision_system_user", side_effect=lambda _username, home: home.mkdir()
         )
-        self.discard_credentials = self.patch(portal_app, "discard_stale_mirror_credentials")
+        self.discard_credentials = self.patch(portal_copies, "discard_stale_credentials")
+        self.patch(portal_copies, "copy_loop")
         # The folder of an application goes to the account of its server; here that is who runs the tests.
         self.patch(portal_applications, "account_ids", return_value=(os.getuid(), os.getgid()))
         self.patch(portal_workers, "write_run_payload", side_effect=self.scratch_payload)
-        self.patch(portal_workers, "mirror_credentials", side_effect=self.scratch_credentials)
+        self.patch(portal_copies, "credentials", side_effect=self.scratch_credentials)
         self.patch(portal_routes_settings, "systemd_active", return_value=False)
         self.patch(portal_app, "systemd_unit_details", side_effect=lambda unit: {
             "name": unit, "kind": "systemd", "status": "unknown", "result": "Nicht verfügbar",
@@ -271,12 +273,11 @@ class PortalTestCase(unittest.TestCase):
         path.write_text(json.dumps(payload), encoding="utf-8")
         return path
 
-    def scratch_credentials(self, target: Any, purpose: str = "") -> tuple[Path, Path]:
-        suffix = f"-{purpose}" if purpose else ""
-        key = self.scratch / f"key-{int(target['id'])}{suffix}"
-        known_hosts = self.scratch / f"known-hosts-{int(target['id'])}{suffix}"
+    def scratch_credentials(self, target: Any) -> tuple[Path, Path]:
+        key = self.scratch / f"key-{int(target['id'])}"
+        known_hosts = self.scratch / f"known-hosts-{int(target['id'])}"
         key.write_text("private key\n", encoding="utf-8")
-        known_hosts.write_text(str(target["host_key"]) + "\n", encoding="utf-8")
+        known_hosts.write_text(str(target["pin"]) + "\n", encoding="utf-8")
         return key, known_hosts
 
     # Database access
@@ -380,25 +381,12 @@ class PortalTestCase(unittest.TestCase):
             "created_at": portal_core.now_iso(), "updated_at": portal_core.now_iso(), **columns,
         })
 
-    def add_mirror_target(self, name: str = "box1", *, values: dict[str, str] | None = None, **columns: Any) -> int:
-        """Add a mirror with a storage target of its own; what describes the place goes to the target."""
-        place = {
-            column: columns.pop(column) for column in (*portal_workers.STORAGE_STATE_COLUMNS, "pin") if column in columns
-        }
-        return self.insert("mirror_targets", **{
-            "name": name, "storage_target_id": self.add_storage_target(name, values=values, **place),
-            "host": "", "username": "", "remote_path": "", "strategy": "latest", "interval_hours": 216,
-            "created_at": portal_core.now_iso(), "updated_at": portal_core.now_iso(), **columns,
-        })
+    def add_server_copy(self, target_id: int, policy_id: int | None = None, **columns: Any) -> int:
+        """Let the servers of a policy, the default one if none is named, be copied to a target."""
+        return self.insert("backup_policy_copies", **{
+            "policy_id": policy_id or self.default_policy_id(), "target_id": target_id, **columns})
 
-    def mirror_target(self, mirror_id: int) -> dict[str, Any] | None:
-        """Return a mirror the way the worker sees it."""
-        with closing(portal_core.db()) as connection:
-            return portal_workers.load_mirror(connection, mirror_id)
-
-    def add_mirror_run(self, target_id: int, status: str, **columns: Any) -> int:
-        values: dict[str, Any] = {
-            "target_id": target_id, "mode": "scheduled", "status": status, "requested_at": portal_core.now_iso(),
-        }
-        values.update(columns)
-        return self.insert("mirror_runs", **values)
+    def add_storage_job(self, target_id: int, status: str = "queued", copies: tuple[int, ...] = (), **columns: Any) -> int:
+        return self.insert("storage_jobs", **{
+            "target_id": target_id, "copy_ids": json.dumps(copies), "mode": "scheduled", "status": status,
+            "requested_at": portal_core.now_iso(), **columns})

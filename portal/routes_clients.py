@@ -133,13 +133,21 @@ def client_create(
     return RedirectResponse(f"/clients/{client_id}", status_code=303)
 
 
+def places_of(connection: sqlite3.Connection, username: str) -> list[str]:
+    """Name the storage targets that hold backups of a server."""
+    return [str(row["name"]) for row in connection.execute(
+        "SELECT DISTINCT t.name FROM backups b JOIN storage_targets t ON t.id=b.target_id "
+        "WHERE b.kind='server' AND b.slug=? AND b.state='stored' ORDER BY t.name", (username,)
+    ).fetchall()]
+
+
 @router.get("/clients/{client_id}", response_class=HTMLResponse)
 def client_detail(request: Request, client_id: int):
     require_user(request)
     with db() as connection:
         client = connection.execute("SELECT * FROM clients WHERE id=?", (client_id,)).fetchone()
         events = connection.execute("SELECT * FROM status_events WHERE client_id=? ORDER BY id DESC LIMIT 20", (client_id,)).fetchall()
-        mirrors_exist = connection.execute("SELECT 1 FROM mirror_targets LIMIT 1").fetchone() is not None
+        copied_to = places_of(connection, str(client["username"])) if client else []
         active_deployment = connection.execute(
             "SELECT expires_at,rotate_ssh_key FROM deployment_tokens WHERE client_id=? AND used_at IS NULL "
             "AND expires_at>=? AND token_ciphertext IS NOT NULL ORDER BY created_at DESC LIMIT 1",
@@ -224,7 +232,7 @@ def client_detail(request: Request, client_id: int):
             "schedule": schedule_state,
             "account_exists": system_account_exists(client["username"]),
             "home_exists": Path(client["home_path"]).is_dir(),
-            "mirrors_exist": mirrors_exist,
+            "copied_to": copied_to,
             "message": request.query_params.get("message", ""),
         },
     )
@@ -377,7 +385,7 @@ def client_delete(request: Request, client_id: int, csrf_token: str = Form(...))
                 "aus dem Portal geloescht werden",
             )
         connection.execute("DELETE FROM clients WHERE id=?", (client_id,))
-        mirrors_exist = connection.execute("SELECT 1 FROM mirror_targets LIMIT 1").fetchone() is not None
+        copied_to = places_of(connection, username)
     home_left = Path(str(client["home_path"])).is_dir()
     audit(
         request, "client.delete", str(client["slug"]),
@@ -386,8 +394,8 @@ def client_delete(request: Request, client_id: int, csrf_token: str = Form(...))
     message = f"Server {client['slug']} wurde aus dem Portal entfernt"
     if home_left:
         message += f"; {client['home_path']} enthält weiterhin Daten und bleibt unverändert"
-    elif mirrors_exist:
-        message += "; je nach Strategie kann der nächste Spiegellauf auch die Kopie auf den Spiegelservern löschen"
+    if copied_to:
+        message += f"; die Kopien auf {', '.join(copied_to)} bleiben und lassen sich dort löschen"
     return RedirectResponse(f"/?message={quote(message)}", status_code=303)
 
 

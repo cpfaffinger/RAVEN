@@ -46,11 +46,11 @@
 <section class="panel">
   <div class="panel-head">
     <h2>Aktivität</h2>
-    <nav class="tabs" aria-label="Aktivität filtern">{% for key, label in [('all', 'Alle'), ('backup', 'Backups'), ('application', 'Applikationen'), ('checker', 'Checker'), ('mirror', 'Spiegel'), ('snapshot', 'Snapshots'), ('admin', 'Verwaltung')] %}<a{% if activity == key %} class="active" aria-current="true"{% endif %} href="/?show={{ show }}&amp;sort={{ sort }}&amp;direction={{ direction }}&amp;activity={{ key }}#aktivitaet">{{ label }}</a>{% endfor %}</nav>
+    <nav class="tabs" aria-label="Aktivität filtern">{% for key, label in [('all', 'Alle'), ('backup', 'Backups'), ('application', 'Applikationen'), ('checker', 'Checker'), ('copy', 'Kopien'), ('snapshot', 'Snapshots'), ('admin', 'Verwaltung')] %}<a{% if activity == key %} class="active" aria-current="true"{% endif %} href="/?show={{ show }}&amp;sort={{ sort }}&amp;direction={{ direction }}&amp;activity={{ key }}#aktivitaet">{{ label }}</a>{% endfor %}</nav>
   </div>
   <ol class="activity-feed" id="aktivitaet">{% for entry in activity_entries %}<li class="activity-{{ entry.status }}">
     <time datetime="{{ entry.at }}">{{ entry.when }}</time>
-    <span class="activity-kind">{{ {'backup': 'Backup', 'application': 'Applikation', 'checker': 'Checker', 'mirror': 'Spiegel', 'snapshot': 'Snapshot', 'admin': 'Verwaltung'}[entry.kind] }}</span>
+    <span class="activity-kind">{{ {'backup': 'Backup', 'application': 'Applikation', 'checker': 'Checker', 'copy': 'Kopie', 'snapshot': 'Snapshot', 'admin': 'Verwaltung'}[entry.kind] }}</span>
     <span class="activity-text"><span class="status {{ {'success': 'success', 'failure': 'failure', 'running': 'running', 'skipped': 'stale', 'warning': 'stale'}.get(entry.status, '') }}"></span><strong>{{ entry.title }}</strong>{% if entry.link %} <a href="{{ entry.link }}">{{ entry.subject }}</a>{% else %} <span>{{ entry.subject }}</span>{% endif %}{% if entry.detail %}<small>{{ entry.detail }}</small>{% endif %}</span>
   </li>{% else %}<li class="empty">Noch keine Ereignisse aufgezeichnet.</li>{% endfor %}</ol>
 </section>

@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from portal_harness import (  # noqa: E402
-    PortalTestCase, hours_ago, portal_applications as applications, portal_core as core,
+    PortalTestCase, hours_ago, hours_ahead, portal_applications as applications, portal_core as core,
     portal_inventory as inventory, portal_workers as workers,
 )
 
@@ -533,7 +533,7 @@ class PageTests(ApplicationTestCase):
 
 class RetentionTests(ApplicationTestCase):
     def places(self):
-        return {(row["run_id"], row["target_id"]): row["state"] for row in self.rows("SELECT * FROM application_backups")}
+        return {(row["run_id"], row["target_id"]): row["state"] for row in self.rows("SELECT * FROM backups")}
 
     def test_only_what_is_old_and_beyond_the_minimum_goes(self):
         names = [run_id(days) for days in (1, 2, 3, 8, 9, 40)]
@@ -557,7 +557,7 @@ class RetentionTests(ApplicationTestCase):
         folder = self.store(RUN, complete=False)
         inventory.housekeeping()
         self.assertEqual(self.places(), {(RUN, None): "incomplete"})
-        self.execute("UPDATE application_backups SET first_seen_at=?", hours_ago(49))
+        self.execute("UPDATE backups SET first_seen_at=?", hours_ago(49))
         run = self.order("running")
         inventory.housekeeping()
         self.assertTrue(folder.is_dir())
@@ -568,7 +568,7 @@ class RetentionTests(ApplicationTestCase):
     def test_a_read_error_costs_no_backup(self):
         folders = [self.store(run_id(days), age_days=days) for days in (3, 4, 5, 6)]
         inventory.housekeeping()
-        self.execute("UPDATE application_backups SET first_seen_at=?", hours_ago(100))
+        self.execute("UPDATE backups SET first_seen_at=?", hours_ago(100))
         self.execute("UPDATE applications SET retention_days=1,minimum_backups_to_keep=3")
         with mock.patch.object(applications, "read_marker", side_effect=OSError(5, "EIO")):
             inventory.housekeeping()
@@ -603,7 +603,7 @@ class RetentionTests(ApplicationTestCase):
         folder = self.store(RUN)
         inventory.housekeeping()
         with mock.patch.object(inventory.shutil, "rmtree", side_effect=OSError("Strom weg")), self.assertRaises(OSError):
-            inventory.remove_backup(self.row("SELECT * FROM application_backups"))
+            inventory.remove_backup(self.row("SELECT * FROM backups"))
         self.assertTrue(folder.is_dir())
         self.assertFalse((folder / ".backup-ok").exists())
         inventory.index_local("shop")
@@ -642,7 +642,7 @@ class TargetTestCase(ApplicationTestCase):
         self.execute("UPDATE application_policies SET target_id=?", self.target)
 
     def rows_of(self, state=None):
-        return self.rows("SELECT * FROM application_backups WHERE ? IS NULL OR state=? ORDER BY run_id", state, state)
+        return self.rows("SELECT * FROM backups WHERE ? IS NULL OR state=? ORDER BY run_id", state, state)
 
 
 class StorageTargetTests(TargetTestCase):
@@ -697,7 +697,7 @@ class StorageTargetTests(TargetTestCase):
         inventory.housekeeping()
         self.assertEqual((self.remote / "app-backups" / "shop" / RUN / "database" / "data.sql.zst").stat().st_size, 100)
         self.assertTrue(forged.is_dir())
-        self.assertIn("bereits ein anderes", self.rows("SELECT * FROM application_backups WHERE target_id IS NULL")[0]["transfer_error"])
+        self.assertIn("bereits ein anderes", self.rows("SELECT * FROM backups WHERE target_id IS NULL")[0]["transfer_error"])
 
     def test_a_move_that_was_interrupted_after_the_copy_is_completed(self):
         folder = self.store(RUN)
@@ -742,7 +742,7 @@ class StorageTargetTests(TargetTestCase):
         with mock.patch.object(FolderAdapter, "list_files", lambda adapter, path="": {
                 name: size for name, size in listing(adapter, path).items() if name.isprintable()}):
             inventory.housekeeping()
-        failed = self.rows("SELECT * FROM application_backups WHERE slug='shop' AND target_id IS NULL")[0]
+        failed = self.rows("SELECT * FROM backups WHERE slug='shop' AND target_id IS NULL")[0]
         self.assertEqual(failed["transfer_status"], "failed")
         self.assertTrue((self.remote / "app-backups" / "other" / RUN / ".backup-ok").is_file())
 
@@ -836,7 +836,7 @@ class StorageTargetTests(TargetTestCase):
         self.store(RUN, root=self.remote / "app-backups")
         inventory.housekeeping()
         self.assertEqual(self.admin.submit(f"/storage/{self.target}/delete").status_code, 303)
-        self.assertEqual(self.count("application_backups"), 0)
+        self.assertEqual(self.count("backups"), 0)
         self.assertTrue((self.remote / "app-backups" / "shop" / RUN).is_dir())
 
     def test_the_form_follows_the_adapter(self):
@@ -855,7 +855,7 @@ class FormerLayoutTests(TargetTestCase):
         for name in self.names:
             self.store(name, root=self.remote)
             self.insert(
-                "application_backups", slug="shop", run_id=name, target_id=self.target, state="stored",
+                "backups", slug="shop", run_id=name, target_id=self.target, state="stored",
                 completed_at=hours_ago(3), size_bytes=self.size(self.remote / "shop" / name), file_count=2,
                 first_seen_at=hours_ago(3), seen_at=hours_ago(3))
         self.execute("UPDATE storage_targets SET app_layout=0")
@@ -878,7 +878,7 @@ class FormerLayoutTests(TargetTestCase):
 
     def test_an_interrupted_move_is_completed_and_nothing_else_happens_until_then(self):
         self.execute("UPDATE application_policies SET retention_days=1,minimum_backups_to_keep=1")
-        self.execute("UPDATE application_backups SET completed_at=?", hours_ago(90))
+        self.execute("UPDATE backups SET completed_at=?", hours_ago(90))
         move, moved = FolderAdapter.move_folder, []
 
         def once(adapter, source, destination):
@@ -896,6 +896,16 @@ class FormerLayoutTests(TargetTestCase):
         # Now the retention may do its work as well.
         self.assertEqual(self.found(), [f"app-backups/shop/{self.names[0]}/.backup-ok"])
 
+    def test_the_copies_of_servers_stay_where_they_are(self):
+        self.execute("UPDATE clients SET username='web'")
+        for account in ("backup_gone", "web"):
+            self.store(RUN, slug=account, root=self.remote)
+        inventory.housekeeping()
+        self.assertEqual(self.layout(), 1)
+        self.assertEqual(self.found(), sorted([
+            *(f"app-backups/shop/{name}/.backup-ok" for name in self.names),
+            f"backup_gone/{RUN}/.backup-ok", f"web/{RUN}/.backup-ok"]))
+
     def test_what_is_not_a_backup_stays_where_it_is(self):
         (self.remote / "shop" / "notiz.txt").write_text("x", encoding="utf-8")
         (self.remote / "backup_web" / RUN[:14]).mkdir(parents=True)
@@ -907,7 +917,7 @@ class FormerLayoutTests(TargetTestCase):
 
 
 class SharedTargetTests(ApplicationTestCase):
-    """A target a mirror fills as well, with very many files."""
+    """A target that holds copies of servers as well, with very many files."""
 
     def setUp(self):
         super().setUp()
@@ -920,9 +930,9 @@ class SharedTargetTests(ApplicationTestCase):
         self.adapter.transfer_method.return_value = "rsync"
         self.patch(inventory, "connect", return_value=self.adapter)
 
-    def mirrored(self, **columns):
-        self.insert("mirror_targets", name="Spiegel", storage_target_id=self.target, host="", username="",
-                    remote_path="", created_at=core.now_iso(), updated_at=core.now_iso(), **columns)
+    def copied(self, **columns):
+        self.read = self.patch(inventory.server_copies, "index_target", return_value=3)
+        self.add_server_copy(self.target, next_run_at=hours_ahead(5), **columns)
 
     def target_row(self):
         return self.row("SELECT * FROM storage_targets")
@@ -933,15 +943,31 @@ class SharedTargetTests(ApplicationTestCase):
         self.assertEqual([call.args for call in self.adapter.list_files.call_args_list], [("app-backups",)])
         self.assertEqual(self.target_row()["used_bytes"], 77)
 
-    def test_the_mirror_measures_it_already(self):
+    def test_the_copies_measure_it_already(self):
+        self.copied()
         self.execute("UPDATE application_policies SET target_id=?", self.target)
-        self.mirrored()
         for measured, calls in ((hours_ago(30), 0), (hours_ago(200), 1)):
             self.adapter.usage.reset_mock()
-            self.execute("UPDATE storage_targets SET used_bytes=5,used_checked_at=?,reindex_requested=1", measured)
+            self.execute("UPDATE storage_targets SET used_bytes=5,used_checked_at=?,last_index_at=NULL", measured)
             inventory.housekeeping()
             self.assertEqual(self.adapter.usage.call_count, calls)
             self.assertEqual(self.target_row()["used_bytes"], 77 if calls else 5)
+
+    def test_the_servers_at_a_target_are_read_with_it(self):
+        self.copied()
+        inventory.housekeeping()
+        self.assertEqual([call.args[0]["id"] for call in self.read.call_args_list], [self.target])
+        self.assertEqual(self.target_row()["last_index_message"], "3 vollständige Backups")
+
+    def test_servers_that_cannot_be_read_do_not_hold_up_the_applications(self):
+        self.copied()
+        self.read.side_effect = RuntimeError("keine Shell")
+        self.adapter.list_files.return_value = {"shop/20261231060000000/data": 5}
+        inventory.housekeeping()
+        row = self.target_row()
+        self.assertEqual((row["last_index_status"], row["used_bytes"]), ("error", 77))
+        self.assertIn("keine Shell", row["last_index_message"])
+        self.assertEqual(self.count("backups", "slug='shop'"), 1)
 
     def test_a_target_no_application_uses_is_read_on_request_only(self):
         inventory.housekeeping()
@@ -974,17 +1000,17 @@ class CopyTests(ApplicationTestCase):
         self.execute("UPDATE application_policies SET target_id=?", self.ids.get(main))
         self.execute("DELETE FROM application_policy_copies")
         for name in copies:
-            self.execute("INSERT INTO application_policy_copies VALUES(?,?)", self.policy, self.ids[name])
+            self.execute("INSERT INTO application_policy_copies(policy_id,target_id) VALUES(?,?)", self.policy, self.ids[name])
 
     def places(self, state="stored"):
         found = {}
-        for row in self.rows("SELECT b.run_id,t.name FROM application_backups b LEFT JOIN storage_targets t "
+        for row in self.rows("SELECT b.run_id,t.name FROM backups b LEFT JOIN storage_targets t "
                              "ON t.id=b.target_id WHERE state=? ORDER BY t.name", state):
             found.setdefault(row["run_id"], []).append(row["name"])
         return found
 
     def errors(self):
-        return [row["transfer_error"] for row in self.rows("SELECT * FROM application_backups WHERE transfer_error<>''")]
+        return [row["transfer_error"] for row in self.rows("SELECT * FROM backups WHERE transfer_error<>''")]
 
     def test_a_backup_goes_to_the_main_target_and_to_every_copy(self):
         self.configure()
@@ -1234,27 +1260,114 @@ class CopyTests(ApplicationTestCase):
         self.assertEqual(self.usage("Haupt")["reindex_requested"], 1)
         self.assertEqual(len(self.rows("SELECT * FROM storage_targets")), 3)
 
-    def test_the_policy_form_sets_the_copies(self):
-        page = self.admin.get(f"/applications/policies/{self.policy}?tab=settings").text
-        self.assertIn('name="copy_ids"', page)
-        fields = dict(name="Dreimal", schedule_mode="times", schedule_times="06:00", retention_days=7, minimum_backups_to_keep=3)
-        wanted = [str(self.ids["Haupt"]), str(self.ids["Zwei"])]
-        response = self.admin.submit(
-            f"/applications/policies/{self.policy}", target_id=str(self.ids["Haupt"]), copy_ids=wanted, **fields)
-        self.assertEqual(response.status_code, 303, response.text)
+    def test_the_storage_tab_sets_main_place_and_copies(self):
+        policy = f"/applications/policies/{self.policy}"
+        main, second, third = (str(self.ids[name]) for name in ("Haupt", "Zwei", "Drei"))
+        self.assertIn("hat keine Kopie", self.admin.get(f"{policy}?tab=storage").text)
+        self.assertEqual(self.admin.submit(f"{policy}/target", target_id=main).status_code, 303)
         # The main target is no copy of itself.
-        self.assertEqual([row["target_id"] for row in self.rows("SELECT * FROM application_policy_copies")], [self.ids["Zwei"]])
-        for path in (f"/applications/policies/{self.policy}", f"/applications/{self.app_id}", "/applications?tab=policies", "/applications"):
+        self.assertEqual(self.admin.submit(f"{policy}/copies", target_id=main).status_code, 409)
+        response = self.admin.submit(
+            f"{policy}/copies", target_id=second, every_value=2, every_unit="days", keep="days", keep_days=90, keep_minimum=5)
+        self.assertEqual(response.status_code, 303, response.text)
+        self.assertEqual(self.admin.submit(f"{policy}/copies", target_id=second).status_code, 409)
+        copy = self.row("SELECT * FROM application_policy_copies")
+        self.assertEqual(
+            (copy["target_id"], copy["every_hours"], copy["keep"], copy["keep_days"], copy["keep_minimum"]),
+            (self.ids["Zwei"], 48, "days", 90, 5))
+        page = self.admin.get(f"{policy}?tab=storage").text
+        self.assertIn("Alle 2 Tage, 90 Tage, mindestens 5 Stände", page)
+        self.assertNotIn("hat keine Kopie", page)
+        for path in (policy, f"/applications/{self.app_id}", "/applications?tab=policies", "/applications"):
             self.assertIn("Kopien auf Zwei", self.admin.get(path).text, path)
-        self.assertIn("Dreimal", self.admin.get(f"/storage/{self.ids['Zwei']}").text)
-        self.assertEqual(self.admin.submit(f"/storage/{self.ids['Zwei']}/delete").status_code, 409)
-        self.assertEqual(self.admin.submit(f"/applications/policies/{self.policy}", copy_ids=["999"], **fields).status_code, 404)
-        self.admin.submit(f"/applications/policies/{self.policy}", **fields)
-        self.assertEqual(self.rows("SELECT * FROM application_policy_copies"), [])
-        self.assertEqual(self.admin.submit(f"/storage/{self.ids['Zwei']}/delete").status_code, 303)
-        created = self.admin.submit("/applications/policies", copy_ids=[str(self.ids["Drei"])], **{**fields, "name": "Neu"})
-        self.assertEqual(created.status_code, 303, created.text)
-        self.assertEqual([row["target_id"] for row in self.rows("SELECT * FROM application_policy_copies")], [self.ids["Drei"]])
+        self.assertEqual(self.admin.submit(f"/storage/{second}/delete").status_code, 409)
+        # Saving the other settings leaves the storage alone.
+        fields = dict(name="Dreimal", schedule_mode="times", schedule_times="06:00", retention_days=7, minimum_backups_to_keep=3)
+        self.assertEqual(self.admin.submit(policy, **fields).status_code, 303)
+        self.assertEqual(self.row("SELECT target_id FROM application_policies")["target_id"], self.ids["Haupt"])
+        self.assertEqual(self.count("application_policy_copies"), 1)
+        # A copy that becomes the main place stops being one.
+        self.admin.submit(f"{policy}/target", target_id=second)
+        self.assertEqual(self.count("application_policy_copies"), 0)
+        self.admin.submit(f"{policy}/copies", target_id=third)
+        self.admin.submit(f"{policy}/copies/{third}/delete")
+        self.assertEqual(self.count("application_policy_copies"), 0)
+        self.assertEqual(self.admin.submit(f"/storage/{third}/delete").status_code, 303)
+
+    def test_a_copy_keeps_to_its_rhythm(self):
+        self.configure(copies=("Zwei",))
+        self.execute("UPDATE application_policy_copies SET every_hours=24")
+        first, second = run_id(2), run_id(1)
+        self.store(first, age_days=2)
+        inventory.housekeeping()
+        self.store(second)
+        inventory.housekeeping()
+        self.assertEqual(self.places(), {first: ["Haupt", "Zwei"], second: ["Haupt"]})
+        self.execute("UPDATE application_policy_copies SET every_hours=0")
+        inventory.housekeeping()
+        self.assertEqual(self.places()[second], ["Haupt", "Zwei"])
+
+    def test_a_copy_that_keeps_the_newest_only_drops_the_older(self):
+        self.configure()
+        self.execute("UPDATE application_policy_copies SET keep='latest' WHERE target_id=?", self.ids["Zwei"])
+        first, second = run_id(2), run_id(1)
+        for run, days in ((first, 2), (second, 1)):
+            self.store(run, age_days=days)
+            inventory.housekeeping()
+        inventory.housekeeping()
+        self.assertEqual(self.places(), {first: ["Drei", "Haupt"], second: ["Drei", "Haupt", "Zwei"]})
+
+    def test_a_former_main_place_keeps_what_lies_nowhere_else(self):
+        runs = [run_id(days) for days in (4, 3, 2)]
+        self.configure(copies=())
+        for run, days in zip(runs, (4, 3, 2)):
+            self.store(run, age_days=days)
+        inventory.housekeeping()
+        self.configure("Zwei", ("Haupt",))
+        self.execute("UPDATE application_policy_copies SET keep='latest'")
+        self.execute("UPDATE application_policies SET retention_days=90")
+        self.store(RUN)
+        inventory.housekeeping()
+        inventory.housekeeping()
+        self.assertEqual(self.places(), {**{run: ["Haupt"] for run in runs}, RUN: ["Haupt", "Zwei"]})
+        # Once the application would have dropped them, they go there as well.
+        self.execute("UPDATE application_policies SET retention_days=1,minimum_backups_to_keep=1")
+        inventory.housekeeping()
+        self.assertEqual(self.places(), {RUN: ["Haupt", "Zwei"]})
+
+    def test_what_failed_in_a_round_is_made_up_for_before_the_next(self):
+        runs = [run_id(days) for days in (3, 2, 1)]
+        self.configure(copies=())
+        for run, days in zip(runs, (3, 2, 1)):
+            self.store(run, age_days=days)
+        inventory.housekeeping()
+        self.configure(copies=("Zwei",))
+        self.execute("UPDATE application_policy_copies SET every_hours=168")
+        upload = FolderAdapter.upload_folder
+
+        def newest_only(adapter, source, path, exclude):
+            if not path.endswith(runs[-1]):
+                raise storage.StorageError("Leitung weg")
+            upload(adapter, source, path, exclude)
+
+        with mock.patch.object(FolderAdapter, "upload_folder", newest_only):
+            inventory.housekeeping()
+        self.assertEqual(self.places()[runs[0]], ["Haupt"])
+        self.store(RUN)
+        inventory.housekeeping()
+        self.assertEqual(self.places(), {**{run: ["Haupt", "Zwei"] for run in runs}, RUN: ["Haupt"]})
+        self.assertEqual(self.errors(), [])
+
+    def test_a_held_target_gets_and_loses_nothing(self):
+        self.configure(copies=("Zwei",))
+        self.execute("UPDATE storage_targets SET paused=1 WHERE name='Zwei'")
+        self.store(RUN)
+        inventory.housekeeping()
+        self.assertEqual(self.places(), {RUN: ["Haupt"]})
+        self.assertEqual(self.errors(), [])
+        self.execute("UPDATE storage_targets SET paused=0")
+        inventory.housekeeping()
+        self.assertEqual(self.places(), {RUN: ["Haupt", "Zwei"]})
 
 
 class RcloneAdapterTests(unittest.TestCase):

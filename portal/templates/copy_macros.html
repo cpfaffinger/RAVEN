@@ -1,0 +1,27 @@
+{# The storage of a policy: the same for servers and applications. #}
+
+{% macro copy_fields(copy) -%}
+<div class="form-grid">
+  <label>Rhythmus<small>„Nach jedem Backup“ braucht keine Zahl</small><span class="interval-input rhythm"><input type="number" name="every_value" min="1" max="720" value="{{ copy.every_value }}" required aria-label="Anzahl"><select name="every_unit" aria-label="Rhythmus">{% for key, label in [('backup', 'nach jedem Backup'), ('hours', 'Stunden'), ('days', 'Tage')] %}<option value="{{ key }}"{% if key == copy.every_unit %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></span></label>
+  <label>Was dort bleibt<small>Älteres geht erst, wenn das Neue da ist</small><select name="keep">{% for key, label in [('latest', 'nur der neueste Stand'), ('same', 'dasselbe wie am Hauptziel'), ('days', 'eigene Frist')] %}<option value="{{ key }}"{% if key == copy.keep %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+  <label>Eigene Frist in Tagen<small>Nur bei „eigene Frist“</small><input type="number" name="keep_days" min="1" max="3650" value="{{ copy.keep_days }}" required></label>
+  <label>Mindestens behaltene Stände<small>Nur bei „eigene Frist“</small><input type="number" name="keep_minimum" min="1" max="100" value="{{ copy.keep_minimum }}" required></label>
+</div>
+{%- endmacro %}
+
+{% macro copies_panel(base, copies, choices, csrf, admin, blank) -%}
+<section class="panel settings">
+{% for copy in copies %}<div class="setting"><div><h2>Kopie auf {% if admin %}<a href="/storage/{{ copy.target_id }}">{{ copy.target_name }}</a>{% else %}{{ copy.target_name }}{% endif %}</h2><p class="muted">{{ copy.rhythm }}, {{ copy.keeping }}</p>{% if copy.paused %}<p><span class="status stale">Ziel angehalten</span></p>{% elif copy.last_status %}<p><span class="status {{ copy.last_status }}">{{ copy.last_status|status_label }}</span> <small class="muted">{{ copy.last_run_at|stamp }}</small></p>{% if copy.last_status != 'success' %}<p class="muted">{{ copy.last_message }}</p>{% endif %}{% endif %}{% if copy.next_run_at and not copy.paused and copy.every_hours %}<p class="muted">Nächste Kopie {{ copy.next_run_at|stamp }}</p>{% endif %}</div>
+  <div class="setting-body">{% if admin %}<details class="more"><summary>Ändern</summary>
+    <form method="post" action="{{ base }}/{{ copy.target_id }}" class="setting-body"><input type="hidden" name="csrf_token" value="{{ csrf }}">{{ copy_fields(copy) }}<div class="actions"><button class="primary">Kopie speichern</button></div></form>
+    <form method="post" action="{{ base }}/{{ copy.target_id }}/delete" data-confirm="Nicht mehr auf „{{ copy.target_name }}“ kopieren? Was dort liegt, bleibt liegen."><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Kopie entfernen</button></form>
+  </details>{% endif %}</div></div>{% endfor %}
+{% if admin %}<div class="setting"><div><h2>Kopie hinzufügen</h2><p class="muted">Ziele kommen aus der Liste der <a href="/storage">Speicherziele</a>.</p></div><div class="setting-body">{% if choices %}<form method="post" action="{{ base }}" class="setting-body"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+  <label>Speicherziel<select name="target_id" required>{% for item in choices %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select></label>{{ copy_fields(blank) }}<div class="actions"><button class="primary">Kopie hinzufügen</button></div>
+</form>{% else %}<p class="muted">Kein weiteres Ziel verfügbar.</p>{% endif %}</div></div>{% endif %}
+</section>
+{%- endmacro %}
+
+{% macro single_place(copies, subject) -%}
+{% if not copies|rejectattr('paused')|list %}<div class="alert warning">Diese Policy hat keine Kopie. Fällt der Ort des Hauptziels aus, sind {{ subject }} verloren.</div>{% endif %}
+{%- endmacro %}

@@ -12,106 +12,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "portal"))
 import mirror  # noqa: E402
 
 
-class RsyncOptionTests(unittest.TestCase):
-    def test_accepts_the_common_transfer_flags(self):
-        self.assertEqual(
-            mirror.validated_rsync_options("-avz --delete --stats"),
-            ["-avz", "--delete", "--stats"],
-        )
-        self.assertEqual(
-            mirror.validated_rsync_options("--archive --bwlimit=50M --exclude=current/"),
-            ["--archive", "--bwlimit=50M", "--exclude=current/"],
-        )
-
-    def test_rejects_options_that_run_commands(self):
-        for raw in (
-            "-a -e 'ssh -o ProxyCommand=curl evil'",
-            "-a --rsh=/bin/sh",
-            "-a --rsync-path='rm -rf /'",
-            "-a -M--log-file=/etc/passwd",
-            "-a --files-from=/etc/shadow",
-        ):
-            with self.assertRaises(ValueError, msg=raw):
-                mirror.validated_rsync_options(raw)
-
-    def test_accepts_protect_rules_that_keep_history(self):
-        self.assertEqual(
-            mirror.validated_rsync_options(mirror.HISTORY_RSYNC_OPTIONS),
-            ["-a", "--delete", "--stats", "--filter=P backup_*/[0-9]*"],
-        )
-        self.assertEqual(
-            mirror.validated_rsync_options("--filter='- *.tmp'"), ["--filter=- *.tmp"]
-        )
-
-    def test_rejects_filter_rules_that_read_files(self):
-        for raw in (
-            "--filter='merge /etc/shadow'",
-            "--filter='. /etc/passwd'",
-            "--filter='dir-merge .rules'",
-            "--filter='P $(reboot)'",
-        ):
-            with self.assertRaises(ValueError, msg=raw):
-                mirror.validated_rsync_options(raw)
-
-    def test_rejects_unknown_flags_and_bare_paths(self):
-        for raw in ("-a --make-it-so", "-a /etc/passwd", "-aQ"):
-            with self.assertRaises(ValueError, msg=raw):
-                mirror.validated_rsync_options(raw)
-
-    def test_rejects_shell_metacharacters_in_values(self):
-        with self.assertRaises(ValueError):
-            mirror.validated_rsync_options("--exclude=$(reboot)")
-
-
-class ScopeTests(unittest.TestCase):
-    def test_only_the_backup_accounts_take_part(self):
-        self.assertEqual(
-            mirror.scope_filters("backup_"), ["--filter=+ /backup_*/", "--filter=- /*"]
-        )
-        self.assertEqual(
-            mirror.scope_filters("raven_"), ["--filter=+ /raven_*/", "--filter=- /*"]
-        )
-
-    def test_scope_rules_leave_the_content_of_an_account_alone(self):
-        # No rule carries "**", so operator rules still decide inside an account.
-        for rule in mirror.scope_filters("backup_"):
-            self.assertNotIn("**", rule)
-
-    def test_scope_rejects_an_unusable_prefix(self):
-        for prefix in ("Backup_", "back up", "*", ""):
-            with self.assertRaises(ValueError, msg=prefix):
-                mirror.scope_filters(prefix)
-
-    def test_scope_rules_follow_the_operator_options(self):
-        command = mirror.rsync_command(
-            source_path="/home", username="m", host="h", remote_path="/srv/x",
-            options=["-a", "--exclude=*.tmp"], key_path="/k", known_hosts_path="/kh",
-            port=22, account_prefix="backup_",
-        )
-        self.assertLess(command.index("--exclude=*.tmp"), command.index("--filter=+ /backup_*/"))
-
-    def test_foreign_entries_are_only_listed(self):
-        command = mirror.foreign_entries_command("/srv/raven", "backup_")
-        self.assertIn("-mindepth 1 -maxdepth 1", command)
-        self.assertIn("! -name 'backup_*'", command)
-        self.assertNotIn("rm", command)
-
-
 class CommandTests(unittest.TestCase):
+    def command(self, **values):
+        return mirror.rsync_command(**{
+            "source_path": "/home", "username": "raven", "host": "box.example.com", "remote_path": "/srv/raven/",
+            "key_path": "/run/key", "known_hosts_path": "/run/known", "port": 2222,
+            "selection": {"backup_web": ["20261028020101906"]}, **values,
+        })
+
     def test_rsync_command_pins_the_transport(self):
-        command = mirror.rsync_command(
-            source_path="/home", username="mirror", host="mirror.example.com",
-            remote_path="/srv/raven", options=["-a", "--delete"],
-            key_path="/run/key", known_hosts_path="/run/known", port=2222,
-            account_prefix="backup_",
-        )
+        command = self.command()
         self.assertEqual(command[0], "/usr/bin/rsync")
-        self.assertEqual(command[-2], "/home/")
-        self.assertEqual(command[-1], "mirror@mirror.example.com:/srv/raven/")
+        self.assertEqual(command[-2:], ["/home/", "raven@box.example.com:/srv/raven/"])
         transport = command[command.index("-e") + 1]
         self.assertIn("StrictHostKeyChecking=yes", transport)
         self.assertIn("UserKnownHostsFile=/run/known", transport)
         self.assertIn("-p 2222", transport)
+
+    def test_nothing_goes_before_the_new_run_is_complete(self):
+        command = self.command()
+        self.assertIn("--delete-after", command)
+        self.assertIn("--delay-updates", command)
+        self.assertNotIn("--inplace", command)
+
+    def test_only_a_target_with_a_limit_is_slowed_down(self):
+        self.assertFalse([part for part in self.command() if part.startswith("--bwlimit")])
+        self.assertIn("--bwlimit=8M", self.command(bandwidth_mbytes=8))
 
     def test_disk_usage_parsing(self):
         output = (
@@ -173,200 +99,31 @@ class CommandTests(unittest.TestCase):
         self.assertIsNone(mirror.parse_transferred_bytes("nichts davon"))
 
 
-class RetentionTests(unittest.TestCase):
-    def test_prune_only_matches_run_directories(self):
-        command = mirror.retention_command("/srv/raven", 8)
-        self.assertIn("-mindepth 2 -maxdepth 2", command)
-        self.assertIn("backup_[^/]+/[0-9]{8,20}", command)
-        self.assertIn("-mtime +8", command)
-        self.assertTrue(command.startswith("find /srv/raven "))
-
-    def test_prune_refuses_unsafe_input(self):
-        with self.assertRaises(ValueError):
-            mirror.retention_command("/srv/raven", 0)
-        with self.assertRaises(ValueError):
-            mirror.retention_command("/srv/../etc; rm -rf /", 8)
-        with self.assertRaises(ValueError):
-            mirror.retention_command("/srv/raven", 8, ["backup_web/../.."])
-
-    def test_prune_passes_over_the_accounts_to_keep(self):
-        with tempfile.TemporaryDirectory() as root:
-            for account in ("backup_web", "backup_gone"):
-                run = Path(root, account, "20261001020000000")
-                run.mkdir(parents=True)
-                os.utime(run, (1, 1))
-            subprocess.run(
-                ["/bin/sh", "-c", mirror.retention_command(root, 8, ["backup_gone"])], check=True, capture_output=True
-            )
-            self.assertEqual([path.parent.name for path in Path(root).glob("*/*")], ["backup_gone"])
-
-
-class HoldsBackupsTests(unittest.TestCase):
-    def holds(self, *entries, complete=()):
-        with tempfile.TemporaryDirectory() as root:
-            for entry in (*entries, *complete):
-                Path(root, entry).mkdir(parents=True)
-            for run in complete:
-                Path(root, run, ".backup-ok").touch()
-            return mirror.holds_backups(Path(root))
-
-    def test_a_home_whose_first_run_is_not_finished_holds_none(self):
-        self.assertFalse(self.holds())
-        self.assertFalse(self.holds(".ssh", ".cache"))
-        self.assertFalse(self.holds(".ssh", "20261223020000000"))
-        self.assertFalse(self.holds("20261223020000000", "current"))
-
-    def test_what_a_failed_first_run_leaves_behind_is_none(self):
-        # The cleanup removes the unfinished run after two days, but never current/.
-        self.assertFalse(self.holds(".ssh", "current"))
-        self.assertFalse(self.holds("lost+found"))
-
-    def test_a_complete_run_counts(self):
-        self.assertTrue(self.holds("20261223020000000", complete=["20261222020000000"]))
-
-    def test_older_layouts_without_a_marker_count(self):
-        for layout in ("current_copy", "rsync_copy_web", "20261222", "202612220200"):
-            with self.subTest(layout):
-                self.assertTrue(self.holds(".ssh", layout))
-
-
-@unittest.skipUnless(shutil.which("rsync"), "needs rsync")
-class KeptAccountTests(unittest.TestCase):
-    """Run the real rsync against a local folder: only it decides what a filter rule protects."""
-
-    def replicate(self, options, *, selection=None, kept=()):
-        """Mirror one account with data and one that is empty over a mirror that holds three."""
-        with tempfile.TemporaryDirectory() as root:
-            home, target = Path(root, "home"), Path(root, "mirror")
-            (home / "backup_web" / "20261222020000000").mkdir(parents=True)
-            (home / "backup_new" / ".ssh").mkdir(parents=True)
-            for account in ("backup_web", "backup_new", "backup_gone"):
-                (target / account / "20261221020000000").mkdir(parents=True)
-            command = mirror.rsync_command(
-                source_path=str(home), username="raven", host="mirror.example.com", remote_path="/srv/raven",
-                options=options, key_path="/run/key", known_hosts_path="/run/known", port=22,
-                account_prefix="backup_", selection=selection, kept=kept,
-            )
-            transport = command.index("-e")
-            subprocess.run(
-                [*command[:transport], *command[transport + 2:-1], f"{target}/"], check=True, capture_output=True
-            )
-            return sorted(str(path.relative_to(target)) for path in target.glob("*/*"))
-
-    def test_the_copy_of_a_kept_account_survives_every_strategy(self):
-        expected = ["backup_gone/20261221020000000", "backup_new/20261221020000000", "backup_web/20261222020000000"]
-        selection = {"backup_web": "20261222020000000", "backup_new": None, "backup_gone": None}
-        for options in (["-a", "--delete"], ["-a", "--delete", "--delete-excluded"]):
-            with self.subTest(strategy="full", options=options):
-                self.assertEqual(self.replicate(options, kept=["backup_gone", "backup_new"]), expected)
-            with self.subTest(strategy="latest", options=options):
-                self.assertEqual(self.replicate(options, selection=selection), expected)
-
-    def test_the_operators_rules_cannot_overrule_it(self):
-        kept = self.replicate(["-a", "--delete", "--filter=R /backup_*/"], kept=["backup_gone", "backup_new"])
-        self.assertIn("backup_gone/20261221020000000", kept)
-
-    def test_an_account_nobody_asks_to_keep_is_removed_as_before(self):
-        self.assertEqual(self.replicate(["-a", "--delete"], kept=["backup_new"]), [
-            "backup_new/20261221020000000", "backup_web/20261222020000000",
-        ])
-
+class SelectionTests(unittest.TestCase):
     def test_a_name_that_could_escape_is_refused(self):
+        bad = [{"backup_web/..": ["20261028020101906"]}, {"backup_web": ["../etc"]}, {"backup web": ["20261028020101906"]}]
+        for selection in bad:
+            for build in (mirror.copy_filters, lambda value: mirror.seed_command("/srv/raven", value)):
+                with self.subTest(selection), self.assertRaises(ValueError):
+                    build(selection)
+        for account, run in (("backup_web/..", "20261028020101906"), ("backup_web", "..")):
+            with self.subTest(run), self.assertRaises(ValueError):
+                mirror.remove_runs_command("/srv/raven", [(account, run)])
+        for account in ("..", "backup_web/..", "", "-r"):
+            with self.subTest(account), self.assertRaises(ValueError):
+                mirror.remove_account_command("/srv/raven", account)
+
+    def test_a_folder_that_could_escape_is_refused(self):
+        for path in ("srv", "/srv/../etc", "/srv; reboot", ""):
+            for build in (lambda value: mirror.seed_command(value, {}), lambda value: mirror.runs_command(value, "backup_"),
+                          lambda value: mirror.remove_runs_command(value, []),
+                          lambda value: mirror.remove_account_command(value, "backup_web")):
+                with self.subTest(path), self.assertRaises(ValueError):
+                    build(path)
+
+    def test_an_account_without_a_run_never_gets_this_far(self):
         with self.assertRaises(ValueError):
-            self.replicate(["-a", "--delete"], kept=["backup_web/.."])
-
-
-class LatestStrategyTests(unittest.TestCase):
-    def test_picks_the_newest_complete_run_of_every_account(self):
-        with tempfile.TemporaryDirectory() as root:
-            home = Path(root)
-            for account, runs in {
-                "backup_web": ["20261027020101631", "20261028020101906", "20261029020104721"],
-                "backup_db": ["20261028020101906"],
-                "backup_new": [],
-            }.items():
-                (home / account).mkdir()
-                for run in runs:
-                    (home / account / run).mkdir()
-                    (home / account / run / ".backup-ok").write_text("{}")
-            # The newest run of backup_web is still being written.
-            (home / "backup_web" / "20261029020104721" / ".backup-ok").unlink()
-            (home / "backup_web" / "current_copy").mkdir()
-            (home / "backup_db" / "20261029020101480").mkdir()
-            (home / "static2").mkdir()
-            (home / "backup_file").write_text("")
-            self.assertEqual(mirror.latest_runs(home, "backup_"), {
-                "backup_db": "20261028020101906",
-                "backup_new": None,
-                "backup_web": "20261028020101906",
-            })
-
-    def test_filters_keep_one_run_and_leave_incomplete_accounts_alone(self):
-        rules = mirror.latest_filters({"backup_web": "20261028020101906", "backup_new": None})
-        self.assertEqual(rules, [
-            "--filter=P /backup_new/",
-            "--filter=- /backup_new/",
-            "--filter=+ /backup_web/",
-            "--filter=+ /backup_web/20261028020101906/",
-            "--filter=+ /backup_web/current/",
-            "--filter=H /backup_web/*",
-            "--filter=R /backup_web/*",
-        ])
-
-    def test_filters_refuse_names_that_could_escape(self):
-        self.assertIn("--filter=+ /backup_DC01/", mirror.latest_filters({"backup_DC01": "20261028020101906"}))
-        for selection in ({"backup_web/..": "20261028020101906"}, {"backup_web": "../etc"},
-                          {"backup web": "20261028020101906"}):
-            with self.assertRaises(ValueError):
-                mirror.latest_filters(selection)
-            with self.assertRaises(ValueError):
-                mirror.seed_command("/srv/raven", selection)
-
-    def test_deletion_waits_for_the_complete_transfer(self):
-        options = mirror.latest_options(["-a", "--delete", "--inplace", "--stats", "--bwlimit=5000"])
-        self.assertEqual(options, ["-a", "--stats", "--bwlimit=5000", "--delete-after", "--delay-updates"])
-
-    def test_selection_rules_come_before_the_operator_rules(self):
-        command = mirror.rsync_command(
-            source_path="/home", username="raven", host="mirror.example.com", remote_path="/srv/raven",
-            options=["-a", "--delete", "--filter=P backup_*/[0-9]*"], key_path="/run/key",
-            known_hosts_path="/run/known", port=22, account_prefix="backup_",
-            selection={"backup_web": "20261028020101906"},
-        )
-        self.assertEqual(command[1], "--filter=+ /backup_web/")
-        self.assertLess(command.index("--filter=R /backup_web/*"), command.index("--filter=P backup_*/[0-9]*"))
-        self.assertLess(command.index("--filter=P backup_*/[0-9]*"), command.index("--filter=+ /backup_*/"))
-        self.assertIn("--delete-after", command)
-        self.assertNotIn("--delete", command)
-
-    def test_full_strategy_keeps_the_operator_options(self):
-        command = mirror.rsync_command(
-            source_path="/home", username="raven", host="mirror.example.com", remote_path="/srv/raven",
-            options=["-a", "--delete"], key_path="/run/key", known_hosts_path="/run/known", port=22,
-            account_prefix="backup_",
-        )
-        self.assertEqual(command[1:3], ["-a", "--delete"])
-        self.assertNotIn("--delay-updates", command)
-
-    def test_seed_links_the_previous_run_without_its_marker(self):
-        command = mirror.seed_command("/srv/raven/", {"backup_web": "20261028020101906", "backup_new": None})
-        self.assertTrue(command.startswith("cd /srv/raven || exit 0\n"))
-        self.assertIn('cp -al -- "$1/$previous" "$seed"', command)
-        self.assertIn('rm -f -- "$seed/.backup-ok"', command)
-        self.assertTrue(command.endswith("seed backup_web 20261028020101906"))
-        self.assertNotIn("backup_new", command)
-
-    def test_seed_reports_runs_the_mirror_already_holds(self):
-        command = mirror.seed_command("/srv/raven", {"backup_web": "20261028020101906"})
-        self.assertIn('then echo "present $1: $2"; return 0; fi', command)
-        self.assertIn('echo "seeded $1: $previous -> $2"', command)
-        self.assertEqual(
-            mirror.parse_seed_output(
-                "seeded backup_web: 20261027020101906 -> 20261028020101906\n"
-                "present backup_db: 20261028030101906\n\nnoise\n"
-            ),
-            (["backup_web: 20261027020101906 -> 20261028020101906"], ["backup_db: 20261028030101906"]),
-        )
+            mirror.copy_filters({"backup_web": []})
 
     def test_file_counts_come_from_the_stats(self):
         output = "Number of created files: 0\nNumber of deleted files: 112,602 (reg: 96,054)\n"
@@ -402,31 +159,6 @@ class IntervalTests(unittest.TestCase):
         self.assertEqual(mirror.describe_interval(72), "alle 3 Tage")
         self.assertEqual(mirror.describe_interval(6), "alle 6 Stunden")
 
-    def test_a_month_long_interval_passes_validation(self):
-        target = mirror.validated_job(interval_hours=720, retention_days=0, rsync_options="-a --delete")
-        self.assertEqual(target["interval_hours"], 720)
-
-
-class ValidationTests(unittest.TestCase):
-    def base(self, **overrides):
-        return mirror.validated_job(
-            **{"interval_hours": "24", "retention_days": "30", "rsync_options": "-a --delete", **overrides})
-
-    def test_the_options_survive_being_stored(self):
-        # The run splits the stored text again; a filter rule holds a blank.
-        for raw in ("-a --delete", mirror.HISTORY_RSYNC_OPTIONS):
-            stored = self.base(rsync_options=raw)["rsync_options"]
-            self.assertEqual(mirror.validated_rsync_options(stored), mirror.validated_rsync_options(raw))
-        self.assertEqual(self.base()["rsync_options"], "-a --delete")
-
-    def test_rejects_impossible_values(self):
-        for overrides in (
-            {"interval_hours": "0"}, {"interval_hours": "721"}, {"retention_days": "-1"}, {"retention_days": "9999"},
-            {"strategy": "some"}, {"rsync_options": "-a --rsh=/bin/sh"},
-        ):
-            with self.subTest(overrides), self.assertRaises(ValueError):
-                self.base(**overrides)
-
 
 class KeyTests(unittest.TestCase):
     def test_accepts_openssh_key(self):
@@ -453,6 +185,175 @@ class KeyTests(unittest.TestCase):
     def test_host_key_requires_content(self):
         with self.assertRaises(ValueError):
             mirror.normalized_host_key("# nur ein Kommentar\n", "mirror.example.com", 22)
+
+
+OLD, MIDDLE, NEW = "20261221020000000", "20261222020000000", "20261223020000000"
+
+
+@unittest.skipUnless(shutil.which("rsync"), "needs rsync")
+class CopyTests(unittest.TestCase):
+    """Run the real rsync, find and sh against local folders: only they decide what a command does."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home, self.target = Path(folder.name, "home"), Path(folder.name, "target")
+        self.home.mkdir()
+        self.target.mkdir()
+
+    def run_at(self, root, account, run, *, complete=True, content="same"):
+        directory = root / account / run
+        (directory / "filesystem").mkdir(parents=True)
+        (directory / "filesystem" / "data").write_text(content)
+        os.utime(directory / "filesystem" / "data", (1_700_000_000, 1_700_000_000))
+        if complete:
+            (directory / ".backup-ok").write_text(run)
+        return directory
+
+    def shell(self, command):
+        return subprocess.run(["/bin/sh", "-c", command], check=True, capture_output=True, text=True).stdout
+
+    def copy(self, selection, **values):
+        self.seeded = self.shell(mirror.seed_command(str(self.target), selection))
+        command = mirror.rsync_command(
+            source_path=str(self.home), username="raven", host="box.example.com", remote_path=str(self.target),
+            key_path="/run/key", known_hosts_path="/run/known", port=22, selection=selection, **values,
+        )
+        transport = command.index("-e")
+        subprocess.run([*command[:transport], *command[transport + 2:-1], f"{self.target}/"], check=True, capture_output=True)
+
+    def there(self):
+        return sorted(str(path.relative_to(self.target)) for path in self.target.glob("*/*"))
+
+    def test_an_older_run_goes_once_the_new_one_is_there(self):
+        self.run_at(self.target, "backup_web", OLD)
+        self.run_at(self.home, "backup_web", MIDDLE)
+        self.run_at(self.home, "backup_web", NEW)
+        self.copy({"backup_web": [NEW]})
+        self.assertEqual(self.there(), [f"backup_web/{NEW}"])
+        self.assertEqual((self.target / "backup_web" / NEW / ".backup-ok").read_text(), NEW)
+
+    def test_everything_that_is_not_asked_for_stays(self):
+        for account in ("backup_other", "app-backups", "somebody"):
+            self.run_at(self.target, account, OLD)
+        (self.target / "notes.txt").write_text("")
+        self.run_at(self.home, "backup_web", NEW)
+        # Of another policy, which has its own rhythm.
+        self.run_at(self.home, "backup_other", NEW)
+        self.copy({"backup_web": [NEW]})
+        self.assertEqual(
+            self.there(), [f"app-backups/{OLD}", f"backup_other/{OLD}", f"backup_web/{NEW}", f"somebody/{OLD}"])
+        self.assertTrue((self.target / "notes.txt").exists())
+
+    def test_several_runs_arrive_and_share_what_did_not_change(self):
+        for run in (OLD, MIDDLE, NEW):
+            self.run_at(self.home, "backup_web", run)
+        self.copy({"backup_web": [OLD]})
+        self.copy({"backup_web": [OLD, MIDDLE, NEW]})
+        self.assertEqual(self.there(), [f"backup_web/{run}" for run in (OLD, MIDDLE, NEW)])
+        nodes = {(self.target / "backup_web" / run / "filesystem" / "data").stat().st_ino for run in (OLD, MIDDLE, NEW)}
+        self.assertEqual(len(nodes), 1)
+
+    def test_a_changed_file_leaves_the_older_run_as_it_was(self):
+        self.run_at(self.home, "backup_web", OLD, content="before")
+        self.copy({"backup_web": [OLD]})
+        changed = self.run_at(self.home, "backup_web", NEW, content="after!")
+        os.utime(changed / "filesystem" / "data", (1_700_000_500, 1_700_000_500))
+        self.copy({"backup_web": [OLD, NEW]})
+        contents = [(self.target / "backup_web" / run / "filesystem" / "data").read_text() for run in (OLD, NEW)]
+        self.assertEqual(contents, ["before", "after!"])
+
+    def test_accounts_with_a_retention_of_their_own_keep_what_this_host_no_longer_has(self):
+        for account in ("backup_web", "backup_db"):
+            self.run_at(self.target, account, OLD)
+            self.run_at(self.home, account, NEW)
+        self.copy({"backup_web": [NEW], "backup_db": [NEW]}, keep_others=["backup_db"])
+        self.assertEqual(self.there(), [f"backup_db/{OLD}", f"backup_db/{NEW}", f"backup_web/{NEW}"])
+
+    def test_what_vanishes_here_after_it_was_chosen_stays_at_the_target(self):
+        """This host cleans up while a transfer is being prepared, or its disk goes away."""
+        self.run_at(self.home, "backup_db", NEW)
+        for keep_others in ((), ["backup_web"]):
+            for gone in (f"backup_web/{OLD}", "backup_web"):
+                with self.subTest(keep_others=keep_others, gone=gone):
+                    for root in (self.home, self.target):
+                        shutil.rmtree(root / "backup_web", ignore_errors=True)
+                        for run in (OLD, NEW):
+                            self.run_at(root, "backup_web", run)
+                    shutil.rmtree(self.home / gone)
+                    self.copy({"backup_web": [OLD, NEW], "backup_db": [NEW]}, keep_others=keep_others)
+                    self.assertEqual(self.there(), [f"backup_db/{NEW}", f"backup_web/{OLD}", f"backup_web/{NEW}"])
+                    self.assertTrue((self.target / "backup_web" / OLD / "filesystem" / "data").exists())
+
+    def test_the_folder_of_the_newest_state_comes_along(self):
+        self.run_at(self.home, "backup_web", NEW)
+        (self.home / "backup_web" / "current" / "app").mkdir(parents=True)
+        (self.home / "backup_web" / ".ssh").mkdir()
+        self.copy({"backup_web": [NEW]})
+        self.assertEqual(self.there(), [f"backup_web/{NEW}", "backup_web/current"])
+
+    def test_what_an_interrupted_preparation_left_is_cleared(self):
+        self.run_at(self.home, "backup_web", NEW)
+        for keep_others in ((), ["backup_web"]):
+            (self.target / "backup_web" / f".raven-seed-{MIDDLE}").mkdir(parents=True)
+            self.copy({"backup_web": [NEW]}, keep_others=keep_others)
+            self.assertEqual(self.there(), [f"backup_web/{NEW}"])
+
+    def test_a_prepared_run_does_not_look_complete(self):
+        self.run_at(self.target, "backup_web", OLD)
+        output = self.shell(mirror.seed_command(str(self.target), {"backup_web": [OLD, NEW]}))
+        self.assertEqual(mirror.parse_seed_output(output), ([f"backup_web: {OLD} -> {NEW}"], [f"backup_web: {OLD}"]))
+        self.assertFalse((self.target / "backup_web" / NEW / ".backup-ok").exists())
+        self.assertTrue((self.target / "backup_web" / OLD / ".backup-ok").exists())
+
+    def test_a_target_lists_its_runs_with_the_time_they_were_finished(self):
+        marker = self.run_at(self.target, "backup_web", NEW) / ".backup-ok"
+        os.utime(marker, (1_700_000_000, 1_700_000_000))
+        self.run_at(self.target, "backup_web", OLD, complete=False)
+        self.run_at(self.target, "app-backups", OLD)
+        (self.target / "backup_web" / "current").mkdir()
+        (self.target / "backup_web" / NEW / "filesystem" / "20261224").mkdir()
+        runs = mirror.parse_runs(self.shell(mirror.runs_command(str(self.target), "backup_")))
+        self.assertEqual(runs, {("backup_web", NEW): 1_700_000_000.0, ("backup_web", OLD): None})
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read everything")
+    def test_a_folder_of_somebody_else_does_not_spoil_the_list(self):
+        self.run_at(self.target, "backup_web", NEW)
+        locked = self.target / "lost+found"
+        locked.mkdir(mode=0)
+        self.addCleanup(locked.chmod, 0o700)
+        runs = mirror.parse_runs(self.shell(mirror.runs_command(str(self.target), "backup_")))
+        self.assertEqual(list(runs), [("backup_web", NEW)])
+
+    def test_an_empty_target_has_no_runs_and_a_cut_answer_is_no_answer(self):
+        listing = self.shell(mirror.runs_command(str(self.target), "backup_"))
+        self.assertEqual(mirror.parse_runs(listing), {})
+        for answer in ("", f"run backup_web/{NEW}\n"):
+            with self.assertRaises(ValueError):
+                mirror.parse_runs(answer)
+
+    def test_only_the_named_runs_are_removed(self):
+        for run in (OLD, MIDDLE, NEW):
+            self.run_at(self.target, "backup_web", run)
+        output = self.shell(mirror.remove_runs_command(str(self.target), [("backup_web", OLD), ("backup_web", MIDDLE)]))
+        self.assertEqual(output.split(), [f"backup_web/{OLD}", f"backup_web/{MIDDLE}"])
+        self.assertEqual(self.there(), [f"backup_web/{NEW}"])
+
+    def test_only_the_named_account_is_removed(self):
+        for account in ("backup_web", "backup_web2"):
+            self.run_at(self.target, account, NEW)
+        self.shell(mirror.remove_account_command(str(self.target), "backup_web"))
+        self.assertEqual(self.there(), [f"backup_web2/{NEW}"])
+
+    def test_the_runs_of_a_home_are_read_without_following_a_link(self):
+        self.run_at(self.home, "backup_web", NEW)
+        self.run_at(self.home, "backup_web", MIDDLE, complete=False)
+        (self.home / "backup_web" / OLD).symlink_to(self.home / "backup_web" / NEW)
+        forged = self.run_at(self.home, "backup_web", "20261220020000000", complete=False)
+        (forged / ".backup-ok").symlink_to("/etc/hostname")
+        runs = mirror.home_runs(self.home / "backup_web")
+        self.assertEqual({run for run, finished in runs.items() if finished}, {NEW})
+        self.assertEqual(set(runs), {NEW, MIDDLE, "20261220020000000"})
 
 
 if __name__ == "__main__":

@@ -1,21 +1,23 @@
 {% extends "base.html" %}
 {% from "macros.html" import tabs %}
 {% from "forms.html" import policy_fields %}
+{% from "copy_macros.html" import copies_panel, single_place %}
 {% block title %}{{ policy.name }} · RAVEN{% endblock %}
 {% block content %}
 {% set admin = user.role == 'admin' %}
-{% set tab = page_tab(request, ['overview', 'paths', 'settings'] if admin else ['overview', 'paths']) %}
+{% set tab = page_tab(request, ['overview', 'paths', 'storage', 'settings'] if admin else ['overview', 'paths', 'storage']) %}
 {% set covered = [] %}
 {% for enabled, label in [(policy.mariadb_databases_enabled, 'MariaDB-Datenbanken'), (policy.mariadb_users_enabled, 'MariaDB-Benutzer und Rechte'), (policy.postgresql_databases_enabled, 'PostgreSQL-Datenbanken'), (policy.postgresql_roles_enabled, 'PostgreSQL-Rollen und Rechte'), (policy.sqlite_enabled, 'SQLite-Datenbanken'), (policy.docker_volumes_enabled, 'Docker-Volumes'), (policy.crontab_enabled, 'Crontab von root')] %}{% if enabled %}{% set _ = covered.append(label) %}{% endif %}{% endfor %}
 <div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/policies">Policies</a></p><div class="title-line"><h1>{{ policy.name }}</h1>{% if policy.is_default %}<span class="status ok">Standard für neue Server</span>{% endif %}{% if not policy.active %}<span class="status stale">Inaktiv</span>{% endif %}</div>{% if policy.description %}<p class="muted">{{ policy.description }}</p>{% endif %}</div>{% if admin and policy.active and not policy.is_default %}<div class="page-actions"><form method="post" action="/policies/{{ policy.id }}/default"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary" title="Wird beim Onboarding neuer Server vorausgewählt">Als Standard festlegen</button></form></div>{% endif %}</div>
 {% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
-{{ tabs(tab, [('overview', 'Übersicht'), ('paths', 'Ordner', paths|length)] + ([('settings', 'Einstellungen')] if admin else [])) }}
+{{ tabs(tab, [('overview', 'Übersicht'), ('paths', 'Ordner', paths|length), ('storage', 'Ablage')] + ([('settings', 'Einstellungen')] if admin else [])) }}
 
 {% if tab == 'overview' %}
 <section class="facts">
   <div><span class="fact-label">Zeitplan</span><strong>{{ schedule_description }}</strong></div>
   <div><span class="fact-label">Nächster Termin</span><strong>{{ next_slot.strftime('%d.%m.%Y %H:%M') }}</strong></div>
   <div><span class="fact-label">Aufbewahrung</span><strong>{{ (policy.retention_days ~ ' Tage') if policy.cleanup_enabled else 'unbegrenzt' }}</strong><small>{{ ('mindestens ' ~ policy.minimum_snapshots_to_keep ~ ' Stände') if policy.cleanup_enabled else 'Aufräumen ist aus' }}</small></div>
+  <div><span class="fact-label">Ablage</span><strong>RAVEN-Server</strong><small>{% if copies %}Kopien auf {{ copies|map(attribute='target_name')|join(', ') }}{% else %}keine Kopie{% endif %}</small></div>
   <div><span class="fact-label">Server</span><strong>{{ clients|length }}</strong></div>
   <div><span class="fact-label">Mail</span><strong>{{ policy_mail_summary }}</strong></div>
 </section>
@@ -30,6 +32,11 @@
 <section class="panel"><div class="panel-head"><h2>Ausschlüsse</h2></div><p class="muted">Gelten für alle Ordner dieser Policy, in Archiv und Spiegel. Ein Muster mit <code>/</code> am Anfang ist ein absoluter Pfad, etwa <code>/etc/compose/chargeglobe/data/backups</code>. Eines ohne trifft Namen in jeder Tiefe, etwa <code>terrain-cache</code> oder <code>*.tmp</code>. <code>*</code>, <code>?</code> und <code>[…]</code> gelten innerhalb eines Namens.{% if policy.docker_volumes_enabled %} Ein ganzes Docker-Volume nimmt <code>/var/lib/docker/volumes/&lt;name&gt;</code> aus.{% endif %}</p>
 <div class="table-wrap"><table><thead><tr><th>Muster</th><th>Wirkt auf</th><th></th></tr></thead><tbody>{% for item in exclusions %}<tr><td><code>{{ item.pattern }}</code></td><td>{% if item.targets is none %}alle Ordner, in jeder Tiefe{% elif item.targets %}{{ item.targets|join(', ') }}{% else %}<span class="status stale">keinen Ordner dieser Policy</span>{% endif %}</td><td class="col-actions">{% if admin %}<form method="post" action="/policies/{{ policy.id }}/exclusions/{{ item.id }}/delete"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Entfernen</button></form>{% endif %}</td></tr>{% else %}<tr><td colspan="3" class="empty">Keine. Jeder Ordner wird vollständig gesichert, nur PostgreSQL-Datenverzeichnisse bleiben draußen, weil sie als Dump gesichert werden.</td></tr>{% endfor %}</tbody></table></div>
 {% if admin %}<form method="post" action="/policies/{{ policy.id }}/exclusions" class="inline-form"><input type="hidden" name="csrf_token" value="{{ csrf }}"><label>Muster<input name="pattern" required maxlength="300" placeholder="/etc/compose/app/data/cache"></label><button class="primary">Ausschließen</button></form>{% endif %}</section>
+
+{% elif tab == 'storage' %}
+{{ single_place(copies, 'die Backups dieser Server') }}
+<section class="panel settings"><div class="setting"><div><h2>Hauptziel</h2><p class="muted">Hierhin sichern die Server.</p></div><div class="setting-body"><strong>RAVEN-Server</strong></div></div></section>
+{{ copies_panel('/policies/' ~ policy.id ~ '/copies', copies, choices, csrf, admin, {'every_value': 1, 'every_unit': 'days', 'keep': 'latest', 'keep_days': 30, 'keep_minimum': 2}) }}
 
 {% else %}
 <form method="post" action="/policies/{{ policy.id }}" class="panel settings"><input type="hidden" name="csrf_token" value="{{ csrf }}">

@@ -24,7 +24,7 @@ from fastapi.routing import APIRoute  # noqa: E402
 from portal_harness import (  # noqa: E402
     AGENT_SCRIPT, PORTAL_MODULES, WORKER_THREADS, PortalTestCase, hours_ago, hours_ahead, portal_app as app,
     portal_auth as auth, portal_core as core, portal_routes_dashboard as routes_dashboard,
-    portal_routes_agent_api as agent_api, portal_workers as workers,
+    portal_routes_agent_api as agent_api, portal_workers as workers, portal_copies as copies,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -38,7 +38,7 @@ PAGES_FOR_EVERY_USER = {
     "/applications", "/applications/{application_id}", "/applications/policies/{policy_id}", "/applications/runs/{run_id}",
 }
 ADMIN_PAGES = (
-    "/users", "/mirrors", "/snapshots", "/snapshots/accounts", "/snapshots/targets/new", "/processes", "/settings/smtp", "/settings/application",
+    "/users", "/storage", "/snapshots", "/snapshots/accounts", "/snapshots/targets/new", "/processes", "/settings/smtp", "/settings/application",
     "/certificates", "/clients/new", "/explorer", "/applications/new", "/storage/new",
 )
 LOGIN_POSTS = {"/login", "/login/passkey/options", "/login/passkey"}
@@ -198,18 +198,17 @@ class RoleTests(PortalTestCase):
         storage = {**workers.backup_target_storage(), "used_percent": 55.1}
         self.patch(routes_dashboard, "backup_target_storage", return_value=storage)
         self.assertIn('<rect width="55.1"', self.admin.get("/").text)
-        target_id = self.add_mirror_target(total_bytes=1000, free_bytes=750)
-        for path in ("/mirrors", f"/mirrors/{target_id}"):
-            with self.subTest(path):
-                self.assertIn('<rect width="25.0"', self.admin.get(path).text)
+        # Without a quota the disk of a target says nothing about the room RAVEN has there.
+        target_id = self.add_storage_target(total_bytes=1000, free_bytes=750)
+        self.assertNotIn('<rect width="25.0"', self.admin.get(f"/storage/{target_id}").text)
 
     def test_a_quota_replaces_the_disk_the_host_exposes(self):
         gib = 1024**3
-        target_id = self.add_mirror_target(
+        target_id = self.add_storage_target(
             total_bytes=20000 * gib, free_bytes=19000 * gib, quota_bytes=1000 * gib, used_bytes=250 * gib,
             used_checked_at=core.now_iso(), space_checked_at=core.now_iso(),
         )
-        for path in ("/mirrors", f"/mirrors/{target_id}"):
+        for path in ("/storage", f"/storage/{target_id}"):
             with self.subTest(path):
                 page = self.admin.get(path).text
                 self.assertIn('<rect width="25.0"', page)
@@ -217,33 +216,10 @@ class RoleTests(PortalTestCase):
                 self.assertIn("250.00 GB", page)
                 self.assertNotIn("19.53 TB", page)
 
-    def test_an_admin_measures_a_mirror_from_its_page(self):
-        start = self.patch(workers, "start_mirror_measurement", return_value=True)
-        target_id = self.add_mirror_target()
-        self.assertIn(f'action="/mirrors/{target_id}/measure"', self.admin.get(f"/mirrors/{target_id}").text)
-        response = self.admin.submit(f"/mirrors/{target_id}/measure")
-        self.assertEqual(response.status_code, 303)
-        self.assertIn("Messung%20gestartet", response.headers["location"])
-        start.assert_called_once_with(target_id)
-
-    def test_no_measurement_while_the_target_replicates(self):
-        start = self.patch(workers, "start_mirror_measurement", return_value=True)
-        target_id = self.add_mirror_target()
-        self.add_mirror_run(target_id, "running", started_at=core.now_iso())
-        response = self.admin.submit(f"/mirrors/{target_id}/measure")
-        self.assertEqual(response.status_code, 303)
-        start.assert_not_called()
-
-    def test_a_running_measurement_shows_on_the_page(self):
-        target_id = self.add_mirror_target()
-        workers.MIRROR_MEASURING.add(target_id)
-        self.addCleanup(workers.MIRROR_MEASURING.discard, target_id)
-        self.assertIn("Messung läuft …", self.admin.get(f"/mirrors/{target_id}").text)
-
     def test_an_admin_reaches_the_detail_pages(self):
-        target_id = self.add_mirror_target(next_run_at=hours_ahead(24))
-        run_id = self.add_mirror_run(target_id, "success", output="fertig")
-        for path in (f"/mirrors/{target_id}", f"/mirrors/runs/{run_id}", f"/mirrors/runs/{run_id}/output"):
+        target_id = self.add_storage_target()
+        job_id = self.add_storage_job(target_id, "success", output="fertig")
+        for path in (f"/storage/{target_id}", f"/storage/jobs/{job_id}", f"/storage/jobs/{job_id}/output"):
             with self.subTest(path):
                 self.assertEqual(self.admin.get(path).status_code, 200)
 
@@ -305,18 +281,21 @@ class CsrfTests(PortalTestCase):
 
     def test_a_rejected_post_changes_nothing(self):
         policy_id = self.add_policy("Unassigned")
-        target_id = self.add_mirror_target()
+        target_id = self.add_storage_target()
+        self.add_server_copy(target_id)
         victim = self.add_user("victim", "viewer")
         for path in (
-            f"/policies/{policy_id}/delete", f"/mirrors/{target_id}/delete", f"/mirrors/{target_id}/run",
+            f"/policies/{policy_id}/delete", f"/policies/{policy_id}/copies/{target_id}/delete", f"/storage/{target_id}/copy",
+            f"/storage/{target_id}/pause",
             f"/users/{victim}/toggle", f"/clients/{self.agent.id}/delete",
             f"/clients/{self.agent.id}/backup/trigger", "/checker/run",
         ):
             with self.subTest(path):
-                self.assertEqual(self.admin.submit(path, csrf_token="wrong", mode="normal").status_code, 403)
+                self.assertEqual(self.admin.submit(path, csrf_token="wrong", mode="normal", paused=1).status_code, 403)
         self.assertEqual(self.count("backup_policies", "id=?", policy_id), 1)
-        self.assertEqual(self.count("mirror_targets", "id=?", target_id), 1)
-        self.assertEqual(self.count("mirror_runs"), 0)
+        self.assertEqual(self.count("backup_policy_copies"), 1)
+        self.assertEqual(self.count("storage_targets", "paused=0"), 1)
+        self.assertEqual(self.count("storage_jobs"), 0)
         self.assertEqual(self.row("SELECT active FROM users WHERE id=?", victim)["active"], 1)
         self.assertEqual(self.count("clients", "id=?", self.agent.id), 1)
         self.assertEqual(self.count("backup_commands"), 0)
@@ -1543,123 +1522,52 @@ class DefaultPolicyTests(PortalTestCase):
         self.assertIn("Als Standard festlegen", self.admin.get(f"/policies/{self.alphabetical_first}").text)
 
 
-class MirrorScheduleTestCase(PortalTestCase):
-    def retry(self, target_id):
-        with closing(core.db()) as connection, connection:
-            workers.schedule_mirror_retry(connection, target_id)
-
-    def next_run_at(self, target_id):
-        return self.row("SELECT next_run_at FROM mirror_targets WHERE id=?", target_id)["next_run_at"]
-
-    def assert_pulled_forward(self, target_id):
-        distance = datetime.fromisoformat(self.next_run_at(target_id)) - datetime.now(timezone.utc)
-        self.assertLess(abs(distance - timedelta(hours=workers.MIRROR_RETRY_HOURS)), timedelta(minutes=1))
-
-
-class ScheduleMirrorRetryTests(MirrorScheduleTestCase):
-    def test_moves_a_distant_run_earlier(self):
-        target_id = self.add_mirror_target(next_run_at=hours_ahead(216))
-        self.retry(target_id)
-        self.assert_pulled_forward(target_id)
-
-    def test_never_moves_a_nearer_run_later(self):
-        for hours in (workers.MIRROR_RETRY_HOURS - 1, 1, -1):
-            with self.subTest(hours):
-                next_run_at = hours_ahead(hours)
-                target_id = self.add_mirror_target(f"box{hours}", next_run_at=next_run_at)
-                self.retry(target_id)
-                self.assertEqual(self.next_run_at(target_id), next_run_at)
-
-    def test_leaves_a_target_alone_that_is_due_anyway(self):
-        target_id = self.add_mirror_target(next_run_at=None)
-        self.retry(target_id)
-        self.assertIsNone(self.next_run_at(target_id))
-
-    def test_touches_only_the_given_target(self):
-        target_id = self.add_mirror_target("box1", next_run_at=hours_ahead(216))
-        next_run_at = hours_ahead(216)
-        other_id = self.add_mirror_target("box2", next_run_at=next_run_at)
-        self.retry(target_id)
-        self.assertEqual(self.next_run_at(other_id), next_run_at)
-
-
-class FinishMirrorRunTests(MirrorScheduleTestCase):
-    def finish(self, status, **columns):
-        target_id = self.add_mirror_target(**columns)
-        run_id = self.add_mirror_run(target_id, "running", started_at=hours_ago(1))
-        workers.finish_mirror_run(run_id, target_id, status, exit_code=0, summary="Ergebnis", output="Ausgabe")
-        return target_id, run_id
-
-    def test_a_failure_pulls_the_next_run_forward(self):
-        target_id, _run_id = self.finish("failure", next_run_at=hours_ahead(216))
-        self.assert_pulled_forward(target_id)
-
-    def test_a_failure_never_pushes_a_nearer_run_back(self):
-        next_run_at = hours_ahead(1)
-        target_id, _run_id = self.finish("failure", next_run_at=next_run_at)
-        self.assertEqual(self.next_run_at(target_id), next_run_at)
-
-    def test_a_success_leaves_the_next_run_alone(self):
-        next_run_at = hours_ahead(216)
-        target_id, _run_id = self.finish("success", next_run_at=next_run_at)
-        self.assertEqual(self.next_run_at(target_id), next_run_at)
-
-    def test_the_outcome_lands_on_the_run_and_the_target(self):
-        target_id, run_id = self.finish("failure")
-        run = self.row("SELECT * FROM mirror_runs WHERE id=?", run_id)
-        self.assertEqual((run["status"], run["summary"], run["output"]), ("failure", "Ergebnis", "Ausgabe"))
-        self.assertIsNotNone(run["finished_at"])
-        target = self.row("SELECT * FROM mirror_targets WHERE id=?", target_id)
-        self.assertEqual((target["last_status"], target["last_message"]), ("failure", "Ergebnis"))
-        self.assertIsNotNone(target["last_run_at"])
-
-
-class StartupTests(MirrorScheduleTestCase):
+class StartupTests(PortalTestCase):
     def start_and_stop(self):
         app.startup()
         app.shutdown()
 
-    def test_a_running_mirror_run_is_marked_interrupted(self):
-        target_id = self.add_mirror_target(next_run_at=hours_ahead(216))
-        run_id = self.add_mirror_run(target_id, "running", started_at=hours_ago(1))
+    def interrupted(self, **columns):
+        target_id = self.add_storage_target()
+        copy_id = self.add_server_copy(target_id, last_status="success", **columns)
+        job_id = self.add_storage_job(target_id, "running", (copy_id,), started_at=hours_ago(1))
         self.start_and_stop()
-        run = self.row("SELECT * FROM mirror_runs WHERE id=?", run_id)
-        self.assertEqual(run["status"], "interrupted")
-        self.assertIsNotNone(run["finished_at"])
-        self.assertEqual(run["summary"], "Portal wurde waehrend des Laufs beendet")
+        return self.row("SELECT * FROM storage_jobs WHERE id=?", job_id), self.row("SELECT * FROM backup_policy_copies WHERE id=?", copy_id)
 
-    def test_the_target_shows_the_interruption_and_retries_sooner(self):
-        target_id = self.add_mirror_target(next_run_at=hours_ahead(216), last_status="success")
-        self.add_mirror_run(target_id, "running", started_at=hours_ago(1))
-        self.start_and_stop()
-        target = self.row("SELECT * FROM mirror_targets WHERE id=?", target_id)
-        self.assertEqual(target["last_status"], "interrupted")
-        self.assertEqual(target["last_message"], "Portal wurde waehrend des Laufs beendet")
-        self.assertIsNotNone(target["last_run_at"])
-        self.assert_pulled_forward(target_id)
+    def test_a_job_that_was_cut_short_is_closed_and_repeated_sooner(self):
+        job, copy = self.interrupted(next_run_at=hours_ahead(216))
+        self.assertEqual((job["status"], job["summary"]), ("interrupted", "Portal wurde waehrend des Laufs beendet"))
+        self.assertIsNotNone(job["finished_at"])
+        self.assertEqual((copy["last_status"], copy["last_message"]), ("interrupted", job["summary"]))
+        self.assertIsNotNone(copy["last_run_at"])
+        distance = datetime.fromisoformat(copy["next_run_at"]) - datetime.now(timezone.utc)
+        self.assertLess(abs(distance - timedelta(hours=copies.RETRY_HOURS)), timedelta(minutes=1))
 
-    def test_an_interrupted_target_never_moves_later(self):
-        next_run_at = hours_ahead(1)
-        target_id = self.add_mirror_target(next_run_at=next_run_at)
-        self.add_mirror_run(target_id, "running", started_at=hours_ago(1))
-        self.start_and_stop()
-        self.assertEqual(self.next_run_at(target_id), next_run_at)
+    def test_a_copy_that_is_due_sooner_never_moves_later(self):
+        for next_run_at in (None, hours_ahead(1)):
+            _job, copy = self.interrupted(next_run_at=next_run_at)
+            self.assertEqual(copy["next_run_at"], next_run_at)
+            self.execute("DELETE FROM storage_jobs")
+            self.execute("DELETE FROM backup_policy_copies")
+            self.execute("DELETE FROM storage_targets")
 
-    def test_other_targets_and_runs_stay_as_they_are(self):
+    def test_other_copies_and_jobs_stay_as_they_are(self):
         next_run_at = hours_ahead(216)
-        target_id = self.add_mirror_target(next_run_at=next_run_at, last_status="success")
-        queued = self.add_mirror_run(target_id, "queued")
-        finished = self.add_mirror_run(target_id, "success")
+        target_id = self.add_storage_target()
+        copy_id = self.add_server_copy(target_id, next_run_at=next_run_at, last_status="success")
+        queued = self.add_storage_job(target_id, "queued", (copy_id,))
+        finished = self.add_storage_job(target_id, "success", (copy_id,))
         self.start_and_stop()
-        self.assertEqual(self.row("SELECT status FROM mirror_runs WHERE id=?", queued)["status"], "queued")
-        self.assertEqual(self.row("SELECT status FROM mirror_runs WHERE id=?", finished)["status"], "success")
-        target = self.row("SELECT * FROM mirror_targets WHERE id=?", target_id)
-        self.assertEqual((target["last_status"], target["next_run_at"]), ("success", next_run_at))
+        self.assertEqual(
+            [self.row("SELECT status FROM storage_jobs WHERE id=?", job)["status"] for job in (queued, finished)],
+            ["queued", "success"])
+        copy = self.row("SELECT * FROM backup_policy_copies WHERE id=?", copy_id)
+        self.assertEqual((copy["last_status"], copy["next_run_at"]), ("success", next_run_at))
 
     def test_startup_starts_the_workers_and_shutdown_ends_them(self):
         app.startup()
         threads = [
-            app.SCHEDULER_THREAD, app.CHECKER_THREAD, app.MIRROR_THREAD, app.SNAPSHOT_THREAD, app.STORAGE_THREAD,
+            app.SCHEDULER_THREAD, app.CHECKER_THREAD, app.COPY_THREAD, app.SNAPSHOT_THREAD, app.STORAGE_THREAD,
             app.APPLICATION_THREAD,
         ]
         self.assertEqual({thread.name for thread in threads}, WORKER_THREADS)
@@ -1805,9 +1713,6 @@ class ImportExistingClientsTests(PortalTestCase):
 
 
 class RemoveServerTests(PortalTestCase):
-    # Whether a mirror really deletes depends on its strategy and options.
-    HINT = "kann der nächste Spiegellauf auch die Kopie auf den Spiegelservern löschen"
-
     def setUp(self):
         super().setUp()
         self.admin = self.session("admin")
@@ -1821,71 +1726,68 @@ class RemoveServerTests(PortalTestCase):
         self.assertEqual(response.status_code, 303)
         return unquote(response.headers["location"])
 
-    def test_the_last_copy_on_a_mirror_is_not_given_up_without_a_word(self):
-        self.add_mirror_target()
-        self.assertIn(self.HINT, self.page())
-        self.assertIn(self.HINT, self.remove())
+    def copied_to(self, *names):
+        for name in names:
+            self.insert("backups", kind="server", slug="backup_web", run_id="20261231020000000", state="stored",
+                        target_id=self.add_storage_target(name), first_seen_at=core.now_iso(), seen_at=core.now_iso())
 
-    def test_there_is_no_hint_while_the_home_is_still_there(self):
-        self.add_mirror_target()
-        (core.HOME_ROOT / "backup_web").mkdir()
-        self.assertNotIn(self.HINT, self.page())
-        self.assertNotIn(self.HINT, self.remove())
+    def test_the_copies_that_stay_are_named(self):
+        self.copied_to("Box", "Zweitkopie")
+        self.assertIn("Die Kopien auf Box, Zweitkopie bleiben", self.page())
+        self.assertIn("die Kopien auf Box, Zweitkopie bleiben", self.remove())
+        target = self.row("SELECT id FROM storage_targets WHERE name='Box'")["id"]
+        page = self.admin.get(f"/storage/{target}").text
+        self.assertIn("nicht mehr im Portal", page)
+        self.assertIn(f'action="/storage/{target}/accounts/backup_web/delete"', page)
 
-    def test_there_is_no_hint_without_a_mirror(self):
-        self.assertNotIn(self.HINT, self.page())
-        self.assertNotIn(self.HINT, self.remove())
+    def test_there_is_no_hint_without_a_copy(self):
+        self.assertNotIn("Die Kopien auf", self.page())
+        self.assertNotIn("die Kopien auf", self.remove())
 
 
-class CheckerMirrorStateTests(PortalTestCase):
+class CheckerCopyStateTests(PortalTestCase):
+    def setUp(self):
+        super().setUp()
+        self.add_client("web")
+
+    def states(self):
+        return {state["name"]: state for state in copies.checker_copy_states()["copies"]}
+
     def test_the_states_are_wrapped_for_the_checker(self):
-        self.assertEqual(workers.checker_mirror_states(), {"mirrors": []})
+        self.assertEqual(copies.checker_copy_states(), {"copies": []})
 
-    def test_only_enabled_targets_are_reported(self):
-        self.add_mirror_target("box1")
-        self.add_mirror_target("box2", enabled=0)
-        states = workers.checker_mirror_states()["mirrors"]
-        self.assertEqual([state["name"] for state in states], ["box1"])
+    def test_held_targets_and_policies_without_servers_are_not_reported(self):
+        self.add_server_copy(self.add_storage_target("box1"))
+        self.add_server_copy(self.add_storage_target("box2", paused=1))
+        self.add_server_copy(self.add_storage_target("box3"), self.add_policy("Leer"))
+        self.assertEqual(list(self.states()), ["box1"])
 
     def test_every_field_of_the_alarm_is_reported(self):
-        self.add_mirror_target(last_status="failure", last_message="rsync endete mit Status 10", last_run_at="x")
-        state = workers.checker_mirror_states()["mirrors"][0]
-        self.assertEqual(
-            state,
-            {
-                "name": "box1", "interval_hours": 216, "last_status": "failure",
-                "last_message": "rsync endete mit Status 10", "last_run_at": "x", "last_success_at": None,
-            },
-        )
+        self.add_server_copy(self.add_storage_target(), every_hours=216, last_status="failure",
+                             last_message="rsync endete mit Status 10", last_run_at="x")
+        self.assertEqual(self.states()["box1"], {
+            "name": "box1", "interval_hours": 216, "last_status": "failure", "last_message": "rsync endete mit Status 10",
+            "last_run_at": "x", "last_success_at": None, "missing": 0,
+        })
 
-    def test_last_success_at_is_the_newest_finished_success(self):
-        target_id = self.add_mirror_target()
-        older, newer, failed = hours_ago(48), hours_ago(24), hours_ago(1)
-        self.add_mirror_run(target_id, "success", finished_at=older)
-        self.add_mirror_run(target_id, "success", finished_at=newer)
-        self.add_mirror_run(target_id, "failure", finished_at=failed)
-        self.assertEqual(workers.checker_mirror_states()["mirrors"][0]["last_success_at"], newer)
-
-    def test_last_success_at_stays_with_its_own_target(self):
-        first = self.add_mirror_target("box1")
-        self.add_mirror_target("box2")
-        self.add_mirror_run(first, "success", finished_at=hours_ago(1))
-        states = {state["name"]: state for state in workers.checker_mirror_states()["mirrors"]}
-        self.assertIsNotNone(states["box1"]["last_success_at"])
-        self.assertIsNone(states["box2"]["last_success_at"])
+    def test_the_worst_copy_speaks_for_its_target(self):
+        target, other = self.add_storage_target(), self.add_policy("Zweite")
+        self.add_client("db", policy_id=other)
+        good = self.add_server_copy(target, last_status="success", last_success_at=hours_ago(1))
+        late = self.add_server_copy(target, other, last_status="success", last_success_at=hours_ago(90))
+        self.assertEqual(self.states()["box1"]["last_success_at"],
+                         self.row("SELECT last_success_at FROM backup_policy_copies WHERE id=?", late)["last_success_at"])
+        self.execute("UPDATE backup_policy_copies SET last_status='failure' WHERE id=?", good)
+        self.assertEqual(self.states()["box1"]["last_status"], "failure")
 
     def test_the_checker_reads_what_the_portal_hands_over(self):
-        now = datetime.now(timezone.utc)
-        healthy = self.add_mirror_target("healthy", last_status="success", last_run_at=hours_ago(1))
-        self.add_mirror_run(healthy, "success", finished_at=hours_ago(1))
-        self.add_mirror_target("broken", last_status="failure", last_message="rsync endete mit Status 10")
-        results = {
-            result.user: result
-            for result in backup_check.mirror_results(workers.checker_mirror_states()["mirrors"], now)
-        }
-        self.assertEqual(results["MIRROR_healthy"].status, "OK")
-        self.assertEqual(results["MIRROR_broken"].status, "ERROR")
-        self.assertIn("rsync endete mit Status 10", results["MIRROR_broken"].detail)
+        self.add_server_copy(self.add_storage_target("healthy"), last_status="success", last_success_at=hours_ago(1))
+        self.add_server_copy(self.add_storage_target("broken"), last_status="failure", last_message="rsync endete mit Status 10")
+        results = {result.user: result for result in backup_check.copy_results(
+            copies.checker_copy_states()["copies"], datetime.now(timezone.utc))}
+        self.assertEqual(results["COPY_healthy"].status, "OK")
+        self.assertEqual(results["COPY_broken"].status, "ERROR")
+        self.assertIn("rsync endete mit Status 10", results["COPY_broken"].detail)
 
 
 class MissingHomeAlarmTests(PortalTestCase):

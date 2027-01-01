@@ -16,6 +16,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 import applications
+import copies
 
 from core import (
     CONFIG, HOST_RE, LOG, PUBLIC_KEY_RE, agent_script_asset, application_settings,
@@ -374,6 +375,8 @@ async def agent_status(request: Request):
             "last_success_at=CASE WHEN ?='success' THEN ? ELSE last_success_at END WHERE id=?",
             (event, now_iso(), serialized, event, now_iso(), client["id"]),
         )
+        if event == "success":
+            copies.COPY_WAKEUP.set()
         if command_id and event in {"started", "success", "failure"}:
             command_status = "running" if event == "started" else event
             connection.execute(

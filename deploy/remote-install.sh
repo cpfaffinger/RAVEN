@@ -24,7 +24,6 @@ import sys
 connection = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 queries = [
-    "SELECT COUNT(*) FROM mirror_runs WHERE status='running'",
     "SELECT COUNT(*) FROM checker_runs WHERE status='running'",
     "SELECT COUNT(*) FROM policy_cleanup_runs WHERE status='running'",
     # A backup started on the host itself has no command, only the start its agent reported.
@@ -36,8 +35,13 @@ if "snapshot_runs" in tables:
     queries.append("SELECT COUNT(*) FROM snapshot_runs WHERE status='running'")
 if "application_runs" in tables:
     queries.append("SELECT COUNT(*) FROM application_runs WHERE status IN ('claimed','running')")
-if "application_backups" in tables:
-    queries.append("SELECT COUNT(*) FROM application_backups WHERE transfer_status='running'")
+# The release before this one keeps the same in tables of other names.
+for table, condition in (
+    ("mirror_runs", "status='running'"), ("storage_jobs", "status='running'"),
+    ("application_backups", "transfer_status='running'"), ("backups", "transfer_status='running'"),
+):
+    if table in tables:
+        queries.append(f"SELECT COUNT(*) FROM {table} WHERE {condition}")
 print(sum(connection.execute(query).fetchone()[0] for query in queries))
 PY
 }

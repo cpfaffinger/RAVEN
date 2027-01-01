@@ -1,4 +1,4 @@
-"""The pages of the storage targets: every place RAVEN keeps backups at, for mirrors and applications alike.
+"""The pages of the storage targets: every place RAVEN keeps backups at, of servers and applications alike.
 
 They know no protocol: which fields a target has, what is valid and how it is
 reached is up to its adapter.
@@ -15,16 +15,17 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 import applications
+import copies
 import mirror as mirror_module
 import storage
 
 from application_inventory import inventory, usable
 from workers import backup_target_storage
-from core import db, encrypt_deployment_token, now_iso
+from core import db, encrypt_deployment_token, format_size, now_iso
 from auth import audit, require_user, verify_csrf
 from rendering import render
 from routes_applications import back, optional_number, validated_name
-from routes_mirrors import space_view
+from routes_copies import copy_view, servers_at
 from routes_snapshots import submitted_fields
 from storage_adapters import ADAPTERS, adapter_of, checked_values, connect, target_values
 
@@ -75,25 +76,51 @@ def form_fields(adapter: type[storage.StorageAdapter], values: dict[str, str] | 
     ]
 
 
-def target_state(target: sqlite3.Row, mirrors: list[sqlite3.Row]) -> tuple[str, str]:
+def space_view(target: sqlite3.Row) -> dict[str, Any]:
+    """Say how full a target is, by its quota if it has one."""
+    quota = int(target["quota_bytes"]) if target["quota_bytes"] else None
+    used = int(target["used_bytes"]) if target["used_bytes"] is not None else None
+    total, free = mirror_module.effective_space(
+        target["total_bytes"], target["free_bytes"], used, quota,
+    )
+    item: dict[str, Any] = {
+        "quota_gb": mirror_module.quota_in_gb(quota),
+        "quota": format_size(quota) if quota else "",
+        "used": format_size(used) if used is not None else "",
+        "free": format_size(free) if free is not None else "–",
+        "total": format_size(total) if total is not None else "–",
+    }
+    total = int(total or 0)
+    # Without a quota only the disk can tell; with one the own use is enough.
+    measured = used is not None if quota else target["free_bytes"] is not None
+    free = int(free or 0)
+    item["free_percent"] = round(free / total * 100, 1) if total and measured else None
+    item["used_percent"] = round((total - free) / total * 100, 1) if total and measured else 0
+    # With a quota the bar shows how much of it RAVEN fills; the filesystem
+    # may still be the tighter limit, which the free value already reflects.
+    item["over_quota"] = bool(quota and used is not None and used > quota)
+    return item
+
+
+def target_state(target: sqlite3.Row, server_copies: list[dict[str, Any]]) -> tuple[str, str]:
     """Say in a class and a word whether a target works, by the last time anyone talked to it."""
     if not usable(target):
         return "stale", "Hostschlüssel fehlt"
+    if target["paused"]:
+        return "stale", "Angehalten"
     known = {"ok": ("ok", "Erreichbar"), "error": ("error", "Nicht erreichbar")}
     if target["last_index_status"] in known:
         return known[target["last_index_status"]]
-    # A target only a mirror uses is not read; a replication that went through says the same.
-    if any(mirror["last_status"] == "success" for mirror in mirrors):
+    # Not read yet, but a copy that went through says the same.
+    if any(copy["last_status"] == "success" for copy in server_copies):
         return known["ok"]
     return "unknown", "Ungeprüft"
 
 
-def target_users(connection: sqlite3.Connection, target_id: int) -> dict[str, list[sqlite3.Row]]:
+def target_users(connection: sqlite3.Connection, target_id: int) -> dict[str, list[Any]]:
     """Return everything that stores something at a target."""
     return {
-        "mirrors": connection.execute(
-            "SELECT id,name,last_status FROM mirror_targets WHERE storage_target_id=? ORDER BY name", (target_id,),
-        ).fetchall(),
+        "copies": [copy_view(row) for row in copies.load_copies(connection, "c.target_id=?", target_id)],
         "policies": connection.execute(
             "SELECT id,name FROM application_policies p WHERE target_id=? OR EXISTS (SELECT 1 FROM "
             "application_policy_copies c WHERE c.policy_id=p.id AND c.target_id=?) ORDER BY name", (target_id, target_id),
@@ -106,10 +133,10 @@ def target_users(connection: sqlite3.Connection, target_id: int) -> dict[str, li
     }
 
 
-def target_view(target: sqlite3.Row, users: dict[str, list[sqlite3.Row]]) -> dict[str, Any]:
+def target_view(target: sqlite3.Row, users: dict[str, list[Any]]) -> dict[str, Any]:
     """Return what the pages show of a target, without its secrets."""
     adapter = adapter_of(target)
-    state, label = target_state(target, users["mirrors"])
+    state, label = target_state(target, users["copies"])
     return {
         **{key: target[key] for key in target.keys() if key != "values_ciphertext"}, **space_view(target), **users,
         "title": adapter.title, "address": adapter.address(target_values(target)), "ready": usable(target),
@@ -132,7 +159,7 @@ def storage_page(request: Request):
         targets = [
             {**target_view(row, target_users(connection, row["id"])), "backups": row["backups"]}
             for row in connection.execute(
-                "SELECT t.*,(SELECT COUNT(*) FROM application_backups b WHERE b.target_id=t.id AND b.state='stored') "
+                "SELECT t.*,(SELECT COUNT(*) FROM backups b WHERE b.target_id=t.id AND b.state='stored') "
                 "AS backups FROM storage_targets t ORDER BY t.name"
             ).fetchall()
         ]
@@ -141,7 +168,7 @@ def storage_page(request: Request):
             applications.APPLICATION_QUERY + "WHERE COALESCE(a.target_override,p.target_id,0)=0 ORDER BY a.name"
         ).fetchall()
     return render(request, "storage.html", {
-        "targets": targets, "servers": servers, "local_applications": local, "portal_storage": backup_target_storage(),
+        "targets": targets, "servers": servers, "all_paused": bool(targets) and all(row["paused"] for row in targets), "local_applications": local, "portal_storage": backup_target_storage(),
         "message": request.query_params.get("message", ""),
     })
 
@@ -234,15 +261,20 @@ def storage_target_detail(request: Request, target_id: int):
     require_user(request, admin=True)
     with db() as connection:
         target = require_target(connection, target_id)
-        backups = inventory(connection, "b.target_id=?", target_id)
+        backups = inventory(connection, "b.kind='application' AND b.target_id=?", target_id)
+        servers = servers_at(connection, target_id)
+        jobs = connection.execute(
+            "SELECT j.*,u.username AS requested_by_name FROM storage_jobs j LEFT JOIN users u ON u.id=j.requested_by "
+            "WHERE j.target_id=? ORDER BY j.id DESC LIMIT 20", (target_id,)).fetchall()
         users = target_users(connection, target_id)
     adapter, values = adapter_of(target), target_values(target)
     complete = [row for row in backups if row["state"] == "stored"]
     return render(request, "storage_target.html", {
         "target": target_view(target, users), "help": adapter.help, "pinned": adapter.pinned,
         "fields": form_fields(adapter, values),
-        "backups": backups[:BACKUPS_SHOWN], "backup_count": len(backups), "complete": len(complete),
-        "stored_size": sum(row["size_bytes"] or 0 for row in complete),
+        "backups": backups[:BACKUPS_SHOWN], "backup_count": len(backups), "servers": servers, "jobs": jobs,
+        "busy": any(job["status"] in ("queued", "running") for job in jobs),
+        "complete": len(complete) + sum(row["stored"] for row in servers),
         "message": request.query_params.get("message", ""),
     })
 
@@ -355,9 +387,9 @@ def storage_target_delete(request: Request, target_id: int, csrf_token: str = Fo
             "SELECT 1 FROM application_policies WHERE target_id=? UNION ALL "
             "SELECT 1 FROM application_policy_copies WHERE target_id=? UNION ALL "
             "SELECT 1 FROM applications WHERE target_override=? UNION ALL "
-            "SELECT 1 FROM mirror_targets WHERE storage_target_id=?", (target_id,) * 4,
+            "SELECT 1 FROM backup_policy_copies WHERE target_id=?", (target_id,) * 4,
         ).fetchone():
-            raise HTTPException(409, "Das Speicherziel wird noch von einem Spiegel, einer Policy oder Applikation verwendet")
+            raise HTTPException(409, "Das Speicherziel wird noch von einer Policy oder Applikation verwendet")
         connection.execute("DELETE FROM storage_targets WHERE id=?", (target_id,))
     audit(request, "storage_target.delete", target["name"], user_id=user["id"])
     return back("/storage", "Speicherziel entfernt; die Backups dort bleiben liegen")

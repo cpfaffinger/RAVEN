@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+import copies
 from application_inventory import application_loop, reset_interrupted
 from applications import APPLICATION_STOP, APPLICATION_WAKEUP
 from core import (
@@ -25,9 +26,9 @@ from core import (
 from auth import audit, require_user
 from rendering import BUILD_INFO, render
 from workers import (
-    CHECKER_STOP, CHECKER_WAKEUP, MIRROR_STOP, MIRROR_WAKEUP, SCHEDULER_STOP, SNAPSHOT_STOP,
-    SNAPSHOT_WAKEUP, STORAGE_STOP, STORAGE_WAKEUP, checker_loop, discard_stale_mirror_credentials,
-    enqueue_due_schedules, mirror_loop, schedule_mirror_retry, schedule_snapshot_retry, scheduler_loop,
+    CHECKER_STOP, CHECKER_WAKEUP, SCHEDULER_STOP, SNAPSHOT_STOP,
+    SNAPSHOT_WAKEUP, STORAGE_STOP, STORAGE_WAKEUP, checker_loop,
+    enqueue_due_schedules, schedule_snapshot_retry, scheduler_loop,
     snapshot_loop, storage_loop, storage_worker_state,
 )
 from system_status import MANAGED_SYSTEMD_UNITS, read_acme_state, systemd_unit_details
@@ -35,7 +36,7 @@ import routes_auth
 import routes_settings
 import routes_checker
 import routes_dashboard
-import routes_mirrors
+import routes_copies
 import routes_snapshots
 import routes_explorer
 import routes_policies
@@ -50,7 +51,7 @@ import routes_api
 # A from-import elsewhere would keep seeing the initial None.
 SCHEDULER_THREAD: threading.Thread | None = None
 CHECKER_THREAD: threading.Thread | None = None
-MIRROR_THREAD: threading.Thread | None = None
+COPY_THREAD: threading.Thread | None = None
 SNAPSHOT_THREAD: threading.Thread | None = None
 STORAGE_THREAD: threading.Thread | None = None
 APPLICATION_THREAD: threading.Thread | None = None
@@ -110,7 +111,7 @@ async def input_error(request: Request, exc: RequestValidationError):
 
 @app.on_event("startup")
 def startup() -> None:
-    global SCHEDULER_THREAD, CHECKER_THREAD, MIRROR_THREAD, SNAPSHOT_THREAD, STORAGE_THREAD, APPLICATION_THREAD
+    global SCHEDULER_THREAD, CHECKER_THREAD, COPY_THREAD, SNAPSHOT_THREAD, STORAGE_THREAD, APPLICATION_THREAD
     init_db()
     imported = import_existing_clients()
     if imported:
@@ -127,22 +128,6 @@ def startup() -> None:
             "summary='Portal wurde waehrend des Laufs beendet' WHERE status='running'",
             (now_iso(),),
         )
-        interrupted_targets = [
-            row["target_id"]
-            for row in connection.execute("SELECT DISTINCT target_id FROM mirror_runs WHERE status='running'")
-        ]
-        connection.execute(
-            "UPDATE mirror_runs SET status='interrupted',finished_at=?,summary='Portal wurde waehrend des Laufs beendet' "
-            "WHERE status='running'",
-            (now_iso(),),
-        )
-        for target_id in interrupted_targets:
-            connection.execute(
-                "UPDATE mirror_targets SET last_status='interrupted',last_run_at=?,"
-                "last_message='Portal wurde waehrend des Laufs beendet' WHERE id=?",
-                (now_iso(), target_id),
-            )
-            schedule_mirror_retry(connection, target_id)
         for row in connection.execute(
             "SELECT DISTINCT target_id FROM snapshot_runs WHERE status='running'"
         ).fetchall():
@@ -164,11 +149,12 @@ def startup() -> None:
     CHECKER_WAKEUP.clear()
     CHECKER_THREAD = threading.Thread(target=checker_loop, name="checker-worker", daemon=True)
     CHECKER_THREAD.start()
-    MIRROR_STOP.clear()
-    MIRROR_WAKEUP.clear()
-    discard_stale_mirror_credentials()
-    MIRROR_THREAD = threading.Thread(target=mirror_loop, name="mirror-worker", daemon=True)
-    MIRROR_THREAD.start()
+    copies.reset_interrupted()
+    copies.COPY_STOP.clear()
+    copies.COPY_WAKEUP.clear()
+    copies.discard_stale_credentials()
+    COPY_THREAD = threading.Thread(target=copies.copy_loop, name="copy-worker", daemon=True)
+    COPY_THREAD.start()
     SNAPSHOT_STOP.clear()
     SNAPSHOT_WAKEUP.clear()
     SNAPSHOT_THREAD = threading.Thread(target=snapshot_loop, name="snapshot-worker", daemon=True)
@@ -189,8 +175,8 @@ def shutdown() -> None:
     SCHEDULER_STOP.set()
     CHECKER_STOP.set()
     CHECKER_WAKEUP.set()
-    MIRROR_STOP.set()
-    MIRROR_WAKEUP.set()
+    copies.COPY_STOP.set()
+    copies.COPY_WAKEUP.set()
     SNAPSHOT_STOP.set()
     SNAPSHOT_WAKEUP.set()
     STORAGE_STOP.set()
@@ -201,8 +187,8 @@ def shutdown() -> None:
         SCHEDULER_THREAD.join(timeout=5)
     if CHECKER_THREAD:
         CHECKER_THREAD.join(timeout=5)
-    if MIRROR_THREAD:
-        MIRROR_THREAD.join(timeout=5)
+    if COPY_THREAD:
+        COPY_THREAD.join(timeout=5)
     if SNAPSHOT_THREAD:
         SNAPSHOT_THREAD.join(timeout=5)
     if STORAGE_THREAD:
@@ -240,7 +226,7 @@ def readiness_result() -> tuple[bool, dict[str, Any]]:
 
     checks["checker_state_available"] = CHECKER_STATE.is_file() and os.access(CHECKER_STATE, os.R_OK)
     checks["scheduler"] = bool(SCHEDULER_THREAD and SCHEDULER_THREAD.is_alive())
-    checks["mirror_worker"] = bool(MIRROR_THREAD and MIRROR_THREAD.is_alive())
+    checks["copy_worker"] = bool(COPY_THREAD and COPY_THREAD.is_alive())
     checks["snapshot_worker"] = bool(SNAPSHOT_THREAD and SNAPSHOT_THREAD.is_alive())
     checks["storage_worker"] = bool(STORAGE_THREAD and STORAGE_THREAD.is_alive())
     checks["application_worker"] = bool(APPLICATION_THREAD and APPLICATION_THREAD.is_alive())
@@ -258,7 +244,7 @@ def readiness_result() -> tuple[bool, dict[str, Any]]:
             checks["cloudflare_token_error"] = type(exc).__name__
     critical = [
         "database", "backup_script", "bootstrap_script", "home_root", "token_encryption",
-        "scheduler", "checker_script", "checker_config", "checker_worker", "mirror_worker",
+        "scheduler", "checker_script", "checker_config", "checker_worker", "copy_worker",
         "snapshot_worker", "storage_worker", "application_worker",
     ]
     if ACME_CONFIG.get("mode") in {"dns-manual", "dns-cloudflare"}:
@@ -307,10 +293,10 @@ def processes_page(request: Request):
                 "started_at": "Portalstart", "finished_at": "", "details": "Checker- und Policy-Cleanup-Warteschlange",
             },
             {
-                "name": "Spiegel-Worker", "kind": "Portal-Thread",
-                "status": "success" if MIRROR_THREAD and MIRROR_THREAD.is_alive() else "failure",
-                "result": "läuft" if MIRROR_THREAD and MIRROR_THREAD.is_alive() else "gestoppt",
-                "started_at": "Portalstart", "finished_at": "", "details": "Replikation auf Spiegelserver",
+                "name": "Kopier-Worker", "kind": "Portal-Thread",
+                "status": "success" if COPY_THREAD and COPY_THREAD.is_alive() else "failure",
+                "result": "läuft" if COPY_THREAD and COPY_THREAD.is_alive() else "gestoppt",
+                "started_at": "Portalstart", "finished_at": "", "details": "Kopien der Server-Backups auf Speicherziele",
             },
             {
                 "name": "Snapshot-Worker", "kind": "Portal-Thread",
@@ -405,7 +391,7 @@ app.include_router(routes_auth.router)
 app.include_router(routes_settings.router)
 app.include_router(routes_checker.router)
 app.include_router(routes_dashboard.router)
-app.include_router(routes_mirrors.router)
+app.include_router(routes_copies.router)
 app.include_router(routes_snapshots.router)
 app.include_router(routes_explorer.router)
 app.include_router(routes_policies.router)

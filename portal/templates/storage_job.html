@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Auftrag #{{ run.id }} · RAVEN{% endblock %}
+{% block content %}
+<div data-live-source="/storage/jobs/{{ run.id }}/output">
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/storage">Speicherziele</a><span class="sep">/</span><a href="/storage/{{ run.target_id }}">{{ run.target_name }}</a></p><div class="title-line"><h1>{{ 'Löschen von ' ~ run.account if run.kind == 'remove' else 'Kopie' }} #{{ run.id }}</h1><span class="status live-status {{ run.status }}">{{ run.status|status_label }}</span></div>{% if run.summary %}<p class="muted">{{ run.summary }}</p>{% endif %}</div></div>
+{% if message and run.status in ['queued', 'running'] %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
+<section class="facts"><div><span class="fact-label">Übertragen</span><strong>{{ volume }}</strong></div><div><span class="fact-label">Auslöser</span><strong>{{ (run.requested_by_name or 'Manuell') if run.mode == 'manual' else 'Zeitplan' }}</strong></div><div><span class="fact-label">Gestartet</span><strong>{{ run.started_at|stamp }}</strong></div><div><span class="fact-label">Beendet</span><strong>{{ run.finished_at|stamp if run.finished_at else 'noch nicht' }}</strong></div><div><span class="fact-label">Exit-Code</span><strong>{{ run.exit_code if run.exit_code is not none else '–' }}</strong></div></section>
+<section class="panel output-panel">
+  <div class="panel-head"><h2>Ausgabe</h2><span class="muted live-note">{% if run.status in ['queued', 'running'] %}Live · aktualisiert alle 3 Sekunden{% else %}Höchstens 250 KB{% endif %}</span></div>
+  <pre class="live-output">{{ run.output or 'Noch keine Ausgabe.' }}</pre>
+</section>
+</div>
+{% endblock %}

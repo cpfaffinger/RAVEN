@@ -1,20 +1,16 @@
-"""The scheduler, checker, mirror and storage loops and the work they execute."""
+"""The scheduler, checker, snapshot and storage loops and the work they execute."""
 
 from __future__ import annotations
 
-import codecs
 import json
 import logging
 import os
-import re
 import shutil
 import sqlite3
 import stat as statlib
 import subprocess
 import sys
 import threading
-import time
-from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -22,24 +18,21 @@ from typing import Any
 import application_inventory
 import applications
 import backup_schedule
-import mirror as mirror_module
+import copies
 import snapshots
 from runtime_config import effective_settings
 from snapshot_providers import PROVIDERS
-from storage_adapters import target_values
 
 from core import (
     CHECKER_CONFIG_PATH, CHECKER_CONFIG_SECTION, CHECKER_SCRIPT, CONFIG, HOME_ROOT, LOG,
-    application_settings, checker_cleanup_configuration, db, decrypt_deployment_token, format_size,
-    now_iso, parsed_timestamp, smtp_configuration, system_account_exists,
+    checker_cleanup_configuration, db, decrypt_deployment_token, format_size,
+    now_iso, parsed_timestamp, smtp_configuration,
 )
 
 
 SCHEDULER_STOP = threading.Event()
 CHECKER_STOP = threading.Event()
 CHECKER_WAKEUP = threading.Event()
-MIRROR_STOP = threading.Event()
-MIRROR_WAKEUP = threading.Event()
 SNAPSHOT_STOP = threading.Event()
 SNAPSHOT_WAKEUP = threading.Event()
 STORAGE_STOP = threading.Event()
@@ -50,22 +43,9 @@ STORAGE_STATE: dict[str, Any] = {
     "measured": 0, "errors": 0, "message": "Noch keine Messung",
 }
 
-# A mirror that was idle for its whole interval has to catch up on every run
-# directory created meanwhile, which for a large store takes many hours on a
-# home-line uplink. The limit only catches a hung transfer.
-MIRROR_TIMEOUT_SECONDS = 86400
-MIRROR_RETRY_HOURS = 12
 SNAPSHOT_RETRY_HOURS = 2
 SNAPSHOT_INTERVAL_HOURS = 24
 SILENT_AGENT_HOURS = 48
-
-# Below this the target cannot even hold rsync's temporary files, so a run
-# would only end in a broken pipe after a few minutes.
-MIRROR_MIN_FREE_BYTES = 1024**3
-# du walks the whole copy; on a large store with many runs that takes a while.
-MIRROR_DU_TIMEOUT_SECONDS = 1800
-MIRROR_OUTPUT_LIMIT = 250_000
-MIRROR_PUBLISH_SECONDS = 2.0
 
 
 def policy_payload(connection: sqlite3.Connection, policy_id: int | None) -> dict[str, Any]:
@@ -300,17 +280,6 @@ def write_run_payload(name: str, run: sqlite3.Row, payload: dict[str, Any]) -> P
     return path
 
 
-def checker_mirror_states() -> dict[str, Any]:
-    """Return the enabled mirrors so a failed replication alarms like a stale backup."""
-    with db() as connection:
-        rows = connection.execute(
-            "SELECT t.name,t.interval_hours,t.last_status,t.last_message,t.last_run_at,"
-            "(SELECT MAX(r.finished_at) FROM mirror_runs r WHERE r.target_id=t.id AND r.status='success') "
-            "AS last_success_at FROM mirror_targets t WHERE t.enabled=1 ORDER BY t.id"
-        ).fetchall()
-    return {"mirrors": [dict(row) for row in rows]}
-
-
 def checker_snapshot_states() -> dict[str, Any]:
     """Return the enabled snapshot targets so a missing snapshot alarms like a stale backup."""
     with db() as connection:
@@ -542,8 +511,8 @@ def execute_checker_run(run: sqlite3.Row) -> None:
         payload_paths.append(alerts_path)
         cleanup_path = write_run_payload("cleanup", run, checker_cleanup_policies())
         payload_paths.append(cleanup_path)
-        mirrors_path = write_run_payload("mirrors", run, checker_mirror_states())
-        payload_paths.append(mirrors_path)
+        copies_path = write_run_payload("copies", run, copies.checker_copy_states())
+        payload_paths.append(copies_path)
         snapshots_path = write_run_payload("snapshots", run, checker_snapshot_states())
         payload_paths.append(snapshots_path)
         applications_path = write_run_payload("applications", run, application_inventory.checker_application_states())
@@ -561,8 +530,8 @@ def execute_checker_run(run: sqlite3.Row) -> None:
             str(alerts_path),
             "--cleanup-json-file",
             str(cleanup_path),
-            "--mirrors-json-file",
-            str(mirrors_path),
+            "--copies-json-file",
+            str(copies_path),
             "--snapshots-json-file",
             str(snapshots_path),
             "--applications-json-file",
@@ -619,647 +588,6 @@ def execute_checker_run(run: sqlite3.Row) -> None:
                 path.unlink()
             except FileNotFoundError:
                 pass
-
-
-MIRROR_JOB_COLUMNS = (
-    "id", "name", "storage_target_id", "rsync_options", "strategy", "interval_hours", "retention_days", "enabled",
-    "next_run_at", "last_status", "last_run_at", "last_message", "created_at", "updated_at",
-)
-STORAGE_STATE_COLUMNS = (
-    "bandwidth_mbytes", "quota_bytes", "used_bytes", "used_checked_at", "total_bytes", "free_bytes", "space_checked_at",
-)
-
-
-def mirror_obstacle(storage_target: sqlite3.Row) -> str:
-    """Say why a storage target cannot hold a mirror, or nothing if it can."""
-    if storage_target["adapter"] != "sftp":
-        return "Ein Spiegel braucht ein Ziel mit SSH-Zugang"
-    try:
-        values = target_values(storage_target)
-    except (RuntimeError, ValueError):
-        return "Die Zugangsdaten des Speicherziels sind nicht lesbar"
-    if values["login"] != "key":
-        return "Ein Spiegel braucht die Anmeldung mit privatem Schlüssel"
-    if not values["path"].startswith("/"):
-        return "Ein Spiegel braucht einen absoluten Zielordner"
-    if not values.get("private_key", "").strip():
-        return "Für das Speicherziel ist kein privater Schlüssel hinterlegt"
-    if not str(storage_target["pin"]).strip():
-        return "Für das Speicherziel ist noch kein Hostschlüssel hinterlegt"
-    return ""
-
-
-def mirror_record(job: sqlite3.Row, storage_target: sqlite3.Row) -> dict[str, Any]:
-    """Join the job of a mirror with the connection and the space of its storage target."""
-    obstacle = mirror_obstacle(storage_target)
-    try:
-        values = target_values(storage_target) if storage_target["adapter"] == "sftp" else {}
-    except (RuntimeError, ValueError):
-        values = {}
-    return {
-        **{column: job[column] for column in MIRROR_JOB_COLUMNS},
-        **{column: storage_target[column] for column in STORAGE_STATE_COLUMNS},
-        "storage_name": storage_target["name"], "obstacle": obstacle,
-        "host": values.get("host", ""), "ssh_port": int(values.get("port") or 22),
-        "username": values.get("username", ""), "remote_path": values.get("path", ""),
-        "private_key": values.get("private_key", ""), "host_key": storage_target["pin"],
-    }
-
-
-def load_mirrors(connection: sqlite3.Connection) -> list[dict[str, Any]]:
-    targets = {row["id"]: row for row in connection.execute("SELECT * FROM storage_targets").fetchall()}
-    return [
-        mirror_record(job, targets[job["storage_target_id"]])
-        for job in connection.execute("SELECT * FROM mirror_targets ORDER BY name").fetchall()
-    ]
-
-
-def load_mirror(connection: sqlite3.Connection, mirror_id: int) -> dict[str, Any] | None:
-    job = connection.execute("SELECT * FROM mirror_targets WHERE id=?", (mirror_id,)).fetchone()
-    return mirror_record(job, connection.execute(
-        "SELECT * FROM storage_targets WHERE id=?", (job["storage_target_id"],)
-    ).fetchone()) if job else None
-
-
-def mirror_credentials(target: dict[str, Any], purpose: str = "") -> tuple[Path, Path]:
-    """Materialise key and known_hosts for one run, readable only by root.
-
-    A purpose keeps the files of a measurement apart from those of a
-    replication of the same target, so neither removes the other's key.
-    """
-    if target["obstacle"]:
-        raise RuntimeError(target["obstacle"])
-    key, host_key = str(target["private_key"]).strip() + "\n", str(target["host_key"]).strip()
-    stamp = f"{os.getpid()}-{int(target['id'])}" + (f"-{purpose}" if purpose else "")
-    paths: list[Path] = []
-    for name, payload in (("key", key), ("known-hosts", host_key + "\n")):
-        path = Path(f"/run/backup-portal-mirror-{name}-{stamp}")
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-        paths.append(path)
-    return paths[0], paths[1]
-
-
-def discard_stale_mirror_credentials() -> None:
-    """Remove key material a killed replication could not clean up itself.
-
-    A hard stop kills the worker mid-transfer, so its finally block never runs
-    and the private key stays behind. Files of the current process are left
-    alone; they belong to a replication that is still going.
-    """
-    for path in Path("/run").glob("backup-portal-mirror-*"):
-        if path.name.endswith(f"-{os.getpid()}") or f"-{os.getpid()}-" in path.name:
-            continue
-        try:
-            path.unlink()
-            LOG.info("Zurueckgebliebene Spiegel-Zugangsdatei entfernt: %s", path.name)
-        except OSError:
-            LOG.warning("Zurueckgebliebene Spiegel-Zugangsdatei blieb liegen: %s", path.name)
-
-
-def mirror_disk_usage(target: dict[str, Any], key_path: Path, known_hosts_path: Path) -> tuple[int, int]:
-    process = subprocess.run(
-        mirror_module.ssh_command(
-            username=str(target["username"]), host=str(target["host"]),
-            remote_command=mirror_module.disk_usage_command(str(target["remote_path"])),
-            key_path=str(key_path), known_hosts_path=str(known_hosts_path),
-            port=int(target["ssh_port"]),
-        ),
-        capture_output=True, text=True, errors="replace", timeout=60, check=False,
-    )
-    if process.returncode != 0:
-        raise RuntimeError((process.stderr or "df fehlgeschlagen").strip()[:300])
-    return mirror_module.parse_disk_usage(process.stdout)
-
-
-def mirror_used_space(
-    target: dict[str, Any], key_path: Path, known_hosts_path: Path, sections: list[str]
-) -> int | None:
-    """Measure and store how much the mirror copy occupies; None if du failed."""
-    try:
-        process = subprocess.run(
-            mirror_module.ssh_command(
-                username=str(target["username"]), host=str(target["host"]),
-                remote_command=mirror_module.used_space_command(str(target["remote_path"])),
-                key_path=str(key_path), known_hosts_path=str(known_hosts_path),
-                port=int(target["ssh_port"]),
-            ),
-            capture_output=True, text=True, errors="replace", timeout=MIRROR_DU_TIMEOUT_SECONDS, check=False,
-        )
-        if process.returncode != 0:
-            raise RuntimeError((process.stderr or "du fehlgeschlagen").strip()[:300])
-        used = mirror_module.parse_used_space(process.stdout)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        sections.append(f"Belegter Platz konnte nicht gemessen werden: {exc}")
-        return None
-    with db() as connection:
-        connection.execute(
-            "UPDATE storage_targets SET used_bytes=?,used_checked_at=? WHERE id=?",
-            (used, now_iso(), target["storage_target_id"]),
-        )
-    quota = int(target["quota_bytes"]) if target["quota_bytes"] else None
-    sections.append(
-        f"Von RAVEN belegt: {format_size(used)}"
-        + (f" von {format_size(quota)} Kontingent" if quota else "")
-    )
-    return used
-
-
-# Measurements an operator started from the portal, by target id. The portal
-# runs as one process, so this is the whole picture.
-MIRROR_MEASURING: set[int] = set()
-MIRROR_MEASURE_RESULTS: dict[int, str] = {}
-MIRROR_MEASURE_LOCK = threading.Lock()
-
-
-def measure_mirror_space(target_id: int) -> None:
-    """Read the free space and our own usage of one mirror outside a replication."""
-    key_path: Path | None = None
-    known_hosts_path: Path | None = None
-    notes: list[str] = []
-    try:
-        with db() as connection:
-            target = load_mirror(connection, target_id)
-        if not target:
-            return
-        key_path, known_hosts_path = mirror_credentials(target, "measure")
-        try:
-            total, free = mirror_disk_usage(target, key_path, known_hosts_path)
-            with db() as connection:
-                connection.execute(
-                    "UPDATE storage_targets SET total_bytes=?,free_bytes=?,space_checked_at=? WHERE id=?",
-                    (total, free, now_iso(), target["storage_target_id"]),
-                )
-            notes.append(f"Zielspeicher: {format_size(free)} frei von {format_size(total)}")
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-            notes.append(f"Zielspeicher konnte nicht gelesen werden: {exc}")
-        mirror_used_space(target, key_path, known_hosts_path, notes)
-        LOG.info("Spiegelspeicher %s gemessen: %s", target["name"], "; ".join(notes))
-    except Exception as exc:
-        notes.append(f"Messung fehlgeschlagen: {type(exc).__name__}: {exc}")
-        LOG.exception("Spiegelspeicher %s konnte nicht gemessen werden", target_id)
-    finally:
-        for path in (key_path, known_hosts_path):
-            if path:
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
-        with MIRROR_MEASURE_LOCK:
-            MIRROR_MEASURE_RESULTS[target_id] = f"{now_iso()}|" + "; ".join(notes)
-            MIRROR_MEASURING.discard(target_id)
-
-
-def start_mirror_measurement(target_id: int) -> bool:
-    """Measure one mirror in the background; False if it is already being measured."""
-    with MIRROR_MEASURE_LOCK:
-        if target_id in MIRROR_MEASURING:
-            return False
-        MIRROR_MEASURING.add(target_id)
-    try:
-        threading.Thread(
-            target=measure_mirror_space, args=(target_id,), name=f"mirror-measure-{target_id}", daemon=True,
-        ).start()
-    except RuntimeError:
-        with MIRROR_MEASURE_LOCK:
-            MIRROR_MEASURING.discard(target_id)
-        raise
-    return True
-
-
-def enqueue_due_mirrors() -> None:
-    now = datetime.now(timezone.utc)
-    with db() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        for target in load_mirrors(connection):
-            # One that never ran is still being set up; any other shall fail and be noticed.
-            if not target["enabled"] or (target["obstacle"] and not target["last_status"]):
-                continue
-            due = parsed_timestamp(target["next_run_at"])
-            if due and due.astimezone(timezone.utc) > now:
-                continue
-            pending = connection.execute(
-                "SELECT 1 FROM mirror_runs WHERE target_id=? AND status IN ('queued','running')",
-                (target["id"],),
-            ).fetchone()
-            if not pending:
-                connection.execute(
-                    "INSERT INTO mirror_runs(target_id,mode,status,requested_at) VALUES(?,'scheduled','queued',?)",
-                    (target["id"], now_iso()),
-                )
-            interval = max(1, min(mirror_module.MAX_INTERVAL_HOURS, int(target["interval_hours"])))
-            connection.execute(
-                "UPDATE mirror_targets SET next_run_at=? WHERE id=?",
-                ((now + timedelta(hours=interval)).isoformat(), target["id"]),
-            )
-
-
-def claim_mirror_run() -> sqlite3.Row | None:
-    with db() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        if connection.execute("SELECT 1 FROM mirror_runs WHERE status='running'").fetchone():
-            return None
-        run = connection.execute(
-            "SELECT * FROM mirror_runs WHERE status='queued' ORDER BY id LIMIT 1"
-        ).fetchone()
-        if not run:
-            return None
-        connection.execute(
-            "UPDATE mirror_runs SET status='running',started_at=? WHERE id=? AND status='queued'",
-            (now_iso(), run["id"]),
-        )
-        return connection.execute("SELECT * FROM mirror_runs WHERE id=?", (run["id"],)).fetchone()
-
-
-def schedule_mirror_retry(connection: sqlite3.Connection, target_id: int) -> None:
-    """Pull the next attempt forward; the regular interval can be weeks away."""
-    retry_at = (datetime.now(timezone.utc) + timedelta(hours=MIRROR_RETRY_HOURS)).isoformat()
-    connection.execute(
-        "UPDATE mirror_targets SET next_run_at=? WHERE id=? AND next_run_at>?",
-        (retry_at, target_id, retry_at),
-    )
-
-
-def finish_mirror_run(
-    run_id: int, target_id: int, status: str, *, exit_code: int | None,
-    summary: str, output: str, transferred: int | None = None,
-) -> None:
-    with db() as connection:
-        connection.execute(
-            "UPDATE mirror_runs SET status=?,finished_at=?,exit_code=?,transferred_bytes=?,summary=?,output=? "
-            "WHERE id=?",
-            (status, now_iso(), exit_code, transferred, summary[:1000], output[-250_000:], run_id),
-        )
-        connection.execute(
-            "UPDATE mirror_targets SET last_status=?,last_run_at=?,last_message=? WHERE id=?",
-            (status, now_iso(), summary[:1000], target_id),
-        )
-        if status != "success":
-            schedule_mirror_retry(connection, target_id)
-        connection.execute(
-            "DELETE FROM mirror_runs WHERE target_id=? AND id IN "
-            "(SELECT id FROM mirror_runs WHERE target_id=? ORDER BY id DESC LIMIT -1 OFFSET 50)",
-            (target_id, target_id),
-        )
-
-
-def shortened(names: Collection[str], limit: int = 5) -> str:
-    """List some names for a one-line message and count the rest."""
-    more = len(names) - limit
-    return ", ".join(sorted(names)[:limit]) + (f" und {more} weitere" if more > 0 else "")
-
-
-def mirror_source(account_prefix: str) -> tuple[dict[str, str], str]:
-    """Check what this host has to offer before a mirror follows it.
-
-    To rsync a home that is missing looks like a deleted one, and the mirror may
-    hold its only copy. Returns the accounts whose copy has to stay as it is,
-    each with the reason, and the reason not to replicate at all. Only an
-    account that is gone here and from the portal too is given up on the mirror.
-    """
-    homes = mirror_module.account_homes(HOME_ROOT, account_prefix)
-    with db() as connection:
-        # The newest run each server reported as complete, if it ever did.
-        reported = {
-            str(row["username"]): str(row["run_id"] or "") for row in connection.execute(
-                "SELECT c.username,(SELECT e.run_id FROM status_events e WHERE e.client_id=c.id "
-                "AND e.event='success' AND e.run_id IS NOT NULL ORDER BY e.id DESC LIMIT 1) AS run_id FROM clients c"
-            ) if str(row["username"]).startswith(account_prefix)
-        }
-    if not homes:
-        return {}, f"Unter {HOME_ROOT} liegt kein Konto mit dem Präfix {account_prefix}, " + (
-            "vermutlich ist das Dateisystem nicht eingehängt" if reported
-            else "im Portal ist auch kein solcher Server registriert"
-        )
-    missing = sorted(name for name in reported if not mirror_module.is_home(HOME_ROOT / name))
-    # A Linux account without its home hints at a disk that is not there. Without
-    # the account the server was taken down or this host was set up again.
-    lost = [name for name in missing if system_account_exists(name)]
-    if lost:
-        return {}, f"Home-Verzeichnis fehlt unter {HOME_ROOT}: {shortened(lost)}"
-    kept = {name: "Home-Verzeichnis und Linux-Konto fehlen" for name in missing}
-    for home in homes:
-        run_id = reported.get(home.name, "")
-        try:
-            newest = mirror_module.newest_complete_run(home)
-            if home.is_symlink():
-                kept[home.name] = "Home-Verzeichnis ist ein Link, dem rsync nicht folgt"
-            elif newest is None and not mirror_module.holds_backups(home):
-                kept[home.name] = "kein vollständiger Lauf"
-            elif mirror_module.AGENT_RUN_PATTERN.fullmatch(run_id) and (newest or "") < run_id:
-                # An old state, such as one below the mount point of /home.
-                kept[home.name] = f"der zuletzt gemeldete Lauf {run_id} fehlt im Home-Verzeichnis"
-        except OSError as exc:
-            # The source server can cause this, so it must not stop the others.
-            kept[home.name] = f"Home-Verzeichnis nicht lesbar ({exc.strerror})"
-    return dict(sorted(kept.items())), ""
-
-
-def execute_mirror_run(run: sqlite3.Row) -> None:
-    """Replicate the newest runs or the whole backup store to one mirror."""
-    run_id = int(run["id"])
-    target_id = int(run["target_id"])
-    with db() as connection:
-        target = load_mirror(connection, target_id)
-    if not target:
-        finish_mirror_run(run_id, target_id, "failure", exit_code=None,
-                          summary="Spiegelziel existiert nicht mehr", output="")
-        return
-    if target["obstacle"]:
-        finish_mirror_run(run_id, target_id, "failure", exit_code=None,
-                          summary=f"{target['obstacle']}; Replikation nicht gestartet", output="")
-        return
-    sections: list[str] = []
-    key_path: Path | None = None
-    known_hosts_path: Path | None = None
-
-    def publish_progress(parts: list[str]) -> None:
-        """Make the output of the running replication visible right away."""
-        try:
-            with db() as connection:
-                connection.execute(
-                    "UPDATE mirror_runs SET output=? WHERE id=?",
-                    (chr(10).join(part for part in parts if part)[-MIRROR_OUTPUT_LIMIT:], run_id),
-                )
-        except sqlite3.Error:
-            LOG.debug("Zwischenstand des Spiegellaufs konnte nicht gespeichert werden", exc_info=True)
-
-    try:
-        options = mirror_module.validated_rsync_options(str(target["rsync_options"]))
-        if target["bandwidth_mbytes"] and not any(option.startswith("--bwlimit=") for option in options):
-            options.append(f"--bwlimit={int(target['bandwidth_mbytes'])}M")
-        key_path, known_hosts_path = mirror_credentials(target)
-        try:
-            total, free = mirror_disk_usage(target, key_path, known_hosts_path)
-            with db() as connection:
-                connection.execute(
-                    "UPDATE storage_targets SET total_bytes=?,free_bytes=?,space_checked_at=? WHERE id=?",
-                    (total, free, now_iso(), target["storage_target_id"]),
-                )
-            sections.append(f"Zielspeicher: {format_size(free)} frei von {format_size(total)}")
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-            free = None
-            sections.append(f"Zielspeicher konnte nicht gelesen werden: {exc}")
-        # Some hosts show the whole disk of their hypervisor; the quota is what
-        # the provider actually grants, so it is checked before the transfer.
-        quota = int(target["quota_bytes"]) if target["quota_bytes"] else None
-        used = mirror_used_space(target, key_path, known_hosts_path, sections) if quota else None
-        _usable_total, usable = mirror_module.effective_space(None, free, used, quota)
-        if usable is not None and usable < MIRROR_MIN_FREE_BYTES:
-            quota_bound = quota is not None and used is not None and (free is None or quota - used <= free)
-            summary = (
-                f"Speicherkontingent auf {target['host']} ist ausgeschöpft "
-                f"({format_size(used)} von {format_size(quota)} belegt); Replikation nicht gestartet"
-                if quota_bound else
-                f"Zielspeicher auf {target['host']} ist voll ({format_size(free)} frei); "
-                "Replikation nicht gestartet"
-            )
-            finish_mirror_run(
-                run_id, target_id, "failure", exit_code=None, summary=summary, output="\n\n".join(sections),
-            )
-            LOG.error("Spiegelreplikation %s: %s", target["name"], summary)
-            return
-        account_prefix = str(application_settings()["username_prefix"])
-        kept, problem = mirror_source(account_prefix)
-        if problem:
-            summary = f"{problem}; Replikation nicht gestartet, der Spiegel bleibt unverändert"
-            finish_mirror_run(
-                run_id, target_id, "failure", exit_code=None, summary=summary, output="\n\n".join(sections),
-            )
-            LOG.error("Spiegelreplikation %s: %s", target["name"], summary)
-            return
-        latest = str(target["strategy"]) == "latest"
-        selection = mirror_module.latest_runs(HOME_ROOT, account_prefix) if latest else None
-        if selection is None and kept:
-            sections.append("Nicht abgeglichen:\n" + "\n".join(
-                f"{account}: {reason}, Spiegel bleibt unverändert" for account, reason in kept.items()
-            ))
-        if selection is not None:
-            selection.update({account: None for account in kept})
-            sections.append(
-                "Neuester Stand je Host:\n" + "\n".join(
-                    f"{account}: "
-                    + (run or f"{kept.get(account, 'kein vollständiger Lauf')}, Spiegel bleibt unverändert")
-                    for account, run in sorted(selection.items())
-                )
-            )
-            seed = subprocess.run(
-                mirror_module.ssh_command(
-                    username=str(target["username"]), host=str(target["host"]),
-                    remote_command=mirror_module.seed_command(str(target["remote_path"]), selection),
-                    key_path=str(key_path), known_hosts_path=str(known_hosts_path),
-                    port=int(target["ssh_port"]),
-                ),
-                capture_output=True, text=True, errors="replace", timeout=1800, check=False,
-            )
-            seeded, present = mirror_module.parse_seed_output(seed.stdout)
-            if present:
-                sections.append(
-                    f"Bereits auf dem Ziel vorhanden, wird nur abgeglichen ({len(present)}):\n"
-                    + "\n".join(present)
-                )
-            if seeded:
-                sections.append(
-                    f"Als Basis vom vorherigen Stand übernommen ({len(seeded)}):\n" + "\n".join(seeded)
-                )
-            elif not present:
-                sections.append("Kein vorheriger Stand als Basis übernommen")
-            if seed.returncode != 0:
-                sections.append(f"Vorbereitung auf dem Ziel endete mit Status {seed.returncode}: {seed.stderr.strip()}")
-        command = mirror_module.rsync_command(
-            source_path=str(HOME_ROOT), username=str(target["username"]), host=str(target["host"]),
-            remote_path=str(target["remote_path"]), options=options,
-            key_path=str(key_path), known_hosts_path=str(known_hosts_path),
-            port=int(target["ssh_port"]), account_prefix=account_prefix, selection=selection, kept=kept,
-        )
-        LOG.info("Spiegelreplikation %s gestartet: %s", target["name"], target["host"])
-        publish_progress(sections + ["rsync laeuft ..."])
-        return_code, transfer_output = run_streaming(
-            command,
-            MIRROR_TIMEOUT_SECONDS,
-            lambda text: publish_progress(sections + [text]),
-        )
-        transferred = mirror_module.parse_transferred_bytes(transfer_output)
-        sections.append(transfer_output.strip())
-        publish_progress(sections)
-        # rsync reports 24 when a file vanished mid-transfer; a live backup store
-        # does that regularly and the replication itself is still complete.
-        acceptable = return_code in {0, 24}
-        # The latest strategy already removed every older run with --delete.
-        if acceptable and not latest and int(target["retention_days"]) > 0:
-            prune = subprocess.run(
-                mirror_module.ssh_command(
-                    username=str(target["username"]), host=str(target["host"]),
-                    remote_command=mirror_module.retention_command(
-                        str(target["remote_path"]), int(target["retention_days"]), kept
-                    ),
-                    key_path=str(key_path), known_hosts_path=str(known_hosts_path),
-                    port=int(target["ssh_port"]),
-                ),
-                capture_output=True, text=True, errors="replace", timeout=1800, check=False,
-            )
-            removed = [line for line in prune.stdout.splitlines() if line.strip()]
-            sections.append(
-                f"Aufbewahrung {int(target['retention_days'])} Tage: {len(removed)} Laeufe entfernt\n"
-                + "\n".join(removed[:200])
-            )
-            publish_progress(sections)
-        used_after = mirror_used_space(target, key_path, known_hosts_path, sections)
-        publish_progress(sections)
-        over_quota = quota is not None and used_after is not None and used_after > quota
-        if acceptable:
-            # Entries outside the backup accounts are not replicated. Anything an
-            # earlier run copied there stays untouched, so name it instead of
-            # deleting data on a remote host on our own initiative.
-            foreign = subprocess.run(
-                mirror_module.ssh_command(
-                    username=str(target["username"]), host=str(target["host"]),
-                    remote_command=mirror_module.foreign_entries_command(
-                        str(target["remote_path"]), account_prefix
-                    ),
-                    key_path=str(key_path), known_hosts_path=str(known_hosts_path),
-                    port=int(target["ssh_port"]),
-                ),
-                capture_output=True, text=True, errors="replace", timeout=120, check=False,
-            )
-            names = [line for line in foreign.stdout.splitlines() if line.strip()]
-            if names:
-                sections.append(
-                    f"Nicht repliziert und weiterhin auf dem Ziel vorhanden ({len(names)}): "
-                    + ", ".join(names)
-                )
-        status = "success" if acceptable and not over_quota else "failure"
-        summary = (
-            f"{'Neuester Stand' if latest else 'Replikation'} nach {target['host']} abgeschlossen"
-            + mirror_transfer_note(transferred, transfer_output)
-            if acceptable
-            else f"rsync endete mit Status {return_code}"
-        )
-        if acceptable and kept:
-            summary += f"; nicht abgeglichen: {shortened(kept)}"
-        if over_quota:
-            # The provider may throttle or suspend a box beyond its quota, so
-            # this alarms like a failed run even though the data arrived.
-            summary += (
-                f"; Speicherkontingent überschritten: {format_size(used_after)} "
-                f"von {format_size(quota)} belegt"
-            )
-        finish_mirror_run(
-            run_id, target_id, status, exit_code=return_code,
-            summary=summary, output="\n\n".join(sections), transferred=transferred,
-        )
-        LOG.info("Spiegelreplikation %s beendet: %s", target["name"], summary)
-    except subprocess.TimeoutExpired as exc:
-        partial = exc.output.decode("utf-8", "replace") if isinstance(exc.output, bytes) else (exc.output or "")
-        finish_mirror_run(
-            run_id, target_id, "failure", exit_code=124,
-            summary=f"Zeitlimit von {MIRROR_TIMEOUT_SECONDS} Sekunden ueberschritten",
-            output="\n\n".join([*sections, partial]),
-        )
-        LOG.error("Spiegelreplikation %s hat das Zeitlimit ueberschritten", target["name"])
-    except Exception as exc:
-        finish_mirror_run(
-            run_id, target_id, "failure", exit_code=2,
-            summary=f"{type(exc).__name__}: {exc}", output="\n\n".join(sections),
-        )
-        LOG.exception("Spiegelreplikation %s fehlgeschlagen", target["name"])
-    finally:
-        for path in (key_path, known_hosts_path):
-            if path:
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
-
-
-def mirror_transfer_note(transferred: int | None, transfer_output: str) -> str:
-    """Describe what a finished transfer changed on the mirror.
-
-    "0 B uebertragen" alone reads like a failure, although it only means the
-    mirror already held every file. Deletions are named because the latest
-    strategy can remove a lot of data the operator should know about.
-    """
-    created, deleted = mirror_module.parse_file_counts(transfer_output)
-    if transferred == 0 and not created:
-        note = ", Ziel war bereits aktuell"
-    elif transferred is not None:
-        note = f", {format_size(transferred)} uebertragen"
-    else:
-        note = ""
-    if deleted:
-        count = f"{deleted:,}".replace(",", ".")
-        note += f", {count} Einträge auf dem Ziel gelöscht"
-    return note
-
-
-def run_streaming(command: list[str], timeout: int, publish: Any) -> tuple[int, str]:
-    """Run a command and hand its output on while it is still running.
-
-    Output is read in chunks rather than by line so a carriage return progress
-    display arrives as well, and only the tail is kept so a chatty transfer
-    cannot grow without a bound.
-    """
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
-    timed_out = threading.Event()
-    timer = threading.Timer(timeout, lambda: (timed_out.set(), process.kill()))
-    timer.start()
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    lines: list[str] = []
-    pending = ""
-    size = 0
-    truncated = False
-    published_at = 0.0
-
-    def collected() -> str:
-        body = "\n".join(lines)
-        return "[... aeltere Zeilen wegen Groessenlimit entfernt ...]" + "\n" + body if truncated else body
-
-    try:
-        assert process.stdout is not None
-        while True:
-            data = os.read(process.stdout.fileno(), 65536)
-            if not data:
-                break
-            pending += decoder.decode(data)
-            *complete, pending = re.split(r"\r\n|\r|\n", pending)
-            for line in complete:
-                lines.append(line)
-                size += len(line) + 1
-            while size > MIRROR_OUTPUT_LIMIT and lines:
-                size -= len(lines.pop(0)) + 1
-                truncated = True
-            now = time.monotonic()
-            if complete and now - published_at >= MIRROR_PUBLISH_SECONDS:
-                published_at = now
-                publish(collected())
-        if pending.strip():
-            lines.append(pending)
-        return_code = process.wait(timeout=60)
-    finally:
-        timer.cancel()
-        if process.poll() is None:
-            process.kill()
-            process.wait()
-        if process.stdout:
-            process.stdout.close()
-    if timed_out.is_set():
-        raise subprocess.TimeoutExpired(command, timeout, output=collected().encode("utf-8", "replace"))
-    return return_code, collected()
-
-
-def mirror_loop() -> None:
-    while not MIRROR_STOP.is_set():
-        try:
-            enqueue_due_mirrors()
-            run = claim_mirror_run()
-            if run:
-                execute_mirror_run(run)
-                continue
-        except Exception:
-            LOG.exception("Spiegel-Worker fehlgeschlagen")
-        MIRROR_WAKEUP.wait(30)
-        MIRROR_WAKEUP.clear()
 
 
 def snapshot_account_values(account: sqlite3.Row) -> dict[str, str]:
@@ -1342,7 +670,7 @@ def finish_snapshot_run(run_id: int, target_id: int, status: str, *, summary: st
     with db() as connection:
         connection.execute(
             "UPDATE snapshot_runs SET status=?,finished_at=?,summary=?,output=? WHERE id=?",
-            (status, now_iso(), summary[:1000], output[-MIRROR_OUTPUT_LIMIT:], run_id),
+            (status, now_iso(), summary[:1000], output[-250_000:], run_id),
         )
         connection.execute(
             "UPDATE snapshot_targets SET last_status=?,last_run_at=?,last_message=? WHERE id=?",

@@ -377,11 +377,71 @@ def drop_unused_contabo_tables(connection: sqlite3.Connection) -> None:
         connection.execute(f"DROP TABLE {table}")
 
 
-def adopt_mirror_targets(connection: sqlite3.Connection) -> None:
-    """Give every mirror of a former release a storage target with the connection it had.
+def rename_backups(connection: sqlite3.Connection) -> None:
+    """Turn the inventory of the applications into the one for all backups, before the schema is applied."""
+    if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='application_backups'").fetchone():
+        return
+    connection.execute("DROP INDEX IF EXISTS idx_application_backups_place")
+    # The new name comes last: a start that is cut short before finds the former table and goes on.
+    if "kind" not in {row[1] for row in connection.execute("PRAGMA table_info(application_backups)")}:
+        connection.execute("ALTER TABLE application_backups ADD COLUMN kind TEXT NOT NULL DEFAULT 'application'")
+    connection.execute("ALTER TABLE application_backups RENAME TO backups")
 
-    The columns the connection came from stay as they are, but nothing reads them any more.
-    """
+
+def mirrors_to_copies(connection: sqlite3.Connection) -> None:
+    """Turn the mirrors of former releases into copies of every server policy, with their schedule and history."""
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(mirror_targets)")}
+    for column in (
+        "strategy TEXT NOT NULL DEFAULT 'full'", "quota_bytes INTEGER", "used_bytes INTEGER", "used_checked_at TEXT",
+        "storage_target_id INTEGER",
+    ):
+        if column.split()[0] not in columns:
+            connection.execute(f"ALTER TABLE mirror_targets ADD COLUMN {column}")
+    adopt_mirror_targets(connection)
+    policies = [row["id"] for row in connection.execute("SELECT id FROM backup_policies ORDER BY id").fetchall()]
+    for mirror in connection.execute("SELECT * FROM mirror_targets ORDER BY id").fetchall():
+        target_id, days = mirror["storage_target_id"], int(mirror["retention_days"])
+        if not mirror["enabled"]:
+            if connection.execute(
+                "SELECT 1 FROM mirror_targets WHERE storage_target_id=? AND enabled=1", (target_id,)
+            ).fetchone():
+                LOG.warning("Pausierter Spiegel %s entfaellt, ein anderer nutzt dasselbe Ziel", mirror["name"])
+                continue
+            if connection.execute(
+                "SELECT 1 FROM application_policies WHERE target_id=? UNION ALL SELECT 1 FROM application_policy_copies "
+                "WHERE target_id=? UNION ALL SELECT 1 FROM applications WHERE target_override=?", (target_id,) * 3,
+            ).fetchone():
+                # Pausing the target would stop the applications too.
+                LOG.warning("Pausierter Spiegel %s entfaellt, weil Applikationen sein Ziel nutzen", mirror["name"])
+                continue
+            connection.execute("UPDATE storage_targets SET paused=1 WHERE id=?", (target_id,))
+        # A rule that protects the runs at the target, or not deleting at all, was how a mirror kept more than this host.
+        protected = re.search(r"--filter=['\"]?(P|protect)\s", mirror["rsync_options"]) \
+            or not re.search(r"(?:^|\s)--del(?:ete(?:-[a-z]+)?)?(?:\s|$)", mirror["rsync_options"])
+        keep = "latest" if mirror["strategy"] == "latest" else "days" if days or protected else "same"
+        last_success = connection.execute(
+            "SELECT MAX(finished_at) FROM mirror_runs WHERE target_id=? AND status='success'", (mirror["id"],)).fetchone()[0]
+        connection.executemany(
+            "INSERT OR IGNORE INTO backup_policy_copies(policy_id,target_id,every_hours,keep,keep_days,keep_minimum,"
+            "next_run_at,last_status,last_run_at,last_success_at,last_message) VALUES(?,?,?,?,?,1,?,?,?,?,?)",
+            [(policy_id, target_id, mirror["interval_hours"], keep, days or (3650 if protected else 30),
+              mirror["next_run_at"], mirror["last_status"], mirror["last_run_at"], last_success, mirror["last_message"])
+             for policy_id in policies],
+        )
+        LOG.info("Spiegel %s ist jetzt eine Kopie in %d Policies", mirror["name"], len(policies))
+    connection.execute(
+        "INSERT INTO storage_jobs(id,target_id,mode,status,requested_by,requested_at,started_at,finished_at,exit_code,"
+        "transferred_bytes,summary,output) SELECT r.id,t.storage_target_id,r.mode,"
+        "CASE WHEN r.status IN ('queued','running') THEN 'interrupted' ELSE r.status END,r.requested_by,r.requested_at,"
+        "r.started_at,r.finished_at,r.exit_code,r.transferred_bytes,r.summary,r.output "
+        "FROM mirror_runs r JOIN mirror_targets t ON t.id=r.target_id ORDER BY r.id"
+    )
+    connection.execute("DROP TABLE mirror_runs")
+    connection.execute("DROP TABLE mirror_targets")
+
+
+def adopt_mirror_targets(connection: sqlite3.Connection) -> None:
+    """Give every mirror of a former release a storage target with the connection it had."""
     mirrors = connection.execute("SELECT * FROM mirror_targets WHERE storage_target_id IS NULL ORDER BY id").fetchall()
     if not mirrors:
         return
@@ -398,6 +458,8 @@ def adopt_mirror_targets(connection: sqlite3.Connection) -> None:
             places[tuple(values[key] for key in ("host", "port", "username", "path"))] = row["id"]
     for mirror in mirrors:
         place = (mirror["host"], str(mirror["ssh_port"]), mirror["username"], mirror["remote_path"])
+        found = re.search(r"(?:^|\s)--bwlimit=(\d+)M(?:\s|$)", mirror["rsync_options"])
+        limit = int(found.group(1)) if found else None
         if place not in places:
             try:
                 key = decrypt_deployment_token(mirror["private_key_ciphertext"]) if mirror["private_key_ciphertext"] else ""
@@ -409,7 +471,6 @@ def adopt_mirror_targets(connection: sqlite3.Connection) -> None:
                 name = f"{mirror['name']} (Spiegel{f' {number}' if number > 1 else ''})"
                 number += 1
             names.add(name)
-            limit = re.search(r"(?:^|\s)--bwlimit=(\d+)M(?:\s|$)", mirror["rsync_options"])
             places[place] = connection.execute(
                 "INSERT INTO storage_targets(name,adapter,values_ciphertext,pin,bandwidth_mbytes,quota_bytes,used_bytes,"
                 "used_checked_at,total_bytes,free_bytes,space_checked_at,created_at,updated_at) "
@@ -419,12 +480,18 @@ def adopt_mirror_targets(connection: sqlite3.Connection) -> None:
                         "host": place[0], "port": place[1], "username": place[2], "path": place[3],
                         "login": "key", "private_key": key,
                     })),
-                    mirror["host_key"], int(limit.group(1)) if limit else None,
+                    mirror["host_key"], limit,
                     *(mirror[column] for column in (
                         "quota_bytes", "used_bytes", "used_checked_at", "total_bytes", "free_bytes", "space_checked_at")),
                     now_iso(), now_iso(),
                 ),
             ).lastrowid
+        else:
+            # The box still bears no more than it did as a mirror.
+            connection.execute(
+                "UPDATE storage_targets SET bandwidth_mbytes=COALESCE(bandwidth_mbytes,?),"
+                "quota_bytes=COALESCE(quota_bytes,?) WHERE id=?", (limit, mirror["quota_bytes"], places[place]),
+            )
         connection.execute("UPDATE mirror_targets SET storage_target_id=? WHERE id=?", (places[place], mirror["id"]))
         LOG.info("Spiegel %s nutzt jetzt ein zentrales Speicherziel", mirror["name"])
 
@@ -434,6 +501,7 @@ def init_db() -> None:
     with db() as connection:
         connection.execute("PRAGMA journal_mode=WAL")
         drop_unused_contabo_tables(connection)
+        rename_backups(connection)
         connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -577,35 +645,6 @@ def init_db() -> None:
               database_split_threshold_bytes INTEGER NOT NULL,
               updated_by INTEGER REFERENCES users(id), updated_at TEXT NOT NULL
             );
-            -- The jobs of the mirrors. Where they go to is the storage target; host to used_checked_at
-            -- held that in former releases and are not read any more.
-            CREATE TABLE IF NOT EXISTS mirror_targets (
-              id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
-              host TEXT NOT NULL, ssh_port INTEGER NOT NULL DEFAULT 22,
-              username TEXT NOT NULL, remote_path TEXT NOT NULL,
-              private_key_ciphertext TEXT NOT NULL DEFAULT '',
-              host_key TEXT NOT NULL DEFAULT '',
-              rsync_options TEXT NOT NULL DEFAULT '-a --delete --stats',
-              strategy TEXT NOT NULL DEFAULT 'latest',
-              interval_hours INTEGER NOT NULL DEFAULT 24,
-              retention_days INTEGER NOT NULL DEFAULT 0,
-              enabled INTEGER NOT NULL DEFAULT 1,
-              next_run_at TEXT,
-              last_status TEXT, last_run_at TEXT, last_message TEXT,
-              total_bytes INTEGER, free_bytes INTEGER, space_checked_at TEXT,
-              quota_bytes INTEGER, used_bytes INTEGER, used_checked_at TEXT,
-              updated_by INTEGER REFERENCES users(id),
-              created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS mirror_runs (
-              id INTEGER PRIMARY KEY,
-              target_id INTEGER NOT NULL REFERENCES mirror_targets(id) ON DELETE CASCADE,
-              mode TEXT NOT NULL CHECK(mode IN ('scheduled','manual')),
-              status TEXT NOT NULL CHECK(status IN ('queued','running','success','failure','interrupted')),
-              requested_by INTEGER REFERENCES users(id), requested_at TEXT NOT NULL,
-              started_at TEXT, finished_at TEXT, exit_code INTEGER,
-              transferred_bytes INTEGER, summary TEXT, output TEXT
-            );
             CREATE TABLE IF NOT EXISTS snapshot_accounts (
               id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, provider TEXT NOT NULL,
               values_ciphertext TEXT NOT NULL,
@@ -670,19 +709,48 @@ def init_db() -> None:
               transfer_method TEXT NOT NULL DEFAULT '',
               -- 0: application backups may still lie where former releases put them, see application_inventory.
               app_layout INTEGER NOT NULL DEFAULT 1,
+              -- Holds every copy that goes there, for instance while backups are brought back from it.
+              paused INTEGER NOT NULL DEFAULT 0,
               created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
-            -- Every application backup RAVEN knows of and where it lies; no target means this host.
-            CREATE TABLE IF NOT EXISTS application_backups (
-              id INTEGER PRIMARY KEY, slug TEXT NOT NULL, run_id TEXT NOT NULL,
+            -- The targets the servers of a policy get a copy at, see copies.
+            CREATE TABLE IF NOT EXISTS backup_policy_copies (
+              -- Never used twice: a job that is still running names its copies by it.
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              policy_id INTEGER NOT NULL REFERENCES backup_policies(id) ON DELETE CASCADE,
+              target_id INTEGER NOT NULL REFERENCES storage_targets(id),
+              -- 0: after every backup.
+              every_hours INTEGER NOT NULL DEFAULT 24,
+              keep TEXT NOT NULL DEFAULT 'latest' CHECK(keep IN ('latest','same','days')),
+              keep_days INTEGER NOT NULL DEFAULT 30, keep_minimum INTEGER NOT NULL DEFAULT 2,
+              next_run_at TEXT, last_status TEXT, last_run_at TEXT, last_success_at TEXT, last_message TEXT,
+              UNIQUE(policy_id,target_id)
+            );
+            -- What the worker of the copies did at a target.
+            CREATE TABLE IF NOT EXISTS storage_jobs (
+              id INTEGER PRIMARY KEY,
+              target_id INTEGER NOT NULL REFERENCES storage_targets(id) ON DELETE CASCADE,
+              kind TEXT NOT NULL DEFAULT 'copy' CHECK(kind IN ('copy','remove')),
+              account TEXT NOT NULL DEFAULT '', copy_ids TEXT NOT NULL DEFAULT '[]',
+              mode TEXT NOT NULL CHECK(mode IN ('scheduled','manual')),
+              status TEXT NOT NULL CHECK(status IN ('queued','running','success','failure','interrupted')),
+              requested_by INTEGER REFERENCES users(id), requested_at TEXT NOT NULL,
+              started_at TEXT, finished_at TEXT, exit_code INTEGER,
+              transferred_bytes INTEGER, summary TEXT, output TEXT
+            );
+            -- Every backup RAVEN knows of and where it lies; no target means this host.
+            CREATE TABLE IF NOT EXISTS backups (
+              id INTEGER PRIMARY KEY,
+              -- The slug is that of the application, or the account of the server.
+              kind TEXT NOT NULL DEFAULT 'application', slug TEXT NOT NULL, run_id TEXT NOT NULL,
               target_id INTEGER REFERENCES storage_targets(id) ON DELETE CASCADE,
               state TEXT NOT NULL CHECK(state IN ('stored','incomplete','missing','deleting')),
               completed_at TEXT, size_bytes INTEGER, file_count INTEGER,
               first_seen_at TEXT NOT NULL, seen_at TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
               transfer_status TEXT NOT NULL DEFAULT '', transfer_at TEXT, transfer_error TEXT NOT NULL DEFAULT ''
             );
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_application_backups_place
-              ON application_backups(slug,run_id,COALESCE(target_id,0));
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_backups_place
+              ON backups(kind,slug,run_id,COALESCE(target_id,0));
             CREATE TABLE IF NOT EXISTS application_policies (
               id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, description TEXT NOT NULL DEFAULT '',
               schedule_mode TEXT NOT NULL CHECK(schedule_mode IN ('times','interval','manual')),
@@ -701,6 +769,9 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS application_policy_copies (
               policy_id INTEGER NOT NULL REFERENCES application_policies(id) ON DELETE CASCADE,
               target_id INTEGER NOT NULL REFERENCES storage_targets(id),
+              every_hours INTEGER NOT NULL DEFAULT 0,
+              keep TEXT NOT NULL DEFAULT 'same' CHECK(keep IN ('latest','same','days')),
+              keep_days INTEGER NOT NULL DEFAULT 30, keep_minimum INTEGER NOT NULL DEFAULT 2,
               PRIMARY KEY(policy_id,target_id)
             );
             CREATE TABLE IF NOT EXISTS applications (
@@ -751,8 +822,8 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_checker_runs_status ON checker_runs(status,id);
             CREATE INDEX IF NOT EXISTS idx_policy_cleanup_runs_status ON policy_cleanup_runs(status,id);
             CREATE INDEX IF NOT EXISTS idx_policy_cleanup_runs_policy ON policy_cleanup_runs(policy_id,id DESC);
-            CREATE INDEX IF NOT EXISTS idx_mirror_runs_target ON mirror_runs(target_id,id DESC);
-            CREATE INDEX IF NOT EXISTS idx_mirror_runs_status ON mirror_runs(status,id);
+            CREATE INDEX IF NOT EXISTS idx_storage_jobs_target ON storage_jobs(target_id,id DESC);
+            CREATE INDEX IF NOT EXISTS idx_storage_jobs_status ON storage_jobs(status,id);
             CREATE INDEX IF NOT EXISTS idx_snapshot_runs_target ON snapshot_runs(target_id,id DESC);
             CREATE INDEX IF NOT EXISTS idx_snapshot_runs_status ON snapshot_runs(status,id);
             CREATE INDEX IF NOT EXISTS idx_cloudflare_tests_time ON cloudflare_test_runs(id DESC);
@@ -991,14 +1062,6 @@ def init_db() -> None:
                     )
             except (TypeError, json.JSONDecodeError):
                 LOG.warning("Policy-Snapshot von Auftrag %s konnte nicht auf tar.zst migriert werden", command["id"])
-        mirror_columns = {row[1] for row in connection.execute("PRAGMA table_info(mirror_targets)")}
-        if "strategy" not in mirror_columns:
-            # Existing targets keep replicating the whole store until the
-            # operator switches them; only new ones start with the latest runs.
-            connection.execute("ALTER TABLE mirror_targets ADD COLUMN strategy TEXT NOT NULL DEFAULT 'full'")
-        for column in ("quota_bytes INTEGER", "used_bytes INTEGER", "used_checked_at TEXT"):
-            if column.split()[0] not in mirror_columns:
-                connection.execute(f"ALTER TABLE mirror_targets ADD COLUMN {column}")
         storage_columns = {row[1] for row in connection.execute("PRAGMA table_info(storage_targets)")}
         for column in (
             "used_bytes INTEGER", "used_checked_at TEXT", "quota_bytes INTEGER", "total_bytes INTEGER",
@@ -1012,10 +1075,18 @@ def init_db() -> None:
         if "app_layout" not in storage_columns:
             connection.execute("ALTER TABLE storage_targets ADD COLUMN app_layout INTEGER NOT NULL DEFAULT 1")
             connection.execute("UPDATE storage_targets SET app_layout=0")
-        if "storage_target_id" not in mirror_columns:
-            connection.execute(
-                "ALTER TABLE mirror_targets ADD COLUMN storage_target_id INTEGER REFERENCES storage_targets(id)")
-        adopt_mirror_targets(connection)
+        if "paused" not in storage_columns:
+            connection.execute("ALTER TABLE storage_targets ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
+        copy_columns = {row[1] for row in connection.execute("PRAGMA table_info(application_policy_copies)")}
+        for column in (
+            "every_hours INTEGER NOT NULL DEFAULT 0",
+            "keep TEXT NOT NULL DEFAULT 'same' CHECK(keep IN ('latest','same','days'))",
+            "keep_days INTEGER NOT NULL DEFAULT 30", "keep_minimum INTEGER NOT NULL DEFAULT 2",
+        ):
+            if column.split()[0] not in copy_columns:
+                connection.execute(f"ALTER TABLE application_policy_copies ADD COLUMN {column}")
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mirror_targets'").fetchone():
+            mirrors_to_copies(connection)
         checker_defaults = CONFIG.get("checker", {})
         checker_interval = max(5, min(1440, int(checker_defaults.get("interval_minutes", 60))))
         checker_enabled = bool(checker_defaults.get("enabled", True))

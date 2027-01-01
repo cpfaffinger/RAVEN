@@ -5,7 +5,7 @@
 {% block content %}
 {% set admin = user.role == 'admin' %}
 {% set tab = page_tab(request, ['overview', 'settings'] if admin else ['overview']) %}
-<div class="page-head"><div><div class="title-line"><h1>Checker</h1><span class="status {{ 'success' if settings.enabled else 'stale' }}">{{ 'Automatik aktiv' if settings.enabled else 'Automatik pausiert' }}</span></div><p class="muted">Prüft alle Backups, Spiegel, Snapshots und den Speicher, alarmiert per Mail und räumt auf.</p></div></div>
+<div class="page-head"><div><div class="title-line"><h1>Checker</h1><span class="status {{ 'success' if settings.enabled else 'stale' }}">{{ 'Automatik aktiv' if settings.enabled else 'Automatik pausiert' }}</span></div><p class="muted">Prüft alle Backups, Kopien, Snapshots und den Speicher, alarmiert per Mail und räumt auf.</p></div></div>
 {% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
 {% if admin %}{{ tabs(tab, [('overview', 'Übersicht'), ('settings', 'Einstellungen')]) }}{% endif %}
 

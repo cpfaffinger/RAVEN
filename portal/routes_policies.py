@@ -16,6 +16,7 @@ import backup_schedule
 
 from core import POLICY_TARGET_RE, application_settings, checker_cleanup_configuration, db, now_iso
 from auth import audit, require_user, verify_csrf
+from routes_copies import SERVERS, free_targets, server_copies
 from rendering import policy_mail_summary, render, validated_schedule
 
 
@@ -214,6 +215,8 @@ def policy_detail(request: Request, policy_id: int):
         if not policy:
             raise HTTPException(404)
         copy_name = suggested_copy_name(connection, str(policy["name"]))
+        copies = server_copies(connection, policy_id)
+        choices = free_targets(connection, SERVERS, policy_id)
     now = backup_schedule.local_time(datetime.now().astimezone())
     _current, following = backup_schedule.schedule_window(
         now, policy["schedule_hour"], policy["schedule_minute"], policy["interval_hours"]
@@ -234,6 +237,8 @@ def policy_detail(request: Request, policy_id: int):
             "next_slot": following,
             "policy_mail_summary": policy_mail_summary(policy),
             "copy_name": copy_name,
+            "copies": copies,
+            "choices": choices,
             "cleanup_defaults": checker_cleanup_configuration(),
             "message": request.query_params.get("message", ""),
         },
@@ -372,6 +377,11 @@ def policy_duplicate(
                 "INSERT INTO policy_exclusions(policy_id,pattern,sort_order) "
                 "SELECT ?,pattern,sort_order FROM policy_exclusions WHERE policy_id=?",
                 (new_id, policy_id),
+            )
+            connection.execute(
+                "INSERT INTO backup_policy_copies(policy_id,target_id,every_hours,keep,keep_days,keep_minimum,next_run_at) "
+                "SELECT ?,target_id,every_hours,keep,keep_days,keep_minimum,next_run_at FROM backup_policy_copies "
+                "WHERE policy_id=?", (new_id, policy_id),
             )
     except sqlite3.IntegrityError as exc:
         raise HTTPException(409, "Policy-Name existiert bereits") from exc

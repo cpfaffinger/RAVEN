@@ -30,11 +30,9 @@ class SubpageTests(PortalTestCase):
 
     def test_every_tab_opens_and_an_unknown_one_falls_back(self):
         policy = self.default_policy_id()
-        mirror = self.add_mirror_target(next_run_at=hours_ahead(24))
         for path, tabs in (
             (f"/clients/{self.agent.id}", ("overview", "history", "settings")),
-            (f"/policies/{policy}", ("overview", "paths", "settings")),
-            (f"/mirrors/{mirror}", ("overview", "settings")),
+            (f"/policies/{policy}", ("overview", "paths", "storage", "settings")),
             ("/checker", ("overview", "settings")),
             ("/processes", ("services", "runs", "cleanup")),
             ("/certificates", ("overview", "challenges", "settings")),
@@ -100,7 +98,6 @@ class SubpageTests(PortalTestCase):
 
     def test_a_saved_form_returns_to_its_tab(self):
         policy = self.default_policy_id()
-        mirror = self.add_mirror_target(next_run_at=hours_ahead(24))
         cases = (
             (f"/clients/{self.agent.id}/policy", {"policy_id": policy}, f"/clients/{self.agent.id}?tab=settings&message="),
             (f"/clients/{self.agent.id}/hostname", {"source_hostname": "neu.raven.test"},
@@ -118,8 +115,6 @@ class SubpageTests(PortalTestCase):
                 self.assertTrue(response.headers["location"].startswith(target), response.headers["location"])
         form = self.form_values(self.page(f"/policies/{policy}?tab=settings"), f"/policies/{policy}")
         self.assertIn("?tab=settings&message=", self.admin.submit(f"/policies/{policy}", **form).headers["location"])
-        form = self.form_values(self.page(f"/mirrors/{mirror}?tab=settings"), f"/mirrors/{mirror}")
-        self.assertIn("?tab=settings&message=", self.admin.submit(f"/mirrors/{mirror}", **form).headers["location"])
 
     def form_values(self, page, action):
         """What a browser would send for a form nobody touched."""
@@ -137,14 +132,16 @@ class SubpageTests(PortalTestCase):
 
     def test_saving_an_untouched_form_changes_nothing(self):
         policy = self.default_policy_id()
-        mirror = self.add_mirror_target(next_run_at=hours_ahead(24))
-        ignored = {"updated_at", "updated_by", "next_run_at"}
-        for table, record, path in (
-            ("backup_policies", policy, f"/policies/{policy}"), ("mirror_targets", mirror, f"/mirrors/{mirror}"),
+        ignored = {"updated_at", "updated_by"}
+        target = self.add_storage_target()
+        copy = self.add_server_copy(target, every_hours=72, keep="days", keep_days=40, next_run_at=hours_ahead(5))
+        for table, record, path, page in (
+            ("backup_policies", policy, f"/policies/{policy}", f"/policies/{policy}?tab=settings"),
+            ("backup_policy_copies", copy, f"/policies/{policy}/copies/{target}", f"/policies/{policy}?tab=storage"),
         ):
             with self.subTest(table):
                 before = self.row(f"SELECT * FROM {table} WHERE id=?", record)
-                form = self.form_values(self.page(f"{path}?tab=settings"), path)
+                form = self.form_values(self.page(page), path)
                 self.assertEqual(self.admin.submit(path, **form).status_code, 303)
                 after = self.row(f"SELECT * FROM {table} WHERE id=?", record)
                 self.assertEqual(

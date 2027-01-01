@@ -1002,7 +1002,7 @@ class MissingHomeTests(CheckerTestCase):
         self.assertEqual(self.mails(), [])
 
 
-class MirrorFileTests(MainTestCase):
+class CopyFileTests(MainTestCase):
     def setUp(self):
         super().setUp()
         self.marked_run(self.home(), 2)
@@ -1013,72 +1013,72 @@ class MirrorFileTests(MainTestCase):
                 return_value=types.SimpleNamespace(total=100, used=10, free=90),
             )
         )
-        self.mirrors_file = self.temp / "mirrors.json"
+        self.copies_file = self.temp / "copies.json"
 
-    def write_mirror(self, **overrides):
-        mirror = {
+    def write_copy(self, **overrides):
+        copy = {
             "name": "box1", "interval_hours": 24, "last_status": "success", "last_message": "",
             "last_success_at": (self.now - timedelta(hours=1)).isoformat(),
         }
-        mirror.update(overrides)
-        self.mirrors_file.write_text(json.dumps({"mirrors": [mirror]}), encoding="utf-8")
+        copy.update(overrides)
+        self.copies_file.write_text(json.dumps({"copies": [copy]}), encoding="utf-8")
 
-    def check_mirrors(self, path=None):
-        return self.check("--mirrors-json-file", str(path or self.mirrors_file))
+    def check_copies(self, path=None):
+        return self.check("--copies-json-file", str(path or self.copies_file))
 
-    def assert_mirror_check_error(self, path=None):
+    def assert_copy_check_error(self, path=None):
         self.state_path.unlink(missing_ok=True)
         self.send_mail.reset_mock()
-        self.assertEqual(self.check_mirrors(path), 1)
+        self.assertEqual(self.check_copies(path), 1)
         users = self.state()
-        self.assertEqual(users["MIRROR_CHECK"]["status"], "ERROR")
-        self.assertEqual(users["MIRROR_CHECK"]["result"]["mode"], "replica")
+        self.assertEqual(users["COPY_CHECK"]["status"], "ERROR")
+        self.assertEqual(users["COPY_CHECK"]["result"]["mode"], "replica")
         # The rest of the check still ran.
         self.assertEqual(users["backup_web"]["status"], "OK")
         self.assertEqual(users["BACKUP_TARGET_STORAGE"]["status"], "OK")
         self.assertEqual(len(self.subjects()), 1)
-        self.assertIn("[ERROR] MIRROR_CHECK", self.bodies()[0])
+        self.assertIn("[ERROR] COPY_CHECK", self.bodies()[0])
 
-    def test_a_failed_mirror_alarms_under_its_own_name(self):
-        self.write_mirror(last_status="failure", last_message="rsync endete mit Status 10")
-        self.assertEqual(self.check_mirrors(), 1)
-        self.assertEqual(self.state()["MIRROR_box1"]["status"], "ERROR")
+    def test_a_failed_copy_alarms_under_its_own_name(self):
+        self.write_copy(last_status="failure", last_message="rsync endete mit Status 10")
+        self.assertEqual(self.check_copies(), 1)
+        self.assertEqual(self.state()["COPY_box1"]["status"], "ERROR")
         self.assertEqual(len(self.subjects()), 1)
         self.assertIn("[Backup-ALARM]", self.subjects()[0])
-        self.assertIn("[ERROR] MIRROR_box1", self.bodies()[0])
+        self.assertIn("[ERROR] COPY_box1", self.bodies()[0])
         self.assertIn("rsync endete mit Status 10", self.bodies()[0])
 
-    def test_a_healthy_mirror_stays_silent(self):
-        self.write_mirror()
-        self.assertEqual(self.check_mirrors(), 0)
-        self.assertEqual(self.state()["MIRROR_box1"]["status"], "OK")
+    def test_a_healthy_copy_stays_silent(self):
+        self.write_copy()
+        self.assertEqual(self.check_copies(), 0)
+        self.assertEqual(self.state()["COPY_box1"]["status"], "OK")
         self.send_mail.assert_not_called()
 
-    def test_a_missing_file_yields_a_mirror_check_error(self):
-        self.assert_mirror_check_error(self.temp / "missing.json")
+    def test_a_missing_file_yields_a_copy_check_error(self):
+        self.assert_copy_check_error(self.temp / "missing.json")
 
-    def test_an_unreadable_path_yields_a_mirror_check_error(self):
-        self.assert_mirror_check_error(self.temp)
+    def test_an_unreadable_path_yields_a_copy_check_error(self):
+        self.assert_copy_check_error(self.temp)
 
-    def test_invalid_content_yields_a_mirror_check_error(self):
+    def test_invalid_content_yields_a_copy_check_error(self):
         cases = {
             "not json": "{broken",
             "not an object": "[]",
-            "oversized": json.dumps({"mirrors": [], "padding": "x" * 70000}),
-            "mirror without name": json.dumps({"mirrors": [{"interval_hours": 24}]}),
-            "mirrors not a list": json.dumps({"mirrors": None}),
+            "oversized": json.dumps({"copies": [], "padding": "x" * 70000}),
+            "copy without name": json.dumps({"copies": [{"interval_hours": 24}]}),
+            "copies not a list": json.dumps({"copies": None}),
         }
         for label, content in cases.items():
             with self.subTest(label):
-                self.mirrors_file.write_text(content, encoding="utf-8")
-                self.assert_mirror_check_error()
+                self.copies_file.write_text(content, encoding="utf-8")
+                self.assert_copy_check_error()
 
     @unittest.skipUnless(os.name == "posix", "symlinks need POSIX")
-    def test_a_symlink_yields_a_mirror_check_error(self):
-        self.write_mirror()
+    def test_a_symlink_yields_a_copy_check_error(self):
+        self.write_copy()
         link = self.temp / "link.json"
-        link.symlink_to(self.mirrors_file)
-        self.assert_mirror_check_error(link)
+        link.symlink_to(self.copies_file)
+        self.assert_copy_check_error(link)
 
 
 if __name__ == "__main__":

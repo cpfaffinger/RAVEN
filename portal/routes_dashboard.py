@@ -24,7 +24,7 @@ router = APIRouter()
 
 
 ACTIVITY_LIMIT = 30
-ACTIVITY_KINDS = ("all", "backup", "application", "checker", "mirror", "snapshot", "admin")
+ACTIVITY_KINDS = ("all", "backup", "application", "checker", "copy", "snapshot", "admin")
 AUDIT_LABELS = {
     "api_token.create": "API-Token erstellt",
     "api_token.delete": "API-Token widerrufen",
@@ -37,6 +37,17 @@ AUDIT_LABELS = {
     "application_policy.create": "Applikations-Policy angelegt",
     "application_policy.delete": "Applikations-Policy gelöscht",
     "application_policy.update": "Applikations-Policy geändert",
+    "application_policy.copy_add": "Kopie einer Applikations-Policy eingetragen",
+    "application_policy.copy_delete": "Kopie einer Applikations-Policy entfernt",
+    "application_policy.copy_update": "Kopie einer Applikations-Policy geändert",
+    "application_policy.target": "Hauptziel einer Applikations-Policy geändert",
+    "policy.copy_add": "Kopie einer Policy eingetragen",
+    "policy.copy_delete": "Kopie einer Policy entfernt",
+    "policy.copy_update": "Kopie einer Policy geändert",
+    "storage_target.account_delete": "Stände eines Servers am Speicherziel gelöscht",
+    "storage_target.copy": "Kopie auf ein Speicherziel angefordert",
+    "storage_target.pause": "Speicherziel angehalten",
+    "storage_target.resume": "Speicherziel fortgesetzt",
     "storage_target.create": "Speicherziel angelegt",
     "storage_target.delete": "Speicherziel entfernt",
     "storage_target.host_key": "Hostschlüssel eines Speicherziels gepinnt",
@@ -216,21 +227,22 @@ def activity_feed(kind: str = "all", limit: int = ACTIVITY_LIMIT) -> list[dict[s
                     "detail": str(row["summary"] or ""),
                     "link": f"/checker/runs/{int(row['id'])}",
                 })
-        if kind in {"all", "mirror"}:
+        if kind in {"all", "copy"}:
             for row in connection.execute(
-                "SELECT r.id,r.status,r.summary,r.finished_at,r.mode,t.name,t.id AS target_id "
-                "FROM mirror_runs r JOIN mirror_targets t ON t.id=r.target_id "
+                "SELECT r.id,r.status,r.summary,r.finished_at,r.mode,r.kind,t.name "
+                "FROM storage_jobs r JOIN storage_targets t ON t.id=r.target_id "
                 "WHERE r.finished_at IS NOT NULL ORDER BY r.id DESC LIMIT ?",
-                (limit if kind == "mirror" else 5,),
+                (limit if kind == "copy" else 5,),
             ):
                 entries.append({
                     "at": parsed_timestamp(row["finished_at"]),
-                    "kind": "mirror",
+                    "kind": "copy",
                     "status": "success" if row["status"] == "success" else "failure",
-                    "title": "Replikation manuell" if row["mode"] == "manual" else "Replikation",
+                    "title": "Löschen am Ziel" if row["kind"] == "remove" else
+                             "Kopie manuell" if row["mode"] == "manual" else "Kopie",
                     "subject": str(row["name"]),
                     "detail": str(row["summary"] or ""),
-                    "link": f"/mirrors/runs/{int(row['id'])}",
+                    "link": f"/storage/jobs/{int(row['id'])}",
                 })
         if kind in {"all", "snapshot"}:
             for row in connection.execute(

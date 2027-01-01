@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
 import applications
+import copies as server_copies
 
 from core import HOME_ROOT, LOG, db, format_size, now_iso, parsed_timestamp
 from storage import (
@@ -44,10 +45,11 @@ TARGETS_IN_USE = (
     "SELECT target_id FROM application_policies WHERE target_id IS NOT NULL "
     "UNION SELECT target_id FROM application_policy_copies "
     "UNION SELECT target_override FROM applications WHERE target_override>0 "
-    "UNION SELECT target_id FROM application_backups WHERE target_id IS NOT NULL"
+    "UNION SELECT target_id FROM backup_policy_copies "
+    "UNION SELECT target_id FROM backups WHERE target_id IS NOT NULL"
 )
-# Measuring what a mirror left at a target takes the server behind it a while, and the mirror does it itself.
-MIRRORED_USAGE_HOURS = 7 * 24
+# Measuring the copies of servers takes a target a while, and the worker of the copies does it after every job.
+COPIED_USAGE_HOURS = 7 * 24
 
 STATE_LABELS = {
     "stored": "Vollständig", "incomplete": "Unvollständig", "missing": "Nicht mehr vorhanden",
@@ -64,7 +66,7 @@ def place(slug: str, run_id: str = "") -> str:
     """Return where the backups of an application lie at every target, the same as on this host.
 
     The store of its own keeps them apart from the accounts of the servers,
-    which a mirror brings there and deletes again.
+    which the copies of the servers bring there.
     """
     return "/".join(part for part in (applications.APPLICATION_STORE, slug, run_id) if part)
 
@@ -78,10 +80,17 @@ def settle_layout(storage: StorageAdapter, target_id: int) -> None:
     with db() as connection:
         if connection.execute("SELECT app_layout FROM storage_targets WHERE id=?", (target_id,)).fetchone()[0]:
             return
+    with db() as connection:
+        known = {row["slug"] for row in connection.execute(
+            "SELECT slug FROM applications UNION SELECT slug FROM backups WHERE kind='application'")}
+        servers = {row["username"] for row in connection.execute("SELECT username FROM clients")}
     runs = set()
     for path in storage.list_files():
         slug, _, rest = path.partition("/")
         run_id, _, name = rest.partition("/")
+        # The copies of the servers look just the same and lie at the right place already.
+        if slug in servers or (slug.startswith(server_copies.account_prefix()) and slug not in known):
+            continue
         if name and applications.SLUG_RE.fullmatch(slug) and applications.RUN_RE.fullmatch(run_id):
             runs.add((slug, run_id))
     for slug, run_id in sorted(runs):
@@ -105,8 +114,8 @@ def record(
 ) -> None:
     """Enter what was seen of a backup; what is not known any more keeps its last value."""
     connection.execute(
-        "INSERT INTO application_backups(slug,run_id,target_id,state,completed_at,size_bytes,file_count,first_seen_at,"
-        "seen_at,note) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(slug,run_id,COALESCE(target_id,0)) DO UPDATE SET "
+        "INSERT INTO backups(slug,run_id,target_id,state,completed_at,size_bytes,file_count,first_seen_at,"
+        "seen_at,note) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,slug,run_id,COALESCE(target_id,0)) DO UPDATE SET "
         "state=excluded.state,completed_at=COALESCE(excluded.completed_at,completed_at),"
         "size_bytes=COALESCE(excluded.size_bytes,size_bytes),file_count=COALESCE(excluded.file_count,file_count),"
         "seen_at=excluded.seen_at,note=excluded.note",
@@ -137,7 +146,7 @@ def index_local(slug: str) -> None:
     with LOCAL_LOCK:
         with db() as connection:
             known = {row["run_id"]: row for row in connection.execute(
-                "SELECT * FROM application_backups WHERE slug=? AND target_id IS NULL", (slug,)
+                "SELECT * FROM backups WHERE kind='application' AND slug=? AND target_id IS NULL", (slug,)
             ).fetchall()}
         present = applications.stored_runs(slug)
         seen: list[tuple[str, dict[str, Any]]] = []
@@ -163,7 +172,7 @@ def index_local(slug: str) -> None:
             # A local backup that is gone was moved or expired; there is nothing to show for it.
             for run_id in set(known) - set(present):
                 connection.execute(
-                    "DELETE FROM application_backups WHERE slug=? AND run_id=? AND target_id IS NULL", (slug, run_id)
+                    "DELETE FROM backups WHERE kind='application' AND slug=? AND run_id=? AND target_id IS NULL", (slug, run_id)
                 )
 
 
@@ -212,7 +221,7 @@ def reindex_target(target: sqlite3.Row) -> bool:
                     runs.setdefault((slug, run_id), {})[name] = size
             with db() as connection:
                 known = {(row["slug"], row["run_id"]): row for row in connection.execute(
-                    "SELECT * FROM application_backups WHERE target_id=?", (target_id,)
+                    "SELECT * FROM backups WHERE kind='application' AND target_id=?", (target_id,)
                 ).fetchall()}
             seen: list[tuple[str, str, dict[str, Any]]] = []
             for (slug, run_id), files in runs.items():
@@ -251,10 +260,10 @@ def reindex_target(target: sqlite3.Row) -> bool:
             if (slug, run_id) in runs:
                 continue
             if before["state"] == "deleting":
-                connection.execute("DELETE FROM application_backups WHERE id=?", (before["id"],))
+                connection.execute("DELETE FROM backups WHERE id=?", (before["id"],))
             else:
                 connection.execute(
-                    "UPDATE application_backups SET state='missing',note='Am Ziel nicht mehr gefunden' WHERE id=?",
+                    "UPDATE backups SET state='missing',note='Am Ziel nicht mehr gefunden' WHERE id=?",
                     (before["id"],),
                 )
         connection.execute(
@@ -262,22 +271,30 @@ def reindex_target(target: sqlite3.Row) -> bool:
             "used_checked_at=CASE WHEN ? IS NULL THEN used_checked_at ELSE ? END WHERE id=?",
             (method, used, used, now_iso(), target_id),
         )
+    try:
+        servers = server_copies.index_target(target)
+    except Exception as exc:
+        LOG.warning("Server-Backups am Speicherziel %s nicht gelesen: %s", target["name"], exc)
+        finish_index(target_id, "error", f"Server-Backups nicht gelesen: {readable(exc)}")
+        # What the applications have there is up to date all the same.
+        return True
     complete = sum(entry["state"] == "stored" for _slug, _run_id, entry in seen)
     missing = sum(key not in runs and row["state"] != "deleting" for key, row in known.items())
-    finish_index(target_id, "ok", f"{complete} vollständige Backups"
+    finish_index(target_id, "ok", f"{complete + (servers or 0)} vollständige Backups"
                  + (f", {len(seen) - complete} unvollständig" if len(seen) > complete else "")
                  + (f", {missing} fehlen" if missing else ""))
     return True
 
 
 def usage_due(target: sqlite3.Row) -> bool:
-    """Tell whether a re-index has to measure a target or a mirror does so anyway."""
+    """Tell whether a re-index has to measure a target or the copies of servers do so anyway."""
     with db() as connection:
-        mirrored = connection.execute(
-            "SELECT 1 FROM mirror_targets WHERE storage_target_id=? AND enabled=1", (target["id"],)).fetchone()
+        copied = connection.execute(
+            "SELECT 1 FROM backup_policy_copies c JOIN storage_targets t ON t.id=c.target_id "
+            "WHERE t.id=? AND t.paused=0", (target["id"],)).fetchone()
     measured = parsed_timestamp(target["used_checked_at"])
-    return not mirrored or not measured \
-        or datetime.now(timezone.utc) - measured >= timedelta(hours=MIRRORED_USAGE_HOURS)
+    return not copied or not measured or bool(target["reindex_requested"]) \
+        or datetime.now(timezone.utc) - measured >= timedelta(hours=COPIED_USAGE_HOURS)
 
 
 def finish_index(target_id: int, status: str, message: str) -> None:
@@ -388,7 +405,7 @@ def fetched_source(row: sqlite3.Row) -> Iterator[tuple[str, dict[str, int]]]:
 def transfer_state(row_id: int, status: str, error: str = "") -> None:
     with db() as connection:
         connection.execute(
-            "UPDATE application_backups SET transfer_status=?,transfer_error=?,transfer_at=? WHERE id=?",
+            "UPDATE backups SET transfer_status=?,transfer_error=?,transfer_at=? WHERE id=?",
             (status, error[:500], now_iso(), row_id),
         )
 
@@ -479,10 +496,10 @@ def transfer(row: sqlite3.Row, target: sqlite3.Row, copies: list[sqlite3.Row]) -
             store_at(row, target, source, expected)
             store_copies(row, copies, source, expected)
         with db() as connection:
-            connection.execute("UPDATE application_backups SET state='deleting' WHERE id=?", (row["id"],))
+            connection.execute("UPDATE backups SET state='deleting' WHERE id=?", (row["id"],))
         remove_local(slug, run_id)
         with db() as connection:
-            connection.execute("DELETE FROM application_backups WHERE id=?", (row["id"],))
+            connection.execute("DELETE FROM backups WHERE id=?", (row["id"],))
     except StorageStopped:
         transfer_state(row["id"], "")
     except Exception as exc:
@@ -493,7 +510,7 @@ def transfer(row: sqlite3.Row, target: sqlite3.Row, copies: list[sqlite3.Row]) -
 def stored_backups(slug: str) -> list[sqlite3.Row]:
     with db() as connection:
         return connection.execute(
-            "SELECT * FROM application_backups WHERE slug=? AND state='stored' ORDER BY run_id", (slug,)
+            "SELECT * FROM backups WHERE kind='application' AND slug=? AND state='stored' ORDER BY run_id", (slug,)
         ).fetchall()
 
 
@@ -502,8 +519,13 @@ def move_finished(application: sqlite3.Row) -> None:
     if not application["effective_target_id"]:
         return
     target = load_target(application["effective_target_id"])
+    if target["paused"]:
+        return
     with db() as connection:
-        copies = applications.copy_targets(connection, application["policy_id"], application["effective_target_id"])
+        # Any other rhythm or retention than that of the main place is up to copy_onward.
+        copies = [row for row in applications.copy_targets(
+            connection, application["policy_id"], application["effective_target_id"]
+        ) if not row["paused"] and not row["every_hours"] and row["keep"] == "same"]
     for row in stored_backups(application["slug"]):
         if applications.APPLICATION_STOP.is_set():
             return
@@ -519,37 +541,49 @@ def copy_onward(application: sqlite3.Row) -> None:
     """
     slug, main_id = str(application["slug"]), application["effective_target_id"]
     with db() as connection:
-        copies = applications.copy_targets(connection, application["policy_id"], main_id)
+        copies = [
+            row for row in applications.copy_targets(connection, application["policy_id"], main_id) if not row["paused"]]
     rows = stored_backups(slug)
     # These still wait for their way to the main target, which comes first.
     moving = {row["run_id"] for row in rows if row["target_id"] is None} if main_id else set()
-    expired = {row["run_id"] for row in expired_backups(application, datetime.now(timezone.utc))} \
-        if application["cleanup_enabled"] else set()
+    now = datetime.now(timezone.utc)
+    expired = {row["run_id"] for row in outlived(application, rows, now)} if application["cleanup_enabled"] else set()
     with db() as connection:
         leaving = {(row["run_id"], row["target_id"]) for row in connection.execute(
-            "SELECT run_id,target_id FROM application_backups WHERE slug=? AND state='deleting'", (slug,)
+            "SELECT run_id,target_id FROM backups WHERE kind='application' AND slug=? AND state='deleting'", (slug,)
         ).fetchall()}
     places: dict[str, dict[int | None, sqlite3.Row]] = {}
     for row in rows:
         if row["run_id"] not in moving | expired:
             places.setdefault(row["run_id"], {})[row["target_id"]] = row
+    wanted = {}
+    for target in copies:
+        worth = worth_copying(target, [next(iter(there.values())) for there in places.values()], now)
+        if not copy_due(target, rows, now):
+            # A round brings everything there is, so what is older than the newest one there failed in the last.
+            newest = max(row["run_id"] for row in rows if row["target_id"] == target["id"])
+            worth = {run_id for run_id in worth if run_id < newest}
+        wanted[target["id"]] = worth
     # Newest first: if time or space runs out, the latest backup has its copies.
     pending: list[tuple[sqlite3.Row, list[sqlite3.Row]]] = []
     for run_id, there in sorted(places.items(), reverse=True):
-        lacking = [target for target in copies if target["id"] not in there and (run_id, target["id"]) not in leaving]
+        lacking = [
+            target for target in copies if target["id"] not in there and (run_id, target["id"]) not in leaving
+            and run_id in wanted[target["id"]]
+        ]
         if lacking:
             pending.append((there.get(main_id) or next(iter(there.values())), lacking))
     with db() as connection:
         # An error stands as long as there is something left to do.
         connection.execute(
-            "UPDATE application_backups SET transfer_status='',transfer_error='' WHERE slug=? AND transfer_error<>'' "
+            "UPDATE backups SET transfer_status='',transfer_error='' WHERE slug=? AND transfer_error<>'' "
             f"AND id NOT IN ({','.join('?' for _ in pending)}) AND NOT (target_id IS NULL AND ?)",
             (slug, *(row["id"] for row, _lacking in pending), bool(main_id)),
         )
     unreachable: dict[int, str] = {}
     if pending:
         # Asked once and first: fetching a backup for a target that does not answer is wasted.
-        for target in copies:
+        for target in {target["id"]: target for _row, lacking in pending for target in lacking}.values():
             try:
                 with opened(target) as storage:
                     storage.list_files(place(slug))
@@ -578,14 +612,8 @@ def copy_onward(application: sqlite3.Row) -> None:
         transfer_state(row["id"], "failed" if errors else "", "; ".join(errors))
 
 
-def expired_backups(
-    application: sqlite3.Row, now: datetime, unknown: set[int] | None = None,
-) -> list[sqlite3.Row]:
-    """Return the complete backups of an application that outlived its retention, wherever they lie.
-
-    What lies at an ``unknown`` target neither expires nor counts as kept.
-    """
-    rows = [row for row in stored_backups(application["slug"]) if row["target_id"] not in (unknown or set())]
+def outlived(application: sqlite3.Row, rows: list[sqlite3.Row], now: datetime) -> list[sqlite3.Row]:
+    """Return which of these complete backups outlived the retention of an application, wherever they lie."""
     newest = sorted({row["run_id"] for row in rows}, reverse=True)
     kept = set(newest[:max(1, int(application["effective_minimum_backups"]))])
     cutoff = now - timedelta(days=int(application["effective_retention_days"]))
@@ -593,6 +621,58 @@ def expired_backups(
         row for row in rows
         if row["run_id"] not in kept and row["completed_at"] and parsed_timestamp(row["completed_at"]) < cutoff
     ]
+
+
+def copy_due(target: sqlite3.Row, rows: list[sqlite3.Row], now: datetime) -> bool:
+    """Tell whether the rhythm of a copy allows another one; the last one is the newest entry of its target."""
+    arrived = [parsed_timestamp(row["first_seen_at"]) for row in rows if row["target_id"] == target["id"]]
+    return not target["every_hours"] or not arrived \
+        or now - max(arrived) >= timedelta(hours=target["every_hours"], minutes=-5)
+
+
+def worth_copying(target: sqlite3.Row, rows: list[sqlite3.Row], now: datetime) -> set[str]:
+    """Name the backups a copy would not delete again at once."""
+    return {row["run_id"] for row in rows} - {row["run_id"] for row in outlived_copies(target, rows, now)}
+
+
+def outlived_copies(target: sqlite3.Row, rows: list[sqlite3.Row], now: datetime) -> list[sqlite3.Row]:
+    """Return which of the backups at one target its copy does not keep any longer."""
+    if target["keep"] == "same":
+        return []
+    ordered = sorted(rows, key=lambda row: row["run_id"], reverse=True)
+    if target["keep"] == "latest":
+        return ordered[1:]
+    cutoff = now - timedelta(days=int(target["keep_days"]))
+    return [row for row in ordered[max(1, int(target["keep_minimum"])):]
+            if row["completed_at"] and parsed_timestamp(row["completed_at"]) < cutoff]
+
+
+def expired_backups(
+    application: sqlite3.Row, now: datetime, unknown: set[int] | None = None,
+) -> list[sqlite3.Row]:
+    """Return the complete backups of an application that may go.
+
+    A copy with a retention of its own follows that one, everything else the
+    one of the application. Such a copy may have been the main place before, so
+    what lies nowhere else stays there as long as the application keeps it. What lies at an ``unknown`` target neither expires
+    nor counts as kept.
+    """
+    with db() as connection:
+        own = {row["id"]: row for row in applications.copy_targets(
+            connection, application["policy_id"], application["effective_target_id"]) if row["keep"] != "same"}
+    places: dict[int | None, list[sqlite3.Row]] = {}
+    for row in stored_backups(application["slug"]):
+        if row["target_id"] not in (unknown or set()):
+            places.setdefault(row["target_id"], []).append(row)
+    everything = [row for rows in places.values() for row in rows]
+    spare = {row["run_id"] for row in places.get(application["effective_target_id"], [])}
+    if application["cleanup_enabled"]:
+        spare |= {row["run_id"] for row in outlived(application, everything, now)}
+    expired = [row for target_id, target in own.items() for row in outlived_copies(target, places.pop(target_id, []), now)
+               if row["run_id"] in spare]
+    if application["cleanup_enabled"]:
+        expired += outlived(application, [row for rows in places.values() for row in rows], now)
+    return expired
 
 
 def apply_retention(application: sqlite3.Row, fresh: set[int], now: datetime | None = None) -> int:
@@ -603,36 +683,38 @@ def apply_retention(application: sqlite3.Row, fresh: set[int], now: datetime | N
     backups that are meant to stay have to exist. A target that does not answer
     is left out, so it cannot stop the others from being cleaned up.
     """
-    if not application["cleanup_enabled"]:
-        return 0
     now = now or datetime.now(timezone.utc)
     slug = str(application["slug"])
-    expired = expired_backups(application, now)
+    with db() as connection:
+        # Someone may be bringing a backup back from there.
+        paused = {row["id"] for row in connection.execute("SELECT id FROM storage_targets WHERE paused=1").fetchall()}
+    expired = expired_backups(application, now, paused)
     if expired:
         with db() as connection:
             involved = {row["target_id"] for row in connection.execute(
-                "SELECT DISTINCT target_id FROM application_backups WHERE slug=? AND state='stored' "
+                "SELECT DISTINCT target_id FROM backups WHERE kind='application' AND slug=? AND state='stored' "
                 "AND target_id IS NOT NULL", (slug,),
             ).fetchall()}
-        for target_id in involved - fresh:
+        for target_id in involved - fresh - paused:
             if reindex_target(load_target(target_id)):
                 fresh.add(target_id)
-        expired = expired_backups(application, now, involved - fresh)
+        expired = expired_backups(application, now, involved - fresh | paused)
     with db() as connection:
         # Left over from a deletion that was interrupted, and runs that never got finished.
-        expired += connection.execute(
-            "SELECT * FROM application_backups WHERE slug=? AND state='deleting'", (slug,)
-        ).fetchall()
-        if not applications.open_run(connection, application["id"]):
+        expired += [row for row in connection.execute(
+            "SELECT * FROM backups WHERE kind='application' AND slug=? AND state='deleting'", (slug,)
+        ).fetchall() if row["target_id"] not in paused]
+        if application["cleanup_enabled"] and not applications.open_run(connection, application["id"]):
             expired += connection.execute(
-                "SELECT * FROM application_backups WHERE slug=? AND state='incomplete' AND target_id IS NULL "
+                "SELECT * FROM backups WHERE kind='application' AND slug=? AND state='incomplete' AND target_id IS NULL "
                 # One that was complete before is damaged, not unfinished; a person decides on it.
                 "AND completed_at IS NULL AND first_seen_at<?", (slug, (now - timedelta(hours=INCOMPLETE_HOURS)).isoformat()),
             ).fetchall()
         # A backup that vanished stays visible for as long as it should have existed.
         connection.execute(
-            "DELETE FROM application_backups WHERE slug=? AND state='missing' AND completed_at<?",
-            (slug, (now - timedelta(days=int(application["effective_retention_days"]))).isoformat()),
+            "DELETE FROM backups WHERE kind='application' AND slug=? AND state='missing' AND completed_at<? AND ?",
+            (slug, (now - timedelta(days=int(application["effective_retention_days"]))).isoformat(),
+             bool(application["cleanup_enabled"])),
         )
     removed, failure = 0, None
     for row in expired:
@@ -653,7 +735,7 @@ def apply_retention(application: sqlite3.Row, fresh: set[int], now: datetime | N
 
 def remove_backup(row: sqlite3.Row) -> None:
     with db() as connection:
-        connection.execute("UPDATE application_backups SET state='deleting' WHERE id=?", (row["id"],))
+        connection.execute("UPDATE backups SET state='deleting' WHERE id=?", (row["id"],))
     if row["target_id"] is None:
         remove_local(row["slug"], row["run_id"])
     else:
@@ -661,7 +743,7 @@ def remove_backup(row: sqlite3.Row) -> None:
             remove_folder(storage, place(row["slug"], row["run_id"]), applications.MARKER)
         changed_use(int(row["target_id"]), -int(row["size_bytes"] or 0))
     with db() as connection:
-        connection.execute("DELETE FROM application_backups WHERE id=?", (row["id"],))
+        connection.execute("DELETE FROM backups WHERE id=?", (row["id"],))
 
 
 def reindex_due(target: sqlite3.Row) -> bool:
@@ -700,7 +782,7 @@ def finish_deletions() -> None:
     """Complete local deletions that were interrupted, also of applications that are gone by now."""
     with db() as connection:
         rows = connection.execute(
-            "SELECT * FROM application_backups WHERE state='deleting' AND target_id IS NULL"
+            "SELECT * FROM backups WHERE kind='application' AND state='deleting' AND target_id IS NULL"
         ).fetchall()
     for row in rows:
         try:
@@ -763,7 +845,7 @@ def housekeeping() -> None:
             connection.execute("UPDATE applications SET storage_error=? WHERE id=?", (error, application["id"]))
     if removed:
         with db() as connection:
-            waiting = connection.execute("SELECT 1 FROM application_backups WHERE transfer_error<>'' LIMIT 1").fetchone()
+            waiting = connection.execute("SELECT 1 FROM backups WHERE transfer_error<>'' LIMIT 1").fetchone()
         if waiting:
             # There is room now that was not there when the copies were made.
             applications.APPLICATION_WAKEUP.set()
@@ -772,7 +854,7 @@ def housekeeping() -> None:
 def reset_interrupted() -> None:
     """Forget transfers the last process did not finish; the worker starts them again."""
     with db() as connection:
-        connection.execute("UPDATE application_backups SET transfer_status='' WHERE transfer_status='running'")
+        connection.execute("UPDATE backups SET transfer_status='' WHERE transfer_status='running'")
 
 
 def application_loop() -> None:
@@ -791,8 +873,8 @@ def inventory(connection: sqlite3.Connection, where: str, *params: Any) -> list[
         {**dict(row), "place": row["target_name"] or "RAVEN-Server", "state_label": STATE_LABELS[row["state"]]}
         for row in connection.execute(
             "SELECT b.*,t.name AS target_name,a.id AS application_id,a.name AS application_name "
-            "FROM application_backups b LEFT JOIN storage_targets t ON t.id=b.target_id "
-            f"LEFT JOIN applications a ON a.slug=b.slug WHERE {where} ORDER BY b.run_id DESC,b.target_id", params,
+            "FROM backups b LEFT JOIN storage_targets t ON t.id=b.target_id "
+            f"LEFT JOIN applications a ON a.slug=b.slug AND b.kind='application' WHERE {where} ORDER BY b.run_id DESC,b.target_id", params,
         ).fetchall()
     ]
 
@@ -827,10 +909,10 @@ def application_states(unreadable: dict[str, str]) -> dict[str, Any]:
                 "ORDER BY id DESC LIMIT 1", (row["id"],),
             ).fetchone()
             newest = connection.execute(
-                "SELECT MAX(completed_at) FROM application_backups WHERE slug=? AND state='stored'", (row["slug"],)
+                "SELECT MAX(completed_at) FROM backups WHERE kind='application' AND slug=? AND state='stored'", (row["slug"],)
             ).fetchone()[0]
             stuck = connection.execute(
-                "SELECT transfer_error FROM application_backups WHERE slug=? AND transfer_error<>'' "
+                "SELECT transfer_error FROM backups WHERE kind='application' AND slug=? AND transfer_error<>'' "
                 "ORDER BY run_id DESC LIMIT 1", (row["slug"],),
             ).fetchone()
             states.append({

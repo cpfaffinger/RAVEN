@@ -15,9 +15,10 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 import applications
 import backup_schedule
 
-from application_inventory import index_local, inventory, usable
+from application_inventory import index_local, inventory
 from core import db, now_iso, token_hash
 from auth import audit, require_user, verify_csrf
+from routes_copies import APPLICATIONS, application_copies, free_targets
 from rendering import render, validated_schedule
 from routes_policies import validated_exclusion, validated_policy_path, validated_retention
 
@@ -96,16 +97,6 @@ def choose_target(connection: sqlite3.Connection, value: str) -> int | None:
     if target_id and not connection.execute("SELECT 1 FROM storage_targets WHERE id=?", (target_id,)).fetchone():
         raise HTTPException(404, "Speicherziel nicht gefunden")
     return target_id
-
-
-def save_copies(connection: sqlite3.Connection, policy_id: int, main_id: int | None, values: list[str]) -> None:
-    """Store which targets get a copy. The main place itself is left out: it already has the backup."""
-    chosen = {choose_target(connection, value) for value in values} - {None, main_id}
-    connection.execute("DELETE FROM application_policy_copies WHERE policy_id=?", (policy_id,))
-    connection.executemany(
-        "INSERT INTO application_policy_copies(policy_id,target_id) VALUES(?,?)",
-        [(policy_id, target_id) for target_id in sorted(chosen)],
-    )
 
 
 def copy_names(connection: sqlite3.Connection, policy_id: int, main_id: int | None) -> list[str]:
@@ -304,8 +295,6 @@ def application_policy_create(
     cleanup_enabled: str | None = Form(None),
     retention_days: int = Form(7),
     minimum_backups_to_keep: int = Form(3),
-    target_id: str = Form(""),
-    copy_ids: list[str] = Form([]),
     mail_on_success: str | None = Form(None),
     mail_on_failure: str | None = Form(None),
     csrf_token: str = Form(...),
@@ -316,16 +305,14 @@ def application_policy_create(
     values = {**validated_policy(form), "schedule_since": now_iso(), "created_at": now_iso(), "updated_at": now_iso()}
     try:
         with db() as connection:
-            values["target_id"] = choose_target(connection, target_id)
             policy_id = connection.execute(
                 f"INSERT INTO application_policies({','.join(values)}) VALUES({','.join('?' for _ in values)})",
                 tuple(values.values()),
             ).lastrowid
-            save_copies(connection, policy_id, values["target_id"], copy_ids)
     except sqlite3.IntegrityError as exc:
         raise HTTPException(409, "Eine Policy mit diesem Namen gibt es bereits") from exc
     audit(request, "application_policy.create", values["name"], user_id=user["id"])
-    return back(f"/applications/policies/{policy_id}", "Policy angelegt")
+    return back(f"/applications/policies/{policy_id}?tab=storage", "Policy angelegt. Jetzt die Ablage festlegen")
 
 
 @router.get("/applications/policies/{policy_id}", response_class=HTMLResponse)
@@ -338,11 +325,11 @@ def application_policy_detail(request: Request, policy_id: int):
         ).fetchall()
         targets = target_choices(connection)
         place = target_name(connection, policy["target_id"])
-        copies = applications.copy_targets(connection, policy_id, policy["target_id"])
+        copies = application_copies(connection, policy_id)
+        choices = free_targets(connection, APPLICATIONS, policy_id, policy["target_id"])
     window = applications.schedule_window(policy, applications.local_now())
     return render(request, "application_policy.html", {
-        "policy": {**dict(policy), "copy_ids": [row["id"] for row in copies]}, "applications": assigned,
-        "copies": [row["name"] for row in copies], "schedule": applications.describe_schedule(policy),
+        "policy": policy, "applications": assigned, "copies": copies, "choices": choices, "schedule": applications.describe_schedule(policy),
         "retention": retention_text(policy), "next_slot": window[1] if window else None,
         "targets": targets, "place": place,
         "interval_choices": backup_schedule.INTERVAL_CHOICES,
@@ -364,8 +351,6 @@ def application_policy_update(
     cleanup_enabled: str | None = Form(None),
     retention_days: int = Form(7),
     minimum_backups_to_keep: int = Form(3),
-    target_id: str = Form(""),
-    copy_ids: list[str] = Form([]),
     mail_on_success: str | None = Form(None),
     mail_on_failure: str | None = Form(None),
     csrf_token: str = Form(...),
@@ -377,7 +362,6 @@ def application_policy_update(
     try:
         with db() as connection:
             policy = require_policy(connection, policy_id)
-            values["target_id"] = choose_target(connection, target_id)
             if any(policy[field] != values[field] for field in SCHEDULE_FIELDS):
                 # A new time applies from its next occurrence, not for the one already past.
                 values["schedule_since"] = now_iso()
@@ -385,12 +369,28 @@ def application_policy_update(
                 f"UPDATE application_policies SET {','.join(f'{key}=?' for key in values)} WHERE id=?",
                 (*values.values(), policy_id),
             )
-            save_copies(connection, policy_id, values["target_id"], copy_ids)
     except sqlite3.IntegrityError as exc:
         raise HTTPException(409, "Eine Policy mit diesem Namen gibt es bereits") from exc
     audit(request, "application_policy.update", values["name"], user_id=user["id"])
     applications.APPLICATION_WAKEUP.set()
     return back(f"/applications/policies/{policy_id}?tab=settings", "Policy gespeichert")
+
+
+@router.post("/applications/policies/{policy_id}/target")
+def application_policy_target(request: Request, policy_id: int, target_id: str = Form(""), csrf_token: str = Form(...)):
+    """Set the main place of the backups; a copy that goes there already becomes it."""
+    user = require_user(request, admin=True)
+    verify_csrf(user, csrf_token)
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        policy = require_policy(connection, policy_id)
+        chosen = choose_target(connection, target_id)
+        connection.execute("UPDATE application_policies SET target_id=?,updated_at=? WHERE id=?", (chosen, now_iso(), policy_id))
+        connection.execute("DELETE FROM application_policy_copies WHERE policy_id=? AND target_id=?", (policy_id, chosen))
+        name = target_name(connection, chosen)
+    audit(request, "application_policy.target", policy["name"], name or "RAVEN-Server", user_id=user["id"])
+    applications.APPLICATION_WAKEUP.set()
+    return back(f"/applications/policies/{policy_id}?tab=storage", f"Hauptziel ist jetzt {name or 'der RAVEN-Server'}")
 
 
 @router.post("/applications/policies/{policy_id}/delete")

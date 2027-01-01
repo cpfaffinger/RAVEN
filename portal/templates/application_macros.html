@@ -2,7 +2,7 @@
 {% from "forms.html" import clock, interval_select, option %}
 {# Fields and tables the pages of the application backups share. #}
 
-{% macro policy_fields(policy, choices, targets) -%}
+{% macro policy_fields(policy, choices) -%}
 <div class="setting"><div><h2>Bezeichnung</h2></div><div class="setting-body">
   <label>Name<input name="name" value="{{ policy.name }}" minlength="2" maxlength="80" required placeholder="Dreimal täglich"></label>
   <label>Beschreibung<input name="description" value="{{ policy.description }}" maxlength="1000"></label>
@@ -21,10 +21,6 @@
     <label>Frist in Tagen<input type="number" name="retention_days" min="1" max="3650" value="{{ policy.retention_days }}" required></label>
     <label>Mindestens behaltene Stände<small>Unabhängig vom Alter</small><input type="number" name="minimum_backups_to_keep" min="1" max="100" value="{{ policy.minimum_backups_to_keep }}" required></label>
   </div>
-</div></div>
-<div class="setting"><div><h2>Ablage</h2><p class="muted">Jedes Backup landet zuerst auf dem RAVEN-Server. Ein Speicherziel als Hauptziel bekommt es nach dem Abschluss, hier verschwindet es dann.</p>{% if targets %}<p class="muted">Was am Hauptziel liegt, kopiert RAVEN auf alle weiteren Ziele, auch bereits vorhandene Stände. Die Aufbewahrung gilt überall gleich.</p>{% endif %}</div><div class="setting-body">
-  <label>Hauptziel<select name="target_id"><option value="">RAVEN-Server</option>{% for target in targets %}<option value="{{ target.id }}"{% if target.id == policy.target_id %} selected{% endif %}>{{ target.name }}</option>{% endfor %}</select></label>
-  {% if targets %}<div class="options"><p class="muted">Kopien auf weitere Ziele</p>{% for target in targets %}<label><input type="checkbox" name="copy_ids" value="{{ target.id }}"{% if target.id in (policy.copy_ids or []) %} checked{% endif %}><span>{{ target.name }}</span></label>{% endfor %}</div>{% else %}<p class="muted">Weitere Ziele stehen hier zur Wahl, sobald unter <a href="/storage">Speicherziele</a> eines angelegt ist.</p>{% endif %}
 </div></div>
 <div class="setting"><div><h2>Mail</h2><p class="muted">Empfänger sind die Portal-Benutzer mit aktivierter Mailoption.</p></div><div class="setting-body options">
   {{ option('mail_on_success', 'Bei erfolgreichem Backup', policy.mail_on_success) }}
@@ -60,9 +56,10 @@
 
 {# Who stores something at a target, each with a link. #}
 {% macro target_users(target) -%}
-{%- for item in target.mirrors %}<a href="/mirrors/{{ item.id }}">Spiegel {{ item.name }}</a>{{ ', ' if not loop.last or target.applications }}{% endfor -%}
+{%- for item in target.copies %}<a href="/policies/{{ item.policy_id }}?tab=storage">{{ item.policy_name }}</a> ({{ item.servers }} {{ 'Server' }}){{ ', ' if not loop.last or target.policies or target.applications }}{% endfor -%}
+{%- for item in target.policies %}<a href="/applications/policies/{{ item.id }}?tab=storage">{{ item.name }}</a>{{ ', ' if not loop.last or target.applications }}{% endfor -%}
 {%- for item in target.applications %}<a href="/applications/{{ item.id }}">{{ item.name }}</a>{{ ', ' if not loop.last }}{% endfor -%}
-{%- if not target.mirrors and not target.applications %}{{ 'noch niemandem' if not target.policies else 'keiner Applikation' }}{% endif -%}
+{%- if not target.copies and not target.policies and not target.applications %}noch niemandem{% endif -%}
 {%- endmacro %}
 
 {% macro backup_table(backups, with_application=false) -%}
