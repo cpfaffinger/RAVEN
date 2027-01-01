@@ -169,7 +169,9 @@ def put(run, ticket, path, expected, still_valid, finishing):
                     raise Refused("die Datei ist unvollständig oder beschädigt")
             elif expected is None:
                 raise Refused("ohne Größe nur für .zst-Dateien")
-            os.fsync(target)
+            if ticket.get("durable"):
+                # Not at every target: a busy one takes seconds for each file, and a copy by rsync does not wait either.
+                os.fsync(target)
             with finishing():
                 still_valid()
                 # Several files at once may each have fitted in by itself.

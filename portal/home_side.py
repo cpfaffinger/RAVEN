@@ -80,7 +80,7 @@ def ask(username: str, action: str, **order: Any) -> None:
 
 def grant(username: str, ticket: str, expires: datetime, root: Path, run_id: str, key: str) -> None:
     """Let a key write into one run folder below ``root``, which belongs to the account."""
-    ask(username, "grant", ticket=ticket, root=str(root), run=run_id, room=None, expires=int(expires.timestamp()),
+    ask(username, "grant", ticket=ticket, root=str(root), run=run_id, room=None, durable=True, expires=int(expires.timestamp()),
         marker=tickets.MARKER, public_key=tickets.public_key(key), receiver=tickets.RECEIVER.read_text(encoding="utf-8"))
 
 

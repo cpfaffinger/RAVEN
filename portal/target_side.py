@@ -36,14 +36,16 @@ def private_folder(path):
         os.chmod(path, 0o700)
 
 
-def replace(path, content, mode):
+def replace(path, content, mode, durable=False):
+    """Write a file in one go. To wait for the disk as well takes minutes at a busy target."""
     temporary = "%s.raven-%d" % (path, os.getpid())
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8", errors="surrogateescape") as handle:
             handle.write(content)
             handle.flush()
-            os.fsync(handle.fileno())
+            if durable:
+                os.fsync(handle.fileno())
         os.rename(temporary, path)
     except BaseException:
         os.unlink(temporary)
@@ -78,7 +80,8 @@ def change_keys(withdrawn, added=""):
     if after != before:
         if not os.path.isdir(private):
             os.mkdir(private, 0o700)
-        replace(path, after, 0o600)
+        # Tickets are of no use after a crash, but a key somebody else entered must survive one.
+        replace(path, after, 0o600, durable=any(not COMMENT.search(line) for line in lines))
 
 
 def drop_expired(folder):
@@ -108,7 +111,7 @@ def grant(order, base):
         private_folder(run)
     if os.path.lexists(os.path.join(run, order["marker"])):
         raise Problem("dieser Lauf ist dort bereits abgeschlossen")
-    allowed = {name: order[name] for name in ("run", "expires", "room", "root") if name in order}
+    allowed = {name: order[name] for name in ("run", "expires", "room", "root", "durable") if name in order}
     replace(os.path.join(base, "tickets", order["ticket"]), json.dumps(allowed), 0o600)
     change_keys((), 'restrict,expiry-time="%s",command="python3 -I %s %s" %s raven-ticket:%s' % (
         time.strftime("%Y%m%d%H%M%SZ", time.gmtime(order["expires"])), receiver, order["ticket"],

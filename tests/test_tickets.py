@@ -1129,6 +1129,19 @@ class ReceiverTests(ServerTestCase):
         self.assertIn("nimmt nur mit Zugangsticket an", command["message"])
         self.assertIn("kaputt", command["message"])
 
+    def test_only_this_host_waits_for_its_disk(self):
+        """A busy target takes minutes to confirm a handful of small files."""
+        said = {}
+        for target_id in (None, self.target_id):
+            self.execute("UPDATE backup_policies SET target_id=?,direct=1", target_id)
+            with mock.patch.object(backup_job, "seal_direct", side_effect=RuntimeError("bis hierher")):
+                self.backup(expected=2)
+            ticket = self.rows("SELECT * FROM storage_tickets ORDER BY created_at")[-1]
+            self.assertEqual(ticket["target_id"], target_id)
+            found = [path for place in (self.home, self.place) for path in place.rglob(f"tickets/{ticket['id']}")]
+            said[target_id] = json.loads(found[0].read_text()).get("durable")
+        self.assertEqual(said, {None: True, self.target_id: None})
+
     def test_a_portal_that_is_away_for_a_moment_costs_no_backup(self):
         self.execute("UPDATE clients SET receiver='only'")
         real, asked = self.urlopen, []
