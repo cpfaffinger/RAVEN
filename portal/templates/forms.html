@@ -46,16 +46,10 @@
 </div></div>
 {%- endmacro %}
 
-{% macro mirror_fields(target, strategies, max_days, presets=none) -%}
-<div class="setting"><div><h2>Verbindung</h2><p class="muted">Der private Schlüssel wird verschlüsselt gespeichert und nie wieder angezeigt.{% if target.id %} Eine neue Adresse verwirft den gepinnten Hostschlüssel.{% endif %}</p></div><div class="setting-body">
-  <label>Name<input name="name" value="{{ target.name }}" minlength="3" maxlength="60" required placeholder="Mirror 30 Tage"></label>
-  <div class="form-grid">
-    <label>Hostname<input name="host" value="{{ target.host }}" required maxlength="253" placeholder="mirror.example.com"></label>
-    <label>SSH-Port<input type="number" name="ssh_port" min="1" max="65535" value="{{ target.ssh_port }}" required></label>
-    <label>Benutzer<input name="username" value="{{ target.username }}" required pattern="[a-z_][a-z0-9_-]{0,31}" placeholder="raven"></label>
-    <label>Zielpfad<input name="remote_path" value="{{ target.remote_path }}" required placeholder="/srv/raven-mirror"></label>
-  </div>
-  <label>{{ 'Neuer privater SSH-Schlüssel' if target.id else 'Privater SSH-Schlüssel' }}<small>{{ 'Leer lassen, um den gespeicherten Schlüssel beizubehalten' if target.id else 'OpenSSH-Format' }}</small><textarea name="private_key" rows="4" {% if not target.id %}required{% endif %} placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></label>
+{% macro mirror_fields(target, choices, strategies, max_days, presets=none) -%}
+<div class="setting"><div><h2>Ziel</h2><p class="muted">Adresse, Schlüssel, Hostschlüssel und Kontingent gehören zum Speicherziel und werden dort gepflegt.</p></div><div class="setting-body">
+  <label>Name<input name="name" value="{{ target.name }}" minlength="3" maxlength="60" required placeholder="Zweite Kopie"></label>
+  <label>Speicherziel<small>Braucht SSH-Zugang mit Schlüssel und einen absoluten Zielordner</small><select name="storage_target_id" required>{% for item in choices %}<option value="{{ item.id }}"{% if item.id == target.storage_target_id %} selected{% endif %}>{{ item.name }}</option>{% endfor %}</select></label>
 </div></div>
 <div class="setting"><div><h2>Was gespiegelt wird</h2><p class="muted"><strong>Neuester Stand je Host</strong> hält nur den letzten vollständigen Lauf. Nur geänderte Dateien werden übertragen, der alte Stand wird erst danach gelöscht.</p><p class="muted"><strong>Gesamter Bestand</strong> spiegelt alles und kann eine eigene Historie aufbauen.</p></div><div class="setting-body">
   <label>Strategie<select name="strategy">{% for key, label in strategies.items() %}<option value="{{ key }}"{% if key == target.strategy %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
@@ -68,8 +62,5 @@
     <label>Aufbewahrung in Tagen<small>0 lässt alles liegen</small><input type="number" name="retention_days" min="0" max="3650" value="{{ target.retention_days }}" required></label>
   </div>
   <div class="options">{{ option('enabled', 'Automatisch replizieren', target.enabled) }}</div>
-</div></div>
-<div class="setting"><div><h2>Speicherkontingent</h2><p class="muted">Manche Anbieter zeigen in der VM den ganzen Speicher ihres Hosts, vergeben aber nur einen Teil. Mit einem Kontingent rechnet RAVEN mit dem Platz, den die Kopie unter dem Zielpfad belegt, und repliziert nicht mehr, sobald es ausgeschöpft ist.</p></div><div class="setting-body">
-  <label>Kontingent in GB<small>Leer oder 0: der freie Platz laut <code>df</code> gilt. 1 TB = 1024 GB, wie in der Anzeige; etwas Reserve unter dem Vertragswert lassen.</small><input type="number" name="quota_gb" min="0" max="1000000" step="any" value="{{ target.quota_gb }}" placeholder="z. B. 900"></label>
 </div></div>
 {%- endmacro %}

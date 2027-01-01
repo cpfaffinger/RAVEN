@@ -403,46 +403,28 @@ class IntervalTests(unittest.TestCase):
         self.assertEqual(mirror.describe_interval(6), "alle 6 Stunden")
 
     def test_a_month_long_interval_passes_validation(self):
-        target = mirror.validated_target(
-            host="mirror.example.com", username="mirror", remote_path="/srv/raven",
-            ssh_port=22, interval_hours=720, retention_days=0, rsync_options="-a --delete",
-        )
+        target = mirror.validated_job(interval_hours=720, retention_days=0, rsync_options="-a --delete")
         self.assertEqual(target["interval_hours"], 720)
 
 
 class ValidationTests(unittest.TestCase):
     def base(self, **overrides):
-        values = {
-            "host": "Mirror.Example.COM", "username": "mirror", "remote_path": "/srv/raven/",
-            "ssh_port": "2222", "interval_hours": "24", "retention_days": "30",
-            "rsync_options": "-a --delete",
-        }
-        values.update(overrides)
-        return mirror.validated_target(**values)
+        return mirror.validated_job(
+            **{"interval_hours": "24", "retention_days": "30", "rsync_options": "-a --delete", **overrides})
 
-    def test_normalises_and_accepts(self):
-        target = self.base()
-        self.assertEqual(target["host"], "mirror.example.com")
-        self.assertEqual(target["remote_path"], "/srv/raven")
-        self.assertEqual(target["ssh_port"], 2222)
-        self.assertEqual(target["rsync_options"], "-a --delete")
-
-    def test_quota_is_optional(self):
-        self.assertIsNone(self.base()["quota_bytes"])
-        self.assertEqual(self.base(quota_gb="900")["quota_bytes"], 900 * 1024**3)
+    def test_the_options_survive_being_stored(self):
+        # The run splits the stored text again; a filter rule holds a blank.
+        for raw in ("-a --delete", mirror.HISTORY_RSYNC_OPTIONS):
+            stored = self.base(rsync_options=raw)["rsync_options"]
+            self.assertEqual(mirror.validated_rsync_options(stored), mirror.validated_rsync_options(raw))
+        self.assertEqual(self.base()["rsync_options"], "-a --delete")
 
     def test_rejects_impossible_values(self):
         for overrides in (
-            {"quota_gb": "-5"},
-            {"host": "not a host"},
-            {"username": "Root Admin"},
-            {"remote_path": "relative/path"},
-            {"remote_path": "/"},
-            {"ssh_port": "0"},
-            {"interval_hours": "0"},
-            {"retention_days": "-1"},
+            {"interval_hours": "0"}, {"interval_hours": "721"}, {"retention_days": "-1"}, {"retention_days": "9999"},
+            {"strategy": "some"}, {"rsync_options": "-a --rsh=/bin/sh"},
         ):
-            with self.assertRaises(ValueError, msg=str(overrides)):
+            with self.subTest(overrides), self.assertRaises(ValueError):
                 self.base(**overrides)
 
 

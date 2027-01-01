@@ -26,6 +26,7 @@ import mirror as mirror_module
 import snapshots
 from runtime_config import effective_settings
 from snapshot_providers import PROVIDERS
+from storage_adapters import target_values
 
 from core import (
     CHECKER_CONFIG_PATH, CHECKER_CONFIG_SECTION, CHECKER_SCRIPT, CONFIG, HOME_ROOT, LOG,
@@ -620,18 +621,75 @@ def execute_checker_run(run: sqlite3.Row) -> None:
                 pass
 
 
-def mirror_credentials(target: sqlite3.Row, purpose: str = "") -> tuple[Path, Path]:
+MIRROR_JOB_COLUMNS = (
+    "id", "name", "storage_target_id", "rsync_options", "strategy", "interval_hours", "retention_days", "enabled",
+    "next_run_at", "last_status", "last_run_at", "last_message", "created_at", "updated_at",
+)
+STORAGE_STATE_COLUMNS = (
+    "bandwidth_mbytes", "quota_bytes", "used_bytes", "used_checked_at", "total_bytes", "free_bytes", "space_checked_at",
+)
+
+
+def mirror_obstacle(storage_target: sqlite3.Row) -> str:
+    """Say why a storage target cannot hold a mirror, or nothing if it can."""
+    if storage_target["adapter"] != "sftp":
+        return "Ein Spiegel braucht ein Ziel mit SSH-Zugang"
+    try:
+        values = target_values(storage_target)
+    except (RuntimeError, ValueError):
+        return "Die Zugangsdaten des Speicherziels sind nicht lesbar"
+    if values["login"] != "key":
+        return "Ein Spiegel braucht die Anmeldung mit privatem Schlüssel"
+    if not values["path"].startswith("/"):
+        return "Ein Spiegel braucht einen absoluten Zielordner"
+    if not values.get("private_key", "").strip():
+        return "Für das Speicherziel ist kein privater Schlüssel hinterlegt"
+    if not str(storage_target["pin"]).strip():
+        return "Für das Speicherziel ist noch kein Hostschlüssel hinterlegt"
+    return ""
+
+
+def mirror_record(job: sqlite3.Row, storage_target: sqlite3.Row) -> dict[str, Any]:
+    """Join the job of a mirror with the connection and the space of its storage target."""
+    obstacle = mirror_obstacle(storage_target)
+    try:
+        values = target_values(storage_target) if storage_target["adapter"] == "sftp" else {}
+    except (RuntimeError, ValueError):
+        values = {}
+    return {
+        **{column: job[column] for column in MIRROR_JOB_COLUMNS},
+        **{column: storage_target[column] for column in STORAGE_STATE_COLUMNS},
+        "storage_name": storage_target["name"], "obstacle": obstacle,
+        "host": values.get("host", ""), "ssh_port": int(values.get("port") or 22),
+        "username": values.get("username", ""), "remote_path": values.get("path", ""),
+        "private_key": values.get("private_key", ""), "host_key": storage_target["pin"],
+    }
+
+
+def load_mirrors(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    targets = {row["id"]: row for row in connection.execute("SELECT * FROM storage_targets").fetchall()}
+    return [
+        mirror_record(job, targets[job["storage_target_id"]])
+        for job in connection.execute("SELECT * FROM mirror_targets ORDER BY name").fetchall()
+    ]
+
+
+def load_mirror(connection: sqlite3.Connection, mirror_id: int) -> dict[str, Any] | None:
+    job = connection.execute("SELECT * FROM mirror_targets WHERE id=?", (mirror_id,)).fetchone()
+    return mirror_record(job, connection.execute(
+        "SELECT * FROM storage_targets WHERE id=?", (job["storage_target_id"],)
+    ).fetchone()) if job else None
+
+
+def mirror_credentials(target: dict[str, Any], purpose: str = "") -> tuple[Path, Path]:
     """Materialise key and known_hosts for one run, readable only by root.
 
     A purpose keeps the files of a measurement apart from those of a
     replication of the same target, so neither removes the other's key.
     """
-    key = decrypt_deployment_token(str(target["private_key_ciphertext"]))
-    if not key.strip():
-        raise RuntimeError("Fuer dieses Ziel ist kein privater Schluessel hinterlegt")
-    host_key = str(target["host_key"] or "").strip()
-    if not host_key:
-        raise RuntimeError("Fuer dieses Ziel ist kein Hostschluessel hinterlegt")
+    if target["obstacle"]:
+        raise RuntimeError(target["obstacle"])
+    key, host_key = str(target["private_key"]).strip() + "\n", str(target["host_key"]).strip()
     stamp = f"{os.getpid()}-{int(target['id'])}" + (f"-{purpose}" if purpose else "")
     paths: list[Path] = []
     for name, payload in (("key", key), ("known-hosts", host_key + "\n")):
@@ -660,7 +718,7 @@ def discard_stale_mirror_credentials() -> None:
             LOG.warning("Zurueckgebliebene Spiegel-Zugangsdatei blieb liegen: %s", path.name)
 
 
-def mirror_disk_usage(target: sqlite3.Row, key_path: Path, known_hosts_path: Path) -> tuple[int, int]:
+def mirror_disk_usage(target: dict[str, Any], key_path: Path, known_hosts_path: Path) -> tuple[int, int]:
     process = subprocess.run(
         mirror_module.ssh_command(
             username=str(target["username"]), host=str(target["host"]),
@@ -676,7 +734,7 @@ def mirror_disk_usage(target: sqlite3.Row, key_path: Path, known_hosts_path: Pat
 
 
 def mirror_used_space(
-    target: sqlite3.Row, key_path: Path, known_hosts_path: Path, sections: list[str]
+    target: dict[str, Any], key_path: Path, known_hosts_path: Path, sections: list[str]
 ) -> int | None:
     """Measure and store how much the mirror copy occupies; None if du failed."""
     try:
@@ -697,8 +755,8 @@ def mirror_used_space(
         return None
     with db() as connection:
         connection.execute(
-            "UPDATE mirror_targets SET used_bytes=?,used_checked_at=? WHERE id=?",
-            (used, now_iso(), target["id"]),
+            "UPDATE storage_targets SET used_bytes=?,used_checked_at=? WHERE id=?",
+            (used, now_iso(), target["storage_target_id"]),
         )
     quota = int(target["quota_bytes"]) if target["quota_bytes"] else None
     sections.append(
@@ -722,7 +780,7 @@ def measure_mirror_space(target_id: int) -> None:
     notes: list[str] = []
     try:
         with db() as connection:
-            target = connection.execute("SELECT * FROM mirror_targets WHERE id=?", (target_id,)).fetchone()
+            target = load_mirror(connection, target_id)
         if not target:
             return
         key_path, known_hosts_path = mirror_credentials(target, "measure")
@@ -730,8 +788,8 @@ def measure_mirror_space(target_id: int) -> None:
             total, free = mirror_disk_usage(target, key_path, known_hosts_path)
             with db() as connection:
                 connection.execute(
-                    "UPDATE mirror_targets SET total_bytes=?,free_bytes=?,space_checked_at=? WHERE id=?",
-                    (total, free, now_iso(), target_id),
+                    "UPDATE storage_targets SET total_bytes=?,free_bytes=?,space_checked_at=? WHERE id=?",
+                    (total, free, now_iso(), target["storage_target_id"]),
                 )
             notes.append(f"Zielspeicher: {format_size(free)} frei von {format_size(total)}")
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
@@ -774,9 +832,10 @@ def enqueue_due_mirrors() -> None:
     now = datetime.now(timezone.utc)
     with db() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        for target in connection.execute(
-            "SELECT * FROM mirror_targets WHERE enabled=1 AND private_key_ciphertext<>'' AND host_key<>''"
-        ).fetchall():
+        for target in load_mirrors(connection):
+            # One that never ran is still being set up; any other shall fail and be noticed.
+            if not target["enabled"] or (target["obstacle"] and not target["last_status"]):
+                continue
             due = parsed_timestamp(target["next_run_at"])
             if due and due.astimezone(timezone.utc) > now:
                 continue
@@ -902,10 +961,14 @@ def execute_mirror_run(run: sqlite3.Row) -> None:
     run_id = int(run["id"])
     target_id = int(run["target_id"])
     with db() as connection:
-        target = connection.execute("SELECT * FROM mirror_targets WHERE id=?", (target_id,)).fetchone()
+        target = load_mirror(connection, target_id)
     if not target:
         finish_mirror_run(run_id, target_id, "failure", exit_code=None,
                           summary="Spiegelziel existiert nicht mehr", output="")
+        return
+    if target["obstacle"]:
+        finish_mirror_run(run_id, target_id, "failure", exit_code=None,
+                          summary=f"{target['obstacle']}; Replikation nicht gestartet", output="")
         return
     sections: list[str] = []
     key_path: Path | None = None
@@ -924,13 +987,15 @@ def execute_mirror_run(run: sqlite3.Row) -> None:
 
     try:
         options = mirror_module.validated_rsync_options(str(target["rsync_options"]))
+        if target["bandwidth_mbytes"] and not any(option.startswith("--bwlimit=") for option in options):
+            options.append(f"--bwlimit={int(target['bandwidth_mbytes'])}M")
         key_path, known_hosts_path = mirror_credentials(target)
         try:
             total, free = mirror_disk_usage(target, key_path, known_hosts_path)
             with db() as connection:
                 connection.execute(
-                    "UPDATE mirror_targets SET total_bytes=?,free_bytes=?,space_checked_at=? WHERE id=?",
-                    (total, free, now_iso(), target_id),
+                    "UPDATE storage_targets SET total_bytes=?,free_bytes=?,space_checked_at=? WHERE id=?",
+                    (total, free, now_iso(), target["storage_target_id"]),
                 )
             sections.append(f"Zielspeicher: {format_size(free)} frei von {format_size(total)}")
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:

@@ -91,7 +91,7 @@ class MirrorRunTestCase(PortalTestCase):
         workers.execute_mirror_run(run)
         return (
             self.row("SELECT * FROM mirror_runs WHERE id=?", run_id),
-            self.row("SELECT * FROM mirror_targets WHERE id=?", target_id),
+            self.mirror_target(target_id),
         )
 
 
@@ -155,6 +155,17 @@ class LatestStrategyTests(MirrorRunTestCase):
         run, _target = self.replicate(strategy="latest")
         self.assertIn("backup_alpha: 20261030020000", run["output"])
         self.assertIn("backup_beta: kein vollständiger Lauf", run["output"])
+
+
+class BandwidthTests(MirrorRunTestCase):
+    def limits(self, **columns):
+        self.replicate(**columns)
+        return [part for part in self.streaming.call_args.args[0] if part.startswith("--bwlimit")]
+
+    def test_the_limit_of_the_target_applies_unless_the_options_name_one(self):
+        self.assertEqual(self.limits(name="box1"), [])
+        self.assertEqual(self.limits(name="box2", bandwidth_mbytes=8), ["--bwlimit=8M"])
+        self.assertEqual(self.limits(name="box3", bandwidth_mbytes=8, rsync_options="-a --bwlimit=3M"), ["--bwlimit=3M"])
 
 
 class FullStrategyTests(MirrorRunTestCase):
@@ -321,7 +332,7 @@ class MeasurementTests(MirrorRunTestCase):
         target_id = self.add_mirror_target(quota_bytes=900 * GIB)
         workers.MIRROR_MEASURING.add(target_id)
         workers.measure_mirror_space(target_id)
-        target = self.row("SELECT * FROM mirror_targets WHERE id=?", target_id)
+        target = self.mirror_target(target_id)
         self.assertEqual(target["free_bytes"], 123 * GIB)
         self.assertEqual(target["used_bytes"], 456 * GIB)
         self.streaming.assert_not_called()
@@ -351,7 +362,7 @@ class MeasurementTests(MirrorRunTestCase):
 
     def test_measurement_credentials_stay_apart_from_a_replication(self):
         target_id = self.add_mirror_target()
-        target = self.row("SELECT * FROM mirror_targets WHERE id=?", target_id)
+        target = self.mirror_target(target_id)
         run_key, _ = self.scratch_credentials(target)
         measure_key, _ = self.scratch_credentials(target, "measure")
         self.assertNotEqual(run_key, measure_key)

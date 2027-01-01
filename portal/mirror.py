@@ -94,7 +94,6 @@ SYNC_DIRECTORY = "current"
 SEED_PREFIX = ".raven-seed-"
 
 HOST_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}[A-Za-z0-9]$")
-USERNAME_PATTERN = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 ABSOLUTE_PATH_PATTERN = re.compile(r"^/[A-Za-z0-9._/-]{0,200}$")
 RUN_DIRECTORY_PATTERN = r".*/backup_[^/]+/[0-9]{8,20}"
 
@@ -537,23 +536,10 @@ def retention_command(remote_path: str, retention_days: int, kept: Iterable[str]
     )
 
 
-def validated_target(
-    *, host: str, username: str, remote_path: str, ssh_port: Any, interval_hours: Any,
-    retention_days: Any, rsync_options: str, strategy: str = DEFAULT_STRATEGY, quota_gb: Any = "",
+def validated_job(
+    *, interval_hours: Any, retention_days: Any, rsync_options: str, strategy: str = DEFAULT_STRATEGY,
 ) -> dict[str, Any]:
-    """Validate every operator supplied field of a mirror target."""
-    host = host.strip().lower()
-    username = username.strip()
-    remote_path = remote_path.strip().rstrip("/") or "/"
-    if not HOST_PATTERN.fullmatch(host):
-        raise ValueError("Hostname ist ungueltig")
-    if not USERNAME_PATTERN.fullmatch(username):
-        raise ValueError("Benutzername ist ungueltig")
-    if not ABSOLUTE_PATH_PATTERN.fullmatch(remote_path) or remote_path == "/":
-        raise ValueError("Zielpfad muss ein absoluter Pfad unterhalb von / sein")
-    port = int(ssh_port)
-    if not 1 <= port <= 65535:
-        raise ValueError("SSH-Port ist ungueltig")
+    """Validate what the operator set for a mirror; where it goes to is up to the storage target."""
     interval = int(interval_hours)
     if not 1 <= interval <= MAX_INTERVAL_HOURS:
         raise ValueError(
@@ -566,14 +552,10 @@ def validated_target(
         raise ValueError("Replikationsstrategie ist unbekannt")
     return {
         "strategy": strategy,
-        "host": host,
-        "username": username,
-        "remote_path": remote_path,
-        "ssh_port": port,
         "interval_hours": interval,
         "retention_days": retention,
-        "rsync_options": " ".join(validated_rsync_options(rsync_options or DEFAULT_RSYNC_OPTIONS)),
-        "quota_bytes": quota_from_gb(quota_gb),
+        # Quoted again: a filter rule holds a blank, and the run splits the text anew.
+        "rsync_options": shlex.join(validated_rsync_options(rsync_options or DEFAULT_RSYNC_OPTIONS)),
     }
 
 

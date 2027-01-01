@@ -4,10 +4,10 @@
 {% block title %}{{ target.name }} · Spiegelserver{% endblock %}
 {% block content %}
 {% set tab = page_tab(request, ['overview', 'settings']) %}
-<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/mirrors">Spiegelserver</a></p><div class="title-line"><h1>{{ target.name }}</h1><span class="status {{ (target.last_status or 'unknown')|lower }}">{{ target.last_status|status_label if target.last_status else 'Noch kein Lauf' }}</span></div><p class="muted">{{ target.username }}@{{ target.host }}:{{ target.ssh_port }} · <code>{{ target.remote_path }}</code></p></div>
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/mirrors">Spiegelserver</a></p><div class="title-line"><h1>{{ target.name }}</h1><span class="status {{ (target.last_status or 'unknown')|lower }}">{{ target.last_status|status_label if target.last_status else 'Noch kein Lauf' }}</span></div><p class="muted">Speicherziel <a href="/storage/{{ target.storage_target_id }}">{{ target.storage_name }}</a> · {{ target.username }}@{{ target.host }}:{{ target.ssh_port }} · <code>{{ target.remote_path }}</code></p></div>
 <div class="page-actions">{% if busy and runs %}<a class="secondary button" href="/mirrors/runs/{{ runs[0].id }}">Lauf #{{ runs[0].id }} verfolgen</a>{% endif %}<form method="post" action="/mirrors/{{ target.id }}/measure"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary" {% if busy or measuring or not target.ready %}disabled{% endif %}>{{ 'Messung läuft …' if measuring else 'Belegung messen' }}</button></form><form method="post" action="/mirrors/{{ target.id }}/run"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="primary" {% if busy or not target.ready %}disabled{% endif %}>Jetzt replizieren</button></form></div></div>
 {% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
-{% if not target.ready %}<div class="alert warning">{% if not target.key_configured %}Es fehlt der private Schlüssel.{% else %}Der Hostschlüssel fehlt, ohne ihn wird nicht repliziert.{% endif %} <a href="?tab=settings">Verbindung einrichten</a></div>{% endif %}
+{% if not target.ready %}<div class="alert warning">{{ target.obstacle }}. <a href="/storage/{{ target.storage_target_id }}?tab=settings">Speicherziel öffnen</a></div>{% endif %}
 {{ tabs(tab, [('overview', 'Übersicht'), ('settings', 'Einstellungen')]) }}
 
 {% if tab == 'overview' %}
@@ -23,12 +23,11 @@
 
 {% else %}
 <form method="post" action="/mirrors/{{ target.id }}" class="panel settings"><input type="hidden" name="csrf_token" value="{{ csrf }}">
-  {{ mirror_fields(target, strategies, max_interval_days) }}
-  <div class="setting-actions"><button class="primary">Spiegelziel speichern</button></div>
+  {{ mirror_fields(target, choices, strategies, max_interval_days) }}
+  <div class="setting-actions"><button class="primary">Spiegel speichern</button></div>
 </form>
 <section class="panel settings">
-  <form method="post" action="/mirrors/{{ target.id }}/host-key" class="setting"><input type="hidden" name="csrf_token" value="{{ csrf }}"><div><h2>Hostschlüssel</h2><p class="muted">Wird per ssh-keyscan geholt und für alle künftigen Läufe gepinnt.</p></div><div class="setting-body"><span class="status {{ 'ok' if target.host_key_configured else 'stale' }}">{{ 'Gepinnt' if target.host_key_configured else 'Fehlt' }}</span>{% if target.host_key_configured %}<details class="more"><summary>Schlüssel anzeigen</summary><pre class="agent-log">{{ target.host_key }}</pre></details>{% endif %}<div class="actions"><button class="secondary">Hostschlüssel abrufen</button></div></div></form>
-  <div class="setting danger-row"><div><h2>Spiegelziel entfernen</h2><p class="muted">Löscht Zugangsdaten, Zeitplan und Laufhistorie. Die Daten auf <code>{{ target.host }}</code> bleiben liegen.</p></div><div class="setting-body"><form method="post" action="/mirrors/{{ target.id }}/delete" data-confirm="Spiegelziel „{{ target.name }}“ wirklich aus dem Portal entfernen?"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Spiegelziel entfernen</button></form></div></div>
+  <div class="setting danger-row"><div><h2>Spiegel entfernen</h2><p class="muted">Löscht Zeitplan und Laufhistorie. Das Speicherziel und die Daten dort bleiben.</p></div><div class="setting-body"><form method="post" action="/mirrors/{{ target.id }}/delete" data-confirm="Spiegel „{{ target.name }}“ wirklich aus dem Portal entfernen?"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Spiegel entfernen</button></form></div></div>
 </section>
 {% endif %}
 {% endblock %}

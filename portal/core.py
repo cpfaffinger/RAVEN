@@ -377,6 +377,58 @@ def drop_unused_contabo_tables(connection: sqlite3.Connection) -> None:
         connection.execute(f"DROP TABLE {table}")
 
 
+def adopt_mirror_targets(connection: sqlite3.Connection) -> None:
+    """Give every mirror of a former release a storage target with the connection it had.
+
+    The columns the connection came from stay as they are, but nothing reads them any more.
+    """
+    mirrors = connection.execute("SELECT * FROM mirror_targets WHERE storage_target_id IS NULL ORDER BY id").fetchall()
+    if not mirrors:
+        return
+    places: dict[tuple[str, ...], int] = {}
+    names = set()
+    for row in connection.execute("SELECT id,name,adapter,values_ciphertext FROM storage_targets").fetchall():
+        names.add(row["name"])
+        try:
+            values = json.loads(decrypt_deployment_token(row["values_ciphertext"]))
+        except (RuntimeError, ValueError):
+            continue
+        # A mirror needs its key, so a target with a password is no substitute for its connection.
+        if row["adapter"] == "sftp" and values.get("login") == "key":
+            places[tuple(values[key] for key in ("host", "port", "username", "path"))] = row["id"]
+    for mirror in mirrors:
+        place = (mirror["host"], str(mirror["ssh_port"]), mirror["username"], mirror["remote_path"])
+        if place not in places:
+            try:
+                key = decrypt_deployment_token(mirror["private_key_ciphertext"]) if mirror["private_key_ciphertext"] else ""
+            except RuntimeError:
+                LOG.error("Schluessel des Spiegels %s ist nicht lesbar und muss neu hinterlegt werden", mirror["name"])
+                key = ""
+            name, number = mirror["name"], 1
+            while name in names:
+                name = f"{mirror['name']} (Spiegel{f' {number}' if number > 1 else ''})"
+                number += 1
+            names.add(name)
+            limit = re.search(r"(?:^|\s)--bwlimit=(\d+)M(?:\s|$)", mirror["rsync_options"])
+            places[place] = connection.execute(
+                "INSERT INTO storage_targets(name,adapter,values_ciphertext,pin,bandwidth_mbytes,quota_bytes,used_bytes,"
+                "used_checked_at,total_bytes,free_bytes,space_checked_at,created_at,updated_at) "
+                "VALUES(?,'sftp',?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    name, encrypt_deployment_token(json.dumps({
+                        "host": place[0], "port": place[1], "username": place[2], "path": place[3],
+                        "login": "key", "private_key": key,
+                    })),
+                    mirror["host_key"], int(limit.group(1)) if limit else None,
+                    *(mirror[column] for column in (
+                        "quota_bytes", "used_bytes", "used_checked_at", "total_bytes", "free_bytes", "space_checked_at")),
+                    now_iso(), now_iso(),
+                ),
+            ).lastrowid
+        connection.execute("UPDATE mirror_targets SET storage_target_id=? WHERE id=?", (places[place], mirror["id"]))
+        LOG.info("Spiegel %s nutzt jetzt ein zentrales Speicherziel", mirror["name"])
+
+
 def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with db() as connection:
@@ -525,6 +577,8 @@ def init_db() -> None:
               database_split_threshold_bytes INTEGER NOT NULL,
               updated_by INTEGER REFERENCES users(id), updated_at TEXT NOT NULL
             );
+            -- The jobs of the mirrors. Where they go to is the storage target; host to used_checked_at
+            -- held that in former releases and are not read any more.
             CREATE TABLE IF NOT EXISTS mirror_targets (
               id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
               host TEXT NOT NULL, ssh_port INTEGER NOT NULL DEFAULT 22,
@@ -953,6 +1007,10 @@ def init_db() -> None:
         if not {"used_bytes", "transfer_method"} <= storage_columns:
             # Nobody has asked these targets yet.
             connection.execute("UPDATE storage_targets SET reindex_requested=1")
+        if "storage_target_id" not in mirror_columns:
+            connection.execute(
+                "ALTER TABLE mirror_targets ADD COLUMN storage_target_id INTEGER REFERENCES storage_targets(id)")
+        adopt_mirror_targets(connection)
         checker_defaults = CONFIG.get("checker", {})
         checker_interval = max(5, min(1440, int(checker_defaults.get("interval_minutes", 60))))
         checker_enabled = bool(checker_defaults.get("enabled", True))

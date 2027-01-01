@@ -217,26 +217,6 @@ class RoleTests(PortalTestCase):
                 self.assertIn("250.00 GB", page)
                 self.assertNotIn("19.53 TB", page)
 
-    def test_an_admin_sets_and_clears_a_mirror_quota(self):
-        target_id = self.add_mirror_target(used_bytes=5, total_bytes=10, free_bytes=5)
-        form = {
-            "name": "box1", "host": "mirror.raven.test", "ssh_port": 22, "username": "mirror",
-            "remote_path": "/srv/raven", "rsync_options": "-a --delete --stats", "interval_value": 1,
-            "interval_unit": "days", "retention_days": 0, "strategy": "latest", "quota_gb": "900",
-        }
-        self.assertEqual(self.admin.submit(f"/mirrors/{target_id}", **form).status_code, 303)
-        target = self.row("SELECT * FROM mirror_targets WHERE id=?", target_id)
-        self.assertEqual(target["quota_bytes"], 900 * 1024**3)
-        self.assertEqual(target["used_bytes"], 5)
-        self.assertIn('value="900"', self.admin.get(f"/mirrors/{target_id}?tab=settings").text)
-        form.update(quota_gb="", remote_path="/srv/other")
-        self.assertEqual(self.admin.submit(f"/mirrors/{target_id}", **form).status_code, 303)
-        target = self.row("SELECT * FROM mirror_targets WHERE id=?", target_id)
-        self.assertIsNone(target["quota_bytes"])
-        self.assertIsNone(target["used_bytes"])
-        self.assertIsNone(target["free_bytes"])
-        self.assertEqual(self.admin.submit(f"/mirrors/{target_id}", **{**form, "quota_gb": "-1"}).status_code, 400)
-
     def test_an_admin_measures_a_mirror_from_its_page(self):
         start = self.patch(workers, "start_mirror_measurement", return_value=True)
         target_id = self.add_mirror_target()

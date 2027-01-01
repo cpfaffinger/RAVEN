@@ -369,15 +369,32 @@ class PortalTestCase(unittest.TestCase):
         values.update(columns)
         return self.insert("backup_commands", **values)
 
-    def add_mirror_target(self, name: str = "box1", **columns: Any) -> int:
-        values: dict[str, Any] = {
-            "name": name, "host": "mirror.raven.test", "ssh_port": 22, "username": "mirror",
-            "remote_path": "/srv/raven", "private_key_ciphertext": portal_core.encrypt_deployment_token("key\n"),
-            "host_key": "mirror.raven.test ssh-ed25519 AAAA", "strategy": "latest", "interval_hours": 216,
-            "created_at": portal_core.now_iso(), "updated_at": portal_core.now_iso(),
+    def add_storage_target(self, name: str = "box1", *, values: dict[str, str] | None = None, **columns: Any) -> int:
+        """Add an SFTP target that is ready to use."""
+        return self.insert("storage_targets", **{
+            "name": name, "adapter": "sftp", "pin": "mirror.raven.test ssh-ed25519 AAAA",
+            "values_ciphertext": portal_core.encrypt_deployment_token(json.dumps({
+                "host": "mirror.raven.test", "port": "22", "username": "mirror", "path": "/srv/raven",
+                "login": "key", "private_key": "key\n", **(values or {}),
+            })),
+            "created_at": portal_core.now_iso(), "updated_at": portal_core.now_iso(), **columns,
+        })
+
+    def add_mirror_target(self, name: str = "box1", *, values: dict[str, str] | None = None, **columns: Any) -> int:
+        """Add a mirror with a storage target of its own; what describes the place goes to the target."""
+        place = {
+            column: columns.pop(column) for column in (*portal_workers.STORAGE_STATE_COLUMNS, "pin") if column in columns
         }
-        values.update(columns)
-        return self.insert("mirror_targets", **values)
+        return self.insert("mirror_targets", **{
+            "name": name, "storage_target_id": self.add_storage_target(name, values=values, **place),
+            "host": "", "username": "", "remote_path": "", "strategy": "latest", "interval_hours": 216,
+            "created_at": portal_core.now_iso(), "updated_at": portal_core.now_iso(), **columns,
+        })
+
+    def mirror_target(self, mirror_id: int) -> dict[str, Any] | None:
+        """Return a mirror the way the worker sees it."""
+        with closing(portal_core.db()) as connection:
+            return portal_workers.load_mirror(connection, mirror_id)
 
     def add_mirror_run(self, target_id: int, status: str, **columns: Any) -> int:
         values: dict[str, Any] = {
