@@ -20,6 +20,7 @@ from core import db, now_iso, token_hash
 from auth import audit, require_user, verify_csrf
 from rendering import render, validated_schedule
 from storage_adapters import adapter_of, target_values
+from routes_mirrors import space_view
 from routes_policies import validated_exclusion, validated_policy_path, validated_retention
 
 
@@ -209,7 +210,7 @@ def overview(request: Request, admin: bool, new_token: dict[str, str] | None = N
         "applications": listed, "policies": policies, "tokens": tokens, "new_token": new_token,
         "targets": [{
             **dict(row), "title": adapter_of(row).title, "address": adapter_of(row).address(target_values(row)),
-            "ready": usable(row),
+            "ready": usable(row), **space_view(row),
         } for row in targets] if admin else [],
         "interval_choices": backup_schedule.INTERVAL_CHOICES,
         "message": request.query_params.get("message", ""),

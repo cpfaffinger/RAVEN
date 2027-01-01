@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 import applications
+import mirror as mirror_module
 import storage
 
 from application_inventory import inventory, usable
@@ -22,6 +23,7 @@ from core import db, encrypt_deployment_token, now_iso
 from auth import audit, require_user, verify_csrf
 from rendering import render
 from routes_applications import back, optional_number, validated_name
+from routes_mirrors import space_view
 from routes_snapshots import submitted_fields
 from storage_adapters import ADAPTERS, adapter_of, checked_values, connect, target_values
 
@@ -39,11 +41,12 @@ def require_target(connection: sqlite3.Connection, target_id: int) -> sqlite3.Ro
 
 def checked_columns(
     adapter: type[storage.StorageAdapter], name: str, submitted: dict[str, str], bandwidth_mbytes: str,
-    reindex_hours: int, stored: dict[str, str] | None = None,
+    reindex_hours: int, quota_gb: str, stored: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Check a form and return the columns of the target and its plain values."""
     try:
         values = checked_values(adapter, submitted, stored)
+        quota = mirror_module.quota_from_gb(quota_gb)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     if not 1 <= reindex_hours <= 720:
@@ -52,7 +55,7 @@ def checked_columns(
         "name": validated_name(name), "adapter": adapter.key,
         "values_ciphertext": encrypt_deployment_token(json.dumps(values)),
         "bandwidth_mbytes": optional_number(bandwidth_mbytes, 1, 10000, "Bandbreite"),
-        "reindex_hours": reindex_hours, "updated_at": now_iso(),
+        "reindex_hours": reindex_hours, "quota_bytes": quota, "updated_at": now_iso(),
     }, values
 
 
@@ -88,6 +91,7 @@ def storage_target_create(
     adapter: str = Form(...),
     bandwidth_mbytes: str = Form(""),
     reindex_hours: int = Form(24),
+    quota_gb: str = Form(""),
     csrf_token: str = Form(...),
     submitted: dict[str, str] = Depends(submitted_fields),
 ):
@@ -96,7 +100,7 @@ def storage_target_create(
     kind = ADAPTERS.get(adapter)
     if not kind:
         raise HTTPException(400, "Unbekannte Art von Speicherziel")
-    columns, values = checked_columns(kind, name, submitted, bandwidth_mbytes, reindex_hours)
+    columns, values = checked_columns(kind, name, submitted, bandwidth_mbytes, reindex_hours, quota_gb)
     columns["created_at"] = now_iso()
     try:
         with db() as connection:
@@ -170,7 +174,7 @@ def storage_target_detail(request: Request, target_id: int):
     adapter, values = adapter_of(target), target_values(target)
     complete = [row for row in backups if row["state"] == "stored"]
     return render(request, "storage_target.html", {
-        "target": {key: target[key] for key in target.keys() if key != "values_ciphertext"},
+        "target": {**{key: target[key] for key in target.keys() if key != "values_ciphertext"}, **space_view(target)},
         "title": adapter.title, "help": adapter.help, "pinned": adapter.pinned, "address": adapter.address(values),
         "ready": usable(target), "fields": form_fields(adapter, values),
         "backups": backups[:BACKUPS_SHOWN], "backup_count": len(backups), "complete": len(complete),
@@ -186,6 +190,7 @@ def storage_target_update(
     name: str = Form(...),
     bandwidth_mbytes: str = Form(""),
     reindex_hours: int = Form(24),
+    quota_gb: str = Form(""),
     csrf_token: str = Form(...),
     submitted: dict[str, str] = Depends(submitted_fields),
 ):
@@ -194,10 +199,14 @@ def storage_target_update(
     with db() as connection:
         target = require_target(connection, target_id)
     adapter, stored = adapter_of(target), target_values(target)
-    columns, values = checked_columns(adapter, name, submitted, bandwidth_mbytes, reindex_hours, stored)
+    columns, values = checked_columns(adapter, name, submitted, bandwidth_mbytes, reindex_hours, quota_gb, stored)
     if adapter.pin_subject(values) != adapter.pin_subject(stored):
         # The pinned identity belongs to the former address.
         columns["pin"] = ""
+    if adapter.address(values) != adapter.address(stored):
+        # Measured at the former place.
+        columns.update(dict.fromkeys(
+            ("used_bytes", "used_checked_at", "total_bytes", "free_bytes", "space_checked_at")))
     # The place may be a different one now, so the inventory is read anew.
     columns["reindex_requested"] = 1
     try:

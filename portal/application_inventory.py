@@ -156,7 +156,9 @@ def reindex_target(target: sqlite3.Row) -> bool:
     try:
         with connect(target, applications.APPLICATION_STOP) as storage:
             runs: dict[tuple[str, str], dict[str, int]] = {}
+            used = 0
             for path, size in storage.list_files().items():
+                used += size
                 slug, _, rest = path.partition("/")
                 run_id, _, name = rest.partition("/")
                 if name and applications.SLUG_RE.fullmatch(slug) and applications.RUN_RE.fullmatch(run_id):
@@ -186,6 +188,7 @@ def reindex_target(target: sqlite3.Row) -> bool:
                              f"{format_size(entry['size'])} von {format_size(before['size_bytes'])}",
                     )
                 seen.append((slug, run_id, entry))
+            measure_space(storage, target_id)
     except StorageStopped:
         return False
     except Exception as exc:
@@ -205,6 +208,9 @@ def reindex_target(target: sqlite3.Row) -> bool:
                     "UPDATE application_backups SET state='missing',note='Am Ziel nicht mehr gefunden' WHERE id=?",
                     (before["id"],),
                 )
+        connection.execute(
+            "UPDATE storage_targets SET used_bytes=?,used_checked_at=? WHERE id=?", (used, now_iso(), target_id)
+        )
     complete = sum(entry["state"] == "stored" for _slug, _run_id, entry in seen)
     missing = sum(key not in runs and row["state"] != "deleting" for key, row in known.items())
     finish_index(target_id, "ok", f"{complete} vollständige Backups"
@@ -326,13 +332,59 @@ def transfer_state(row_id: int, status: str, error: str = "") -> None:
         )
 
 
+def measure_space(storage: StorageAdapter, target_id: int) -> int | None:
+    """Note how full the disk behind a target is and return its free bytes, if it tells."""
+    space = storage.space()
+    if not space:
+        return None
+    with db() as connection:
+        connection.execute(
+            "UPDATE storage_targets SET total_bytes=?,free_bytes=?,space_checked_at=? WHERE id=?",
+            (*space, now_iso(), target_id),
+        )
+    return space[1]
+
+
+def reserve_room(storage: StorageAdapter, target_id: int, needed: int) -> None:
+    """Refuse a copy that would not fit the limit of a target or its disk."""
+    free = measure_space(storage, target_id)
+    target = load_target(target_id)
+    used, quota = int(target["used_bytes"] or 0), target["quota_bytes"]
+    if quota and used + needed > quota:
+        raise StorageError(
+            f"Das Limit von {format_size(quota)} reicht nicht: {format_size(used)} sind belegt, "
+            f"{format_size(needed)} kämen dazu"
+        )
+    if free is not None and needed > free:
+        raise StorageError(f"Am Ziel sind nur {format_size(free)} frei, gebraucht werden {format_size(needed)}")
+
+
+def changed_use(target_id: int, size: int) -> None:
+    """Carry a copy or a deletion into the usage until the next re-index measures it."""
+    with db() as connection:
+        connection.execute(
+            "UPDATE storage_targets SET used_bytes=MAX(0,COALESCE(used_bytes,0)+?),"
+            "free_bytes=MAX(0,free_bytes-?) WHERE id=?", (size, size, target_id),
+        )
+
+
 def store_at(row: sqlite3.Row, target: sqlite3.Row, source: str, expected: dict[str, int]) -> None:
     """Copy an opened backup to a target and enter it there."""
+    target_id, sent = int(target["id"]), 0
+
+    def reserve(needed: int) -> None:
+        nonlocal sent
+        reserve_room(storage, target_id, needed)
+        sent = needed
+
     with connect(target, applications.APPLICATION_STOP) as storage:
-        arrived = store_folder(storage, source, f"{row['slug']}/{row['run_id']}", applications.MARKER, expected)
+        arrived = store_folder(
+            storage, source, f"{row['slug']}/{row['run_id']}", applications.MARKER, expected, reserve
+        )
+    changed_use(target_id, sent)
     with db() as connection:
         record(
-            connection, row["slug"], row["run_id"], int(target["id"]), "stored", completed_at=row["completed_at"],
+            connection, row["slug"], row["run_id"], target_id, "stored", completed_at=row["completed_at"],
             size=sum(arrived.values()), files=len(arrived),
         )
     LOG.info("Applikations-Backup %s/%s liegt jetzt auf %s", row["slug"], row["run_id"], target["name"])
@@ -546,6 +598,7 @@ def remove_backup(row: sqlite3.Row) -> None:
     else:
         with connect(load_target(row["target_id"]), applications.APPLICATION_STOP) as storage:
             remove_folder(storage, f"{row['slug']}/{row['run_id']}", applications.MARKER)
+        changed_use(int(row["target_id"]), -int(row["size_bytes"] or 0))
     with db() as connection:
         connection.execute("DELETE FROM application_backups WHERE id=?", (row["id"],))
 
@@ -629,13 +682,14 @@ def housekeeping() -> None:
             fresh.add(int(target["id"]))
         if applications.APPLICATION_STOP.is_set():
             return
+    removed = 0
     for application_id in ids:
         application = current(application_id)
         if not application:
             continue
         error = ""
         try:
-            apply_retention(application, fresh)
+            removed += apply_retention(application, fresh)
         except StorageStopped:
             return
         except Exception as exc:
@@ -643,6 +697,12 @@ def housekeeping() -> None:
             LOG.exception("Aufbewahrung der Applikation %s fehlgeschlagen", application["slug"])
         with db() as connection:
             connection.execute("UPDATE applications SET storage_error=? WHERE id=?", (error, application["id"]))
+    if removed:
+        with db() as connection:
+            waiting = connection.execute("SELECT 1 FROM application_backups WHERE transfer_error<>'' LIMIT 1").fetchone()
+        if waiting:
+            # There is room now that was not there when the copies were made.
+            applications.APPLICATION_WAKEUP.set()
 
 
 def reset_interrupted() -> None:
@@ -720,7 +780,7 @@ def application_states(unreadable: dict[str, str]) -> dict[str, Any]:
             })
         targets = [
             {"name": row["name"], "status": row["last_index_status"], "message": row["last_index_message"][:300],
-             "last_index_at": row["last_index_at"]}
+             "last_index_at": row["last_index_at"], "used_bytes": row["used_bytes"], "quota_bytes": row["quota_bytes"]}
             for row in connection.execute("SELECT * FROM storage_targets WHERE last_index_status<>'' ORDER BY name")
         ]
     return {"applications": states, "targets": targets}

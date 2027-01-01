@@ -609,6 +609,9 @@ def init_db() -> None:
               reindex_hours INTEGER NOT NULL DEFAULT 24, reindex_requested INTEGER NOT NULL DEFAULT 0,
               last_index_at TEXT, last_index_status TEXT NOT NULL DEFAULT '',
               last_index_message TEXT NOT NULL DEFAULT '',
+              -- What lies in the folder of the target, what RAVEN may fill, and the disk behind it if it tells.
+              used_bytes INTEGER, used_checked_at TEXT, quota_bytes INTEGER,
+              total_bytes INTEGER, free_bytes INTEGER, space_checked_at TEXT,
               created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
             -- Every application backup RAVEN knows of and where it lies; no target means this host.
@@ -938,6 +941,16 @@ def init_db() -> None:
         for column in ("quota_bytes INTEGER", "used_bytes INTEGER", "used_checked_at TEXT"):
             if column.split()[0] not in mirror_columns:
                 connection.execute(f"ALTER TABLE mirror_targets ADD COLUMN {column}")
+        storage_columns = {row[1] for row in connection.execute("PRAGMA table_info(storage_targets)")}
+        for column in (
+            "used_bytes INTEGER", "used_checked_at TEXT", "quota_bytes INTEGER", "total_bytes INTEGER",
+            "free_bytes INTEGER", "space_checked_at TEXT",
+        ):
+            if column.split()[0] not in storage_columns:
+                connection.execute(f"ALTER TABLE storage_targets ADD COLUMN {column}")
+        if "used_bytes" not in storage_columns:
+            # Nobody has measured these targets yet.
+            connection.execute("UPDATE storage_targets SET reindex_requested=1")
         checker_defaults = CONFIG.get("checker", {})
         checker_interval = max(5, min(1440, int(checker_defaults.get("interval_minutes", 60))))
         checker_enabled = bool(checker_defaults.get("enabled", True))

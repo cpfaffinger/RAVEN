@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% from "macros.html" import tabs %}
-{% from "application_macros.html" import backup_table, target_fields %}
+{% from "application_macros.html" import backup_table, target_fields, usage %}
 {% block title %}{{ target.name }} · Speicherziel{% endblock %}
 {% block content %}
 {% set tab = page_tab(request, ['overview', 'settings']) %}
@@ -12,6 +12,7 @@
 {% if tab == 'overview' %}
 <section class="facts">
   <div><span class="fact-label">Vollständige Backups</span><strong>{{ complete }}</strong><small>{{ stored_size|size }}</small></div>
+  <div class="{{ 'bad' if target.over_quota or (target.free_percent is not none and target.used_percent >= 95) }}"><span class="fact-label">Belegt</span>{{ usage(target) }}</div>
   <div><span class="fact-label">Letzter Re-Index</span><strong>{{ target.last_index_at|ago if target.last_index_at else 'noch keiner' }}</strong><small>alle {{ target.reindex_hours }} Stunden</small></div>
   <div class="{{ 'bad' if target.last_index_status == 'error' }}"><span class="fact-label">Ergebnis</span><strong>{{ target.last_index_message or '–' }}</strong></div>
   <div><span class="fact-label">Verwendet von</span><strong>{% for item in applications %}<a href="/applications/{{ item.id }}">{{ item.name }}</a>{{ ', ' if not loop.last }}{% else %}niemandem{% endfor %}</strong>{% if policies %}<small>Policies: {{ policies|map(attribute='name')|join(', ') }}</small>{% endif %}</div>
@@ -19,7 +20,7 @@
 <section class="panel"><div class="panel-head"><h2>Inventar</h2><span class="muted">{{ backup_count }} Einträge{{ ', neueste 200' if backup_count > 200 }}</span></div>{{ backup_table(backups, true) }}</section>
 {% else %}
 <form method="post" action="/applications/targets/{{ target.id }}" class="panel settings" data-detect-url="/applications/targets/detect" data-target-id="{{ target.id }}"><input type="hidden" name="csrf_token" value="{{ csrf }}">
-  {{ target_fields(target.name, fields, target.bandwidth_mbytes, target.reindex_hours, help) }}
+  {{ target_fields(target.name, fields, target.bandwidth_mbytes, target.reindex_hours, help, target.quota_gb) }}
   <div class="setting-actions"><button class="primary">Speicherziel speichern</button></div>
 </form>
 <section class="panel settings">

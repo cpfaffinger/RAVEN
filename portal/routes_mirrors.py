@@ -22,30 +22,39 @@ from workers import MIRROR_WAKEUP
 router = APIRouter()
 
 
+def space_view(target: sqlite3.Row) -> dict[str, Any]:
+    """Say how full a target is, by its quota if it has one; mirrors and storage targets share the columns."""
+    quota = int(target["quota_bytes"]) if target["quota_bytes"] else None
+    used = int(target["used_bytes"]) if target["used_bytes"] is not None else None
+    total, free = mirror_module.effective_space(
+        target["total_bytes"], target["free_bytes"], used, quota,
+    )
+    item: dict[str, Any] = {
+        "quota_gb": mirror_module.quota_in_gb(quota),
+        "quota": format_size(quota) if quota else "",
+        "used": format_size(used) if used is not None else "",
+        "free": format_size(free) if free is not None else "–",
+        "total": format_size(total) if total is not None else "–",
+    }
+    total = int(total or 0)
+    # Without a quota only the disk can tell; with one the own use is enough.
+    measured = used is not None if quota else target["free_bytes"] is not None
+    free = int(free or 0)
+    item["free_percent"] = round(free / total * 100, 1) if total and measured else None
+    item["used_percent"] = round((total - free) / total * 100, 1) if total and measured else 0
+    # With a quota the bar shows how much of it RAVEN fills; the filesystem
+    # may still be the tighter limit, which the free value already reflects.
+    item["over_quota"] = bool(quota and used is not None and used > quota)
+    return item
+
+
 def mirror_target_view(target: sqlite3.Row) -> dict[str, Any]:
     """Enrich a mirror target with the values the templates display."""
     item = dict(target)
     item["key_configured"] = bool(str(target["private_key_ciphertext"] or ""))
     item["host_key_configured"] = bool(str(target["host_key"] or "").strip())
     item["ready"] = item["key_configured"] and item["host_key_configured"]
-    quota = int(target["quota_bytes"]) if target["quota_bytes"] else None
-    used = int(target["used_bytes"]) if target["used_bytes"] is not None else None
-    total, free = mirror_module.effective_space(
-        target["total_bytes"], target["free_bytes"], used, quota,
-    )
-    item["quota_gb"] = mirror_module.quota_in_gb(quota)
-    item["quota"] = format_size(quota) if quota else ""
-    item["used"] = format_size(used) if used is not None else ""
-    item["free"] = format_size(free) if free is not None else "–"
-    item["total"] = format_size(total) if total is not None else "–"
-    total = int(total or 0)
-    free = int(free or 0)
-    measured = target["free_bytes"] is not None and (not quota or used is not None)
-    item["free_percent"] = round(free / total * 100, 1) if total and measured else None
-    item["used_percent"] = round((total - free) / total * 100, 1) if total and measured else 0
-    # With a quota the bar shows how much of it RAVEN fills; the filesystem
-    # may still be the tighter limit, which the free value already reflects.
-    item["over_quota"] = bool(quota and used is not None and used > quota)
+    item.update(space_view(target))
     item["strategy_text"] = mirror_module.STRATEGIES.get(str(target["strategy"]), str(target["strategy"]))
     item["interval_text"] = mirror_module.describe_interval(int(target["interval_hours"]))
     item["interval_value"], item["interval_unit"] = mirror_module.interval_fields(

@@ -308,6 +308,8 @@ Fertige Applikations-Backups kann RAVEN auf ein anderes System verschieben. Der 
 
 RAVEN führt ein **Inventar** aller Stände und liest jedes Ziel regelmäßig neu ein (Standard: alle 24 Stunden, jederzeit von Hand). Der Re-Index erkennt fehlende und beschädigte Stände und nimmt auf, was schon am Ziel lag. Ist ein Ziel nicht erreichbar, ändert sich am Inventar nichts. Die Aufbewahrung gilt über alle Orte hinweg; vor jedem Löschen wird das Ziel neu gelesen.
 
+**Nutzung und Limit:** Jeder Re-Index misst, wie viel im Zielordner liegt, fremde Dateien eingeschlossen. Dazwischen rechnet RAVEN jede Kopie und jede Löschung mit. Ein SFTP-Server nennt meist auch den freien Platz seiner Platte, S3 nicht. Mit einem **Limit in GB** je Ziel prüft RAVEN vor jeder Kopie, ob sie noch hineinpasst. Passt sie nicht, bleibt das Backup, wo es ist, der Checker meldet die Applikation, und RAVEN versucht es stündlich wieder. Um Platz zu schaffen, löscht RAVEN nichts außer der Reihe; Platz entsteht nur durch die Aufbewahrung oder ein höheres Limit. Liegt schon mehr am Ziel, als das Limit erlaubt, meldet der Checker das Ziel selbst.
+
 Beim Anlegen eines SFTP-Ziels trägt **Home-Ordner ermitteln** den Home-Ordner des Benutzers ein. RAVEN meldet sich dafür einmal mit den eingegebenen Daten an und speichert nichts; ein Unterordner wie `raven/apps` bleibt erhalten und wird angehängt.
 
 Zugangsdaten liegen verschlüsselt in SQLite und gehen nur über die Umgebung an `rclone`, nie über die Kommandozeile. Die Backups selbst sind am Ziel **nicht zusätzlich verschlüsselt**. Bei SFTP bestimmt der Zielserver die Dateirechte; der Ordner sollte nur dem verwendeten Konto offenstehen (`chmod 700`).

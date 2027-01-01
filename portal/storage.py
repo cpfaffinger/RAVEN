@@ -12,6 +12,7 @@ from __future__ import annotations
 import secrets
 import threading
 from dataclasses import dataclass
+from typing import Callable
 
 
 class StorageError(RuntimeError):
@@ -131,23 +132,32 @@ class StorageAdapter:
         """Delete a file; one that is already gone counts as deleted."""
         raise NotImplementedError
 
+    def space(self) -> tuple[int, int] | None:
+        """Return the total and the free bytes of the disk behind the target, or None if it does not tell."""
+        return None
+
     def delete_folder(self, path: str) -> None:
         """Delete a folder with its content; one that is already gone counts as deleted."""
         raise NotImplementedError
 
 
-def store_folder(adapter: StorageAdapter, source: str, path: str, marker: str, expected: dict[str, int]) -> dict[str, int]:
+def store_folder(
+    adapter: StorageAdapter, source: str, path: str, marker: str, expected: dict[str, int],
+    reserve: Callable[[int], None] = lambda _needed: None,
+) -> dict[str, int]:
     """Copy a finished backup and prove that it arrived; return what lies there now.
 
     The marker goes last: with it the copy counts as complete. A complete copy
     is never written again: this host may hold something else under its name by
-    now, for example from a server that was taken over.
+    now, for example from a server that was taken over. ``reserve`` is asked for
+    the bytes that are still missing there and raises if there is no room.
     """
     arrived = adapter.list_files(path)
     if marker in arrived:
         if arrived != expected:
             raise StorageError("Am Ziel liegt unter dieser Backup-ID bereits ein anderes Backup; es bleibt unverändert")
         return arrived
+    reserve(max(0, sum(expected.values()) - sum(size for name, size in arrived.items() if name in expected)))
     adapter.upload_folder(source, path, marker)
     # Compared before the marker is there: a copy that is not whole must stay one that can be repeated.
     check_arrival(adapter.list_files(path), {name: size for name, size in expected.items() if name != marker})

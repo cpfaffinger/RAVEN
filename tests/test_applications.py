@@ -1,5 +1,6 @@
 """Application backups in the portal: schedule, orders, agent, API, pages, inventory and storage targets."""
 
+import functools
 import json
 import os
 import shutil
@@ -30,6 +31,7 @@ TIMES = ("06:00", "14:00", "22:00")
 RUN = "20270101060000000"
 
 
+@functools.lru_cache(maxsize=None)
 def run_id(days_ago: float) -> str:
     return (datetime.now(timezone.utc) - timedelta(days=days_ago)).strftime("%Y%m%d%H%M%S") + "000"
 
@@ -43,6 +45,7 @@ class FolderAdapter(storage.StorageAdapter):
     fields = (storage.Field("root", "Ordner"), storage.Field("code", "Code", secret=True))
     broken = ""
     offline: set[str] = set()
+    disk: tuple[int, int] | None = None
 
     @classmethod
     def validated(cls, values):
@@ -76,6 +79,9 @@ class FolderAdapter(storage.StorageAdapter):
 
     def upload_folder(self, source, path, exclude):
         shutil.copytree(source, self.path(path), ignore=shutil.ignore_patterns(exclude), dirs_exist_ok=True)
+
+    def space(self):
+        return self.disk
 
     def download_folder(self, path, destination):
         shutil.copytree(self.path(path), destination, dirs_exist_ok=True)
@@ -1000,6 +1006,97 @@ class CopyTests(ApplicationTestCase):
                 copied.append(path), upload(adapter, source, path, exclude))):
             inventory.housekeeping()
         self.assertEqual(copied, [f"shop/{run_id(1)}"])
+
+    def usage(self, name):
+        return self.row("SELECT * FROM storage_targets WHERE name=?", name)
+
+    def test_the_usage_follows_every_copy_and_deletion(self):
+        self.configure()
+        (self.roots["Zwei"] / "fremd.bin").write_bytes(b"x" * 1000)
+        inventory.housekeeping()
+        self.assertEqual((self.usage("Haupt")["used_bytes"], self.usage("Zwei")["used_bytes"]), (0, 1000))
+        for days in (1, 30):
+            self.store(run_id(days), age_days=days)
+        self.execute("UPDATE application_policies SET retention_days=7,minimum_backups_to_keep=1")
+        inventory.housekeeping()
+        for name in ("Haupt", "Zwei"):
+            real = sum(item.stat().st_size for item in self.roots[name].rglob("*") if item.is_file())
+            self.assertEqual(self.usage(name)["used_bytes"], real, name)
+        self.assertIsNotNone(self.usage("Haupt")["used_checked_at"])
+
+    def test_a_backup_beyond_the_limit_stays_where_it_is(self):
+        self.configure()
+        self.execute("UPDATE storage_targets SET quota_bytes=150 WHERE name='Zwei'")
+        self.store(RUN)
+        inventory.housekeeping()
+        self.assertEqual(self.places(), {RUN: ["Drei", "Haupt"]})
+        self.assertIn("Kopie nach Zwei: Das Limit von 150 B reicht nicht", self.errors()[0])
+        self.assertEqual(list(self.roots["Zwei"].rglob("*")), [])
+        self.execute("UPDATE storage_targets SET quota_bytes=NULL")
+        inventory.housekeeping()
+        self.assertEqual(self.places(), {RUN: ["Drei", "Haupt", "Zwei"]})
+
+    def test_a_complete_copy_needs_no_room(self):
+        self.configure(copies=())
+        folder = self.store(RUN)
+        shutil.copytree(folder, self.roots["Haupt"] / "shop" / RUN)
+        self.execute("UPDATE storage_targets SET quota_bytes=1,used_bytes=5000")
+        inventory.housekeeping()
+        self.assertEqual(self.places(), {RUN: ["Haupt"]})
+
+    def test_a_full_disk_at_the_target_is_noticed_before_the_copy(self):
+        self.configure(copies=())
+        folder = self.store(RUN)
+        with mock.patch.object(FolderAdapter, "disk", (1000, 50)):
+            inventory.housekeeping()
+        self.assertTrue(folder.is_dir())
+        self.assertIn("nur 50 B frei", self.errors()[0])
+        self.assertEqual((self.usage("Haupt")["total_bytes"], self.usage("Haupt")["free_bytes"]), (1000, 50))
+
+    def test_room_made_by_the_cleanup_is_used_at_once(self):
+        self.configure(copies=())
+        self.execute("UPDATE application_policies SET retention_days=90,minimum_backups_to_keep=1")
+        self.store(run_id(30), age_days=30)
+        inventory.housekeeping()
+        size = self.usage("Haupt")["used_bytes"]
+        self.execute("UPDATE storage_targets SET quota_bytes=?", size + 10)
+        self.execute("UPDATE application_policies SET retention_days=7")
+        self.store(run_id(1), age_days=1)
+        applications.APPLICATION_WAKEUP.clear()
+        self.addCleanup(applications.APPLICATION_WAKEUP.clear)
+        inventory.housekeeping()
+        self.assertEqual(self.places(), {run_id(1): [None]})
+        self.assertTrue(applications.APPLICATION_WAKEUP.is_set())
+        applications.APPLICATION_WAKEUP.clear()
+        inventory.housekeeping()
+        self.assertEqual(self.places(), {run_id(1): ["Haupt"]})
+        self.assertFalse(applications.APPLICATION_WAKEUP.is_set())
+
+    def test_the_form_sets_the_limit_and_the_pages_show_it(self):
+        path = f"/applications/targets/{self.ids['Zwei']}"
+        fields = dict(name="Zwei", field_root=str(self.roots["Zwei"]))
+        self.assertEqual(self.admin.submit(path, quota_gb="1,5", **fields).status_code, 303)
+        self.assertEqual(self.usage("Zwei")["quota_bytes"], 1536 * 1024 ** 2)
+        self.assertEqual(self.admin.submit(path, quota_gb="viel", **fields).status_code, 400)
+        self.assertIn('name="quota_gb" value="1.5"', self.admin.get(path + "?tab=settings").text)
+        self.execute("UPDATE storage_targets SET used_bytes=?,used_checked_at=? WHERE name='Zwei'", 3 * 1024 ** 3, hours_ago(1))
+        for page in (path, "/applications?tab=targets"):
+            self.assertIn("Limit überschritten", self.admin.get(page).text)
+        result = {item.user: item for item in backup_check.storage_target_results([
+            {**dict(self.usage("Zwei")), "status": "ok", "message": "1 vollständige Backups"}])}["STORAGE_Zwei"]
+        self.assertEqual(result.status, "ERROR")
+        self.assertIn("3.00 GB von 1.50 GB", result.detail)
+        # Another folder was never measured.
+        self.admin.submit(path, quota_gb="", name="Zwei", field_root=str(self.scratch / "neu"))
+        self.assertEqual((self.usage("Zwei")["quota_bytes"], self.usage("Zwei")["used_bytes"]), (None, None))
+
+    def test_an_older_database_gets_the_columns(self):
+        for column in ("used_bytes", "used_checked_at", "quota_bytes", "total_bytes", "free_bytes", "space_checked_at"):
+            self.execute(f"ALTER TABLE storage_targets DROP COLUMN {column}")
+        core.init_db()
+        self.assertIsNone(self.usage("Haupt")["quota_bytes"])
+        self.assertEqual(self.usage("Haupt")["reindex_requested"], 1)
+        self.assertEqual(len(self.rows("SELECT * FROM storage_targets")), 3)
 
     def test_the_policy_form_sets_the_copies(self):
         page = self.admin.get(f"/applications/policies/{self.policy}?tab=settings").text

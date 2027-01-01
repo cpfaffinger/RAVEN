@@ -643,16 +643,20 @@ def application_results(applications: list[dict[str, Any]], now: datetime) -> li
 
 
 def storage_target_results(targets: list[dict[str, Any]]) -> list[Result]:
-    """Report every storage target that did not answer when its inventory was last read."""
-    return [
-        Result(
-            f"STORAGE_{target['name']}", "OK" if target["status"] == "ok" else "ERROR", "storage",
-            target.get("last_index_at"), None,
-            f"Speicherziel: {target['message']}" if target["status"] == "ok"
-            else f"Speicherziel nicht erreichbar: {target['message']}",
-        )
-        for target in targets
-    ]
+    """Report every storage target that did not answer when it was last read or holds more than it may."""
+    results: list[Result] = []
+    for target in targets:
+        used, quota = int(target.get("used_bytes") or 0), int(target.get("quota_bytes") or 0)
+        status, detail = "OK", f"Speicherziel: {target['message']}"
+        if target["status"] != "ok":
+            status, detail = "ERROR", f"Speicherziel nicht erreichbar: {target['message']}"
+        elif quota and used > quota:
+            status = "ERROR"
+            detail = f"Limit des Speicherziels überschritten: {used / 1024**3:.2f} GB von {quota / 1024**3:.2f} GB belegt"
+        results.append(Result(
+            f"STORAGE_{target['name']}", status, "storage", target.get("last_index_at"), None, detail,
+        ))
+    return results
 
 
 def evaluate(cfg: dict[str, Any], previous_state: dict[str, Any] | None = None) -> list[Result]:

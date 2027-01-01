@@ -186,6 +186,16 @@ class RcloneAdapter(StorageAdapter):
     def download_folder(self, path: str, destination: str) -> None:
         self.run("copy", self.remote(path), destination, timeout=TRANSFER_TIMEOUT)
 
+    def space(self) -> tuple[int, int] | None:
+        # S3 knows no such thing, and a folder that does not exist yet has no disk.
+        try:
+            told = json.loads(self.run("about", "--json", self.remote("")))
+            return int(told["total"]), int(told["free"])
+        except StorageStopped:
+            raise
+        except (StorageError, ValueError, KeyError, TypeError):
+            return None
+
     def delete_file(self, path: str) -> None:
         self.run("deletefile", self.remote(path), missing_ok=True)
 

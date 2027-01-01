@@ -110,3 +110,24 @@
 .record-card > p.muted { margin: -6px 0 12px; }
 td.col-actions form { margin: 0; }
 .panel-head form { margin: 0; }
+
+/* A name such as a hostname has no place to break; it must not push the page wide. */
+h1, h2, h3, .breadcrumb, .alert, .callout, .muted, .panel-head, .title-line { min-width: 0; overflow-wrap: anywhere; }
+.page-head > *, .panel-head > *, .title-line > * { min-width: 0; }
+
+/* Nothing scrolls sideways on a phone: every row is a card, every cell a line with its title. */
+@media (max-width: 900px) {
+  table.stacked[class], table.stacked[class] tbody, table.stacked[class] tr, table.stacked[class] td { display: block; width: auto; min-width: 0; }
+  table.stacked[class] thead { display: none; }
+  table.stacked[class] tr { padding: 12px var(--pad); border-top: 1px solid var(--line); }
+  table.stacked[class] td { position: relative; padding: 3px 0; border: 0; white-space: normal; overflow-wrap: anywhere; }
+  table.stacked[class] td[data-label] { min-height: 27px; padding-left: 116px; }
+  table.stacked[class] td[data-label]::before { content: attr(data-label); position: absolute; left: 0; top: 4px; width: 106px; color: var(--muted); font-size: 12.5px; font-weight: 400; overflow-wrap: break-word; }
+  table.stacked[class] td.blank { display: none; }
+  table.stacked[class] td.empty { padding: 20px 0; }
+  table.stacked[class] .status, table.stacked[class] .nowrap { white-space: normal; }
+  table.stacked[class] td.col-actions { padding-top: 8px; }
+  .doc-section pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+}
+.usage strong, .usage small { display: block; }
+.usage small { color: var(--muted); font-size: 12.5px; }

@@ -1,3 +1,4 @@
+{% from "macros.html" import space_bar %}
 {% from "forms.html" import clock, interval_select, option %}
 {# Fields and tables the pages of the application backups share. #}
 
@@ -32,7 +33,7 @@
 {%- endmacro %}
 
 {# The fields come from the adapter of the target. #}
-{% macro target_fields(name, fields, bandwidth, reindex_hours, help) -%}
+{% macro target_fields(name, fields, bandwidth, reindex_hours, help, quota_gb='') -%}
 <div class="setting"><div><h2>Verbindung</h2><p class="muted">{{ help }}</p><p class="muted">Alles liegt verschlüsselt, Geheimes wird nie wieder angezeigt.</p></div><div class="setting-body">
   <label>Name<input name="name" value="{{ name }}" minlength="2" maxlength="80" required></label>
   <div class="form-grid">{% for field in fields if not field.multiline and not field.detect %}<label>{{ field.label }}{% if field.stored or field.hint %}<small>{{ 'Hinterlegt; leer lassen, um den Wert beizubehalten' if field.stored else field.hint }}</small>{% endif %}{% if field.choices %}<select name="field_{{ field.key }}">{% for value, label in field.choices %}<option value="{{ value }}"{% if value == field.value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select>{% else %}<input name="field_{{ field.key }}" {% if field.secret %}type="password" autocomplete="new-password"{% else %}value="{{ field.value }}" autocomplete="off"{% endif %} maxlength="2000" placeholder="{{ field.placeholder }}"{% if field.required %} required{% endif %}>{% endif %}</label>{% endfor %}</div>
@@ -43,6 +44,14 @@
   <label>Re-Index<small>Abstand in Stunden</small><input type="number" name="reindex_hours" min="1" max="720" value="{{ reindex_hours }}" required></label>
   <label>Bandbreite in MB/s<small>Leer ist unbegrenzt</small><input type="number" name="bandwidth_mbytes" min="1" max="10000" value="{{ bandwidth or '' }}"></label>
 </div></div></div>
+<div class="setting"><div><h2>Speicherlimit</h2><p class="muted">So viel darf im Zielordner liegen. Passt ein Backup nicht mehr hinein, bleibt es, wo es ist, und der Checker meldet es. Gelöscht wird deswegen nichts.</p></div><div class="setting-body">
+  <label>Limit in GB<small>Leer oder 0: kein Limit, nur der freie Platz am Ziel zählt. 1 TB = 1024 GB, wie in der Anzeige.</small><input type="text" inputmode="decimal" name="quota_gb" value="{{ quota_gb }}" maxlength="12" placeholder="500"></label>
+</div></div>
+{%- endmacro %}
+
+{# How full a target is: against its limit if it has one, else against its disk. #}
+{% macro usage(target) -%}
+<strong>{{ target.used or '–' }}{% if target.quota and target.used %} von {{ target.quota }}{% endif %}</strong>{% if target.free_percent is not none %}{{ space_bar([target.used_percent, 100]|min, target.free ~ ' frei von ' ~ target.total, full=target.over_quota or target.used_percent >= 95) }}<small>{% if target.over_quota %}Limit überschritten{% else %}{{ target.free }} frei{% if not target.quota %} von {{ target.total }}{% endif %}{% endif %}</small>{% elif target.quota %}<small>Limit {{ target.quota }}, gemessen wird beim Re-Index</small>{% elif target.used %}<small>Kein Limit gesetzt, freien Platz nennt das Ziel nicht</small>{% endif %}{% if target.used_checked_at %}<small>Gemessen {{ target.used_checked_at|stamp }}</small>{% else %}<small>Wird beim ersten Re-Index gemessen</small>{% endif %}
 {%- endmacro %}
 
 {% macro backup_table(backups, with_application=false) -%}
