@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import unittest
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -186,9 +187,13 @@ class ServerCopyTests(PortalTestCase):
         self.policy = self.default_policy_id()
         self.page = f"/policies/{self.policy}?tab=storage"
 
+    def copies_form(self):
+        """Return the page without the choice of the main place, which takes any target."""
+        return re.sub(r"<label>Hauptziel<select.*?</select>", "", self.admin.get(self.page).text, flags=re.S)
+
     def test_a_copy_is_set_up_with_a_target_from_the_list(self):
         target = self.add_storage_target("Box")
-        text = self.admin.get(self.page).text
+        text = self.copies_form()
         self.assertIn(">Box</option>", text)
         self.assertIn("hat keine Kopie", text)
         form = {"target_id": target, "every_value": 13, "every_unit": "days", "keep": "latest"}
@@ -198,7 +203,7 @@ class ServerCopyTests(PortalTestCase):
         copy = self.row("SELECT * FROM backup_policy_copies")
         self.assertEqual((copy["target_id"], copy["every_hours"], copy["keep"], copy["next_run_at"]), (target, 312, "latest", None))
         self.assertEqual(self.admin.submit(f"/policies/{self.policy}/copies", **form).status_code, 409)
-        text = self.admin.get(self.page).text
+        text = self.copies_form()
         self.assertNotIn(">Box</option>", text)
         self.assertNotIn("hat keine Kopie", text)
         self.assertIn("Kopien auf Box", self.admin.get(f"/policies/{self.policy}").text)
@@ -230,7 +235,7 @@ class ServerCopyTests(PortalTestCase):
         ):
             with self.subTest(name):
                 target = self.add_storage_target(name, values=values, **columns)
-                self.assertNotIn(f">{name}</option>", self.admin.get(self.page).text)
+                self.assertNotIn(f">{name}</option>", self.copies_form())
                 self.assertEqual(self.admin.submit(f"/policies/{self.policy}/copies", target_id=target).status_code, 409)
 
     def test_a_duplicated_policy_takes_its_copies_along(self):

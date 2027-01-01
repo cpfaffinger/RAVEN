@@ -16,6 +16,8 @@ from urllib.parse import quote
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+import copies
+
 from core import (
     HOME_ROOT, HOST_RE, USERNAME_RE, application_settings, client_already_deployed, db,
     decrypt_deployment_token, encrypt_deployment_token, format_size, now_iso, now_ts,
@@ -23,6 +25,7 @@ from core import (
 )
 from auth import audit, require_user, verify_csrf
 from routes_applications import client_applications
+from routes_copies import target_choices
 from rendering import checker_results, policy_mail_summary, render
 from routes_dashboard import agent_script_digest, agent_state, backup_history, backup_volume
 from workers import client_schedule_state, policy_payload
@@ -148,6 +151,8 @@ def client_detail(request: Request, client_id: int):
         client = connection.execute("SELECT * FROM clients WHERE id=?", (client_id,)).fetchone()
         events = connection.execute("SELECT * FROM status_events WHERE client_id=? ORDER BY id DESC LIMIT 20", (client_id,)).fetchall()
         copied_to = places_of(connection, str(client["username"])) if client else []
+        place = copies.main_places(connection).get(client["username"]) if client else None
+        targets = target_choices(connection)
         active_deployment = connection.execute(
             "SELECT expires_at,rotate_ssh_key FROM deployment_tokens WHERE client_id=? AND used_at IS NULL "
             "AND expires_at>=? AND token_ciphertext IS NOT NULL ORDER BY created_at DESC LIMIT 1",
@@ -225,9 +230,12 @@ def client_detail(request: Request, client_id: int):
                 f"{int(policy['retention_days'])} Tage; mindestens {int(policy['minimum_snapshots_to_keep'])} Stände"
                 if policy and policy["cleanup_enabled"] else "Cleanup deaktiviert"
             ),
-            "storage_size": format_size(client["storage_bytes"]),
+            "place": place,
+            "targets": targets,
+            "policy_place": next((item["name"] for item in targets if policy and item["id"] == policy["target_id"]), "RAVEN-Server"),
+            "storage_size": format_size(int(place["size_bytes"] or 0) if place else client["storage_bytes"]),
             "storage_checked_at": client["storage_checked_at"],
-            "storage_error": client["storage_error"],
+            "storage_error": "" if place else client["storage_error"],
             "policies": policies,
             "schedule": schedule_state,
             "account_exists": system_account_exists(client["username"]),
@@ -395,7 +403,7 @@ def client_delete(request: Request, client_id: int, csrf_token: str = Form(...))
     if home_left:
         message += f"; {client['home_path']} enthält weiterhin Daten und bleibt unverändert"
     if copied_to:
-        message += f"; die Kopien auf {', '.join(copied_to)} bleiben und lassen sich dort löschen"
+        message += f"; die Stände auf {', '.join(copied_to)} bleiben und lassen sich dort löschen"
     return RedirectResponse(f"/?message={quote(message)}", status_code=303)
 
 

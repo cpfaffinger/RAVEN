@@ -11,6 +11,8 @@ from urllib.parse import quote
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+import copies
+
 from core import (
     HOME_ROOT, age_text, agent_script_asset, db, format_size, format_stamp, hours_since, parsed_timestamp,
     system_account_exists,
@@ -40,6 +42,8 @@ AUDIT_LABELS = {
     "application_policy.copy_add": "Kopie einer Applikations-Policy eingetragen",
     "application_policy.copy_delete": "Kopie einer Applikations-Policy entfernt",
     "application_policy.copy_update": "Kopie einer Applikations-Policy geändert",
+    "policy.target": "Hauptziel einer Policy geändert",
+    "client.target": "Hauptziel eines Servers geändert",
     "application_policy.target": "Hauptziel einer Applikations-Policy geändert",
     "policy.copy_add": "Kopie einer Policy eingetragen",
     "policy.copy_delete": "Kopie einer Policy entfernt",
@@ -521,13 +525,18 @@ def dashboard(
             "FROM clients c LEFT JOIN backup_policies p ON p.id=c.policy_id"
         ).fetchall()
         history = backup_history(connection)
+        places = copies.main_places(connection)
         checked_at = connection.execute(
             "SELECT MAX(finished_at) FROM checker_runs WHERE mode IN ('normal','force')"
         ).fetchone()[0]
     clients = [
         server_view(dict(row), checks.get(row["username"], {}).get("result", {}), script_digest) for row in rows
     ]
-    stored = sum(int(client["storage_bytes"] or 0) for client in clients)
+    for client in clients:
+        if place := places.get(client["username"]):
+            client.update(storage_place=place["name"], storage_bytes=int(place["size_bytes"] or 0), storage_error="")
+    # The share is one of the disk of this host.
+    stored = sum(int(client["storage_bytes"] or 0) for client in clients if not client.get("storage_place"))
     for client in clients:
         client["history"] = history[int(client["id"])]
         client["storage_share"] = round(int(client["storage_bytes"] or 0) / stored * 100, 1) if stored else 0.0

@@ -12,7 +12,7 @@ from __future__ import annotations
 import secrets
 import threading
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Iterator
 
 
 class StorageError(RuntimeError):
@@ -108,6 +108,10 @@ class StorageAdapter:
         raise NotImplementedError
 
     def read_file(self, path: str) -> str:
+        raise NotImplementedError
+
+    def stream_file(self, path: str) -> Iterator[bytes]:
+        """Yield a file in pieces, for one that does not fit into memory."""
         raise NotImplementedError
 
     def write_file(self, path: str, content: str) -> None:

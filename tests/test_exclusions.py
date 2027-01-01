@@ -7,7 +7,6 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest import mock
 
 
 for module_name in ("fcntl", "pwd"):
@@ -91,20 +90,6 @@ class SplitTests(unittest.TestCase):
             "--no-anchored", "--exclude=*.tmp",
         ])
         self.assertEqual(backup_job.tar_exclude_args("etc", [], [], []), [])
-
-    def test_rsync_gets_anchored_and_floating_rules(self):
-        calls = []
-        cfg = {"backup": {"ssh_target": "t"}}
-        with mock.patch.object(backup_job, "ssh_options", return_value=[]), \
-                mock.patch.object(backup_job, "retry", lambda _name, _attempts, action: action()), \
-                mock.patch.object(backup_job, "run", lambda args, **_kwargs: calls.append(args)):
-            backup_job.rsync_source(cfg, "/srv", "/r/current/srv", None, 1, ["db/data"], ["app/cache"], ["*.tmp"])
-        args = calls[0]
-        self.assertIn("--delete-excluded", args)
-        self.assertEqual(
-            [arg for arg in args if arg.startswith("--exclude=")],
-            ["--exclude=/db/data/", "--exclude=/app/cache", "--exclude=*.tmp"],
-        )
 
 
 def tree(root: Path) -> None:

@@ -1355,7 +1355,7 @@ class PolicyUpdateTests(AgentTestCase):
 
     def test_adding_a_path_bumps_its_assigned_clients(self):
         response = self.admin.submit(
-            f"/policies/{self.policy_id}/paths", source_path="/srv/data", target_name="data", mode="tar"
+            f"/policies/{self.policy_id}/paths", source_path="/srv/data", target_name="data"
         )
         self.assertEqual(response.status_code, 303)
         self.assertEqual(self.versions(), {"alpha": 2, "charlie": 8, "bravo": 1})
@@ -1376,9 +1376,8 @@ class PolicyUpdateTests(AgentTestCase):
             (f"/policies/{self.policy_id}", {**self.FORM, "schedule_hour": 25}),
             (f"/policies/{self.policy_id}", {**self.FORM, "interval_hours": 5}),
             (f"/policies/{self.policy_id}", {**self.FORM, "name": "x"}),
-            (f"/policies/{self.policy_id}/paths", {"source_path": "/", "target_name": "x", "mode": "tar"}),
-            (f"/policies/{self.policy_id}/paths", {"source_path": "/srv/../etc", "target_name": "x", "mode": "tar"}),
-            (f"/policies/{self.policy_id}/paths", {"source_path": "/srv", "target_name": "x", "mode": "snapshot"}),
+            (f"/policies/{self.policy_id}/paths", {"source_path": "/", "target_name": "x"}),
+            (f"/policies/{self.policy_id}/paths", {"source_path": "/srv/../etc", "target_name": "x"}),
         )
         for path, form in cases:
             with self.subTest(path, form=form):
@@ -1432,7 +1431,7 @@ class PolicyUpdateTests(AgentTestCase):
         self.assertEqual(self.versions(), before)
 
     def test_a_duplicate_path_is_refused(self):
-        form = {"source_path": "/srv/data", "target_name": "data", "mode": "tar"}
+        form = {"source_path": "/srv/data", "target_name": "data"}
         self.admin.submit(f"/policies/{self.policy_id}/paths", **form)
         before = self.versions()
         self.assertEqual(self.admin.submit(f"/policies/{self.policy_id}/paths", **form).status_code, 409)
@@ -1734,7 +1733,7 @@ class RemoveServerTests(PortalTestCase):
     def test_the_copies_that_stay_are_named(self):
         self.copied_to("Box", "Zweitkopie")
         self.assertIn("Die Kopien auf Box, Zweitkopie bleiben", self.page())
-        self.assertIn("die Kopien auf Box, Zweitkopie bleiben", self.remove())
+        self.assertIn("die Stände auf Box, Zweitkopie bleiben", self.remove())
         target = self.row("SELECT id FROM storage_targets WHERE name='Box'")["id"]
         page = self.admin.get(f"/storage/{target}").text
         self.assertIn("nicht mehr im Portal", page)

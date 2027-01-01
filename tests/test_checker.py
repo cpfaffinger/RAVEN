@@ -181,6 +181,32 @@ class EvaluateTests(CheckerTestCase):
                 (home / name).rmdir()
 
 
+class ElsewhereTests(CheckerTestCase):
+    """Servers whose backups lie at a storage target."""
+
+    def judge(self, **values):
+        server = {"name": "backup_web", "max_age_hours": 36, "place": "box", "last_success_at": None, **values}
+        return backup_check.server_results([server], backup_check.local_now())[0]
+
+    def test_the_age_at_the_target_decides(self):
+        now = backup_check.local_now()
+        fresh = self.judge(last_success_at=(now - timedelta(hours=5)).isoformat())
+        self.assertEqual((fresh.user, fresh.status, round(fresh.age_hours)), ("backup_web", "OK", 5))
+        old = self.judge(last_success_at=(now - timedelta(hours=40)).isoformat())
+        self.assertEqual(old.status, "STALE")
+        self.assertIn("box", old.detail)
+        self.assertEqual(self.judge().status, "STALE")
+        failed = self.judge(last_success_at=now.isoformat(), transfer_error="kein Platz")
+        self.assertEqual(failed.status, "ERROR")
+        self.assertIn("kein Platz", failed.detail)
+
+    def test_the_home_of_such_a_server_says_nothing(self):
+        cfg = {"monitor": {"home_root": str(self.home_root), "registered_users": ["backup_web"], "check_volume_change": False,
+                           "ssh_activity_for_mirrors": False}}
+        self.assertEqual([item.user for item in backup_check.evaluate(cfg)], ["backup_web"])
+        self.assertEqual(backup_check.evaluate(cfg, None, frozenset({"backup_web"})), [])
+
+
 class RetentionTests(CheckerTestCase):
     def setUp(self):
         super().setUp()

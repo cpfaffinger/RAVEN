@@ -34,6 +34,8 @@ from workers import client_schedule_state, close_dead_run, policy_payload
 
 router = APIRouter()
 
+OPEN_COMMANDS = ("queued", "claimed", "running")
+
 
 def agent_script_update(reported_sha256: str) -> dict[str, Any] | None:
     """Return the current agent script when the source server runs a different one."""
@@ -267,6 +269,8 @@ async def agent_poll(request: Request):
         if not command and isinstance(features, list) and applications.AGENT_FEATURE in features:
             application_run = applications.claim_run(connection, client["id"])
         client = connection.execute("SELECT * FROM clients WHERE id=?", (client["id"],)).fetchone()
+        owner = application_inventory.load_holder(connection, application_inventory.SERVER, client["id"]) if command else None
+        direct = bool(owner and applications.direct_target(connection, owner))
         schedule_state = client_schedule_state(connection, client)
     # The schedule travels with every poll so a policy change reaches the agent
     # on its next request, without waiting for a configuration rewrite.
@@ -284,6 +288,7 @@ async def agent_poll(request: Request):
             "due_at": command["due_at"],
             "requested_at": command["requested_at"],
             "policy": json.loads(command["policy_snapshot"]) if command["policy_snapshot"] else None,
+            "direct": direct,
         })
     if application_run:
         response["application_run"] = application_run
@@ -324,7 +329,7 @@ async def agent_command_state(request: Request, command_id: int):
     status = str(data.get("status", ""))
     if status not in {"running", "success", "failure", "skipped"}:
         raise HTTPException(400, "Invalid command status")
-    run_id = str(data.get("run_id", ""))[:64] or None
+    run_id = str(data.get("run_id") or "")[:64] or None
     message = str(data.get("message", ""))[:2000] or None
     with db() as connection:
         command = connection.execute(
@@ -341,13 +346,18 @@ async def agent_command_state(request: Request, command_id: int):
             if message and message.startswith(SKIP_PREFIX):
                 message = message[len(SKIP_PREFIX):]
         if status == "running":
+            if command["status"] not in OPEN_COMMANDS:
+                raise HTTPException(409, "Command has already ended")
+            if run_id and command["run_id"] not in (None, run_id):
+                raise HTTPException(409, "Command runs under another id")
             connection.execute(
-                "UPDATE backup_commands SET status='running',started_at=?,run_id=?,message=? WHERE id=?",
+                "UPDATE backup_commands SET status='running',started_at=COALESCE(started_at,?),"
+                "run_id=COALESCE(?,run_id),message=? WHERE id=?",
                 (now_iso(), run_id, message, command_id),
             )
         else:
             connection.execute(
-                "UPDATE backup_commands SET status=?,finished_at=?,run_id=COALESCE(?,run_id),message=? WHERE id=?",
+                "UPDATE backup_commands SET status=?,finished_at=?,run_id=COALESCE(run_id,?),message=? WHERE id=?",
                 (status, now_iso(), run_id, message, command_id),
             )
     return JSONResponse({"status": "accepted"})
@@ -380,15 +390,19 @@ async def agent_status(request: Request):
             "last_success_at=CASE WHEN ?='success' THEN ? ELSE last_success_at END WHERE id=?",
             (event, now_iso(), serialized, event, now_iso(), client["id"]),
         )
-        if event == "success":
+        if event in {"success", "failure"}:
             copies.COPY_WAKEUP.set()
+            if client["username"] in copies.outside_accounts(connection):
+                # A backup that came here has to be moved, and a ticket may have to be taken back.
+                applications.APPLICATION_WAKEUP.set()
         if command_id and event in {"started", "success", "failure"}:
             command_status = "running" if event == "started" else event
             connection.execute(
-                "UPDATE backup_commands SET status=?,run_id=COALESCE(?,run_id),"
+                # A report may come late, but an order that has ended does not start again, and its run keeps its name.
+                "UPDATE backup_commands SET status=?,run_id=COALESCE(run_id,?),"
                 "started_at=CASE WHEN ?='running' THEN COALESCE(started_at,?) ELSE started_at END,"
                 "finished_at=CASE WHEN ? IN ('success','failure') THEN ? ELSE finished_at END "
-                "WHERE id=? AND client_id=?",
+                f"WHERE id=? AND client_id=? AND (?<>'running' OR status IN {OPEN_COMMANDS})",
                 (
                     command_status,
                     run_id,
@@ -398,6 +412,7 @@ async def agent_status(request: Request):
                     now_iso(),
                     command_id,
                     client["id"],
+                    command_status,
                 ),
             )
     return JSONResponse({"status": "accepted"})
@@ -559,61 +574,79 @@ def one_at_a_time(client: sqlite3.Row) -> Iterator[None]:
         AT_TARGETS.discard(client["id"])
 
 
-def direct_run(client: sqlite3.Row, order_id: int, backup_id: str) -> tuple[sqlite3.Row, sqlite3.Row]:
-    """Return an open run of an agent and its application for the two requests around a ticket."""
+def direct_order(client: sqlite3.Row, kind: str, order_id: int, backup_id: str) -> sqlite3.Row:
+    """Return whose backup an open order is, for the two requests around a ticket."""
     # A name from the future would count as the newest backup for good; this leaves room for every time zone.
     latest = (datetime.now(timezone.utc) + timedelta(hours=15)).strftime("%Y%m%d%H%M%S")
     if not applications.RUN_RE.fullmatch(backup_id) or backup_id[:14] > latest:
         raise HTTPException(400, "Invalid run id")
+    table = "application_runs" if kind == application_inventory.APPLICATION else "backup_commands"
     with db() as connection:
-        run = connection.execute(
-            "SELECT * FROM application_runs WHERE id=? AND client_id=?", (order_id, client["id"])
-        ).fetchone()
+        run = connection.execute(f"SELECT * FROM {table} WHERE id=? AND client_id=?", (order_id, client["id"])).fetchone()
         if not run:
             raise HTTPException(404, "Run not found")
         if run["status"] != "running" or run["run_id"] != backup_id:
             raise HTTPException(409, "Run is not under way with this id")
-        return run, applications.load_application(connection, int(run["application_id"]))
+        owner = run["application_id"] if kind == application_inventory.APPLICATION else client["id"]
+        return application_inventory.load_holder(connection, kind, int(owner))
 
 
-@router.post("/api/agent/applications/runs/{run_id}/ticket")
-async def agent_application_ticket(request: Request, run_id: int):
+async def grant_ticket(request: Request, kind: str, order_id: int) -> JSONResponse:
     """Let the agent write this run to the main target itself; it goes on with this host if that is refused."""
     client = authenticated_agent(request)
     data = await agent_json(request)
     backup_id = str(data.get("run_id") or "")
-    run, application = direct_run(client, run_id, backup_id)
+    holder = direct_order(client, kind, order_id, backup_id)
     try:
         key = tickets.public_key(str(data.get("public_key", "")))
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     with db() as connection:
-        if not applications.direct_target(connection, application):
-            raise HTTPException(409, "Direktes Schreiben ist für diese Applikation nicht möglich")
+        if not holder or not applications.direct_target(connection, holder):
+            raise HTTPException(409, "Direktes Schreiben ist für diesen Lauf nicht möglich")
     try:
         with one_at_a_time(client):
-            ticket = await run_in_threadpool(application_inventory.issue_ticket, application, run, backup_id, key)
+            ticket = await run_in_threadpool(application_inventory.issue_ticket, holder, order_id, backup_id, key)
     except (StorageError, OSError) as exc:
-        LOG.warning("Kein Zugangsticket für %s: %s", application["slug"], exc)
+        LOG.warning("Kein Zugangsticket für %s: %s", holder["slug"], exc)
         raise HTTPException(409, f"Kein Zugangsticket: {exc}") from exc
     return JSONResponse(ticket)
 
 
-@router.post("/api/agent/applications/runs/{run_id}/seal")
-async def agent_application_seal(request: Request, run_id: int):
+async def seal_run(request: Request, kind: str, order_id: int) -> JSONResponse:
     """Compare what the agent wrote to a target with its manifest and make the backup count."""
     client = authenticated_agent(request)
     data = await agent_json(request)
     backup_id = str(data.get("run_id") or "")
-    _run, application = direct_run(client, run_id, backup_id)
+    holder = direct_order(client, kind, order_id, backup_id)
     try:
         with one_at_a_time(client):
-            await run_in_threadpool(application_inventory.settle, str(application["slug"]), backup_id)
+            await run_in_threadpool(application_inventory.settle, kind, str(holder["slug"]), backup_id)
     except application_inventory.Unfinished as exc:
         raise HTTPException(409, f"Das Backup ist am Ziel nicht vollständig: {exc}") from exc
     except (StorageError, OSError) as exc:
         raise HTTPException(503, f"Das Ziel antwortet nicht: {exc}") from exc
     return JSONResponse({"status": "sealed"})
+
+
+@router.post("/api/agent/applications/runs/{run_id}/ticket")
+async def agent_application_ticket(request: Request, run_id: int):
+    return await grant_ticket(request, application_inventory.APPLICATION, run_id)
+
+
+@router.post("/api/agent/applications/runs/{run_id}/seal")
+async def agent_application_seal(request: Request, run_id: int):
+    return await seal_run(request, application_inventory.APPLICATION, run_id)
+
+
+@router.post("/api/agent/commands/{command_id}/ticket")
+async def agent_command_ticket(request: Request, command_id: int):
+    return await grant_ticket(request, application_inventory.SERVER, command_id)
+
+
+@router.post("/api/agent/commands/{command_id}/seal")
+async def agent_command_seal(request: Request, command_id: int):
+    return await seal_run(request, application_inventory.SERVER, command_id)
 
 
 @router.post("/api/agent/applications/runs/{run_id}")

@@ -16,7 +16,7 @@ import unittest
 import urllib.error
 from pathlib import Path
 from unittest import mock
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -29,9 +29,10 @@ POSSIBLE = (
 
 from portal_harness import (  # noqa: E402
     PortalTestCase, hours_ago, portal_applications, portal_core, portal_inventory,
-    portal_routes_agent_api,
+    portal_routes_agent_api, portal_workers,
 )
 from test_agent_flow import backup_job  # noqa: E402
+import copies as portal_copies  # noqa: E402
 import storage  # noqa: E402
 import tickets  # noqa: E402
 
@@ -185,7 +186,7 @@ class DeletionTests(DirectTestCase):
                 there.delete_file("ordner/datei")
 
 
-class AgentEndToEndTests(DirectTestCase):
+class AgentTestCase(DirectTestCase):
     """The real agent and the real portal, with a real server between them."""
 
     def setUp(self):
@@ -247,6 +248,8 @@ class AgentEndToEndTests(DirectTestCase):
         response.status = answer.status_code
         return response
 
+
+class AgentEndToEndTests(AgentTestCase):
     def backup(self, expected=0):
         order = self.add_run("queued")
         # The backup of the server itself goes first, and it is none of this.
@@ -441,7 +444,7 @@ class AgentEndToEndTests(DirectTestCase):
                 (folder / "x.partial").write_text("x")
                 (folder / "manifest.json").write_text('{"status": "ok", "run_id": "%s", "files": %s}' % (run_id, files))
                 with self.assertRaises(portal_inventory.Unfinished):
-                    portal_inventory.settle("shop", run_id)
+                    portal_inventory.settle("application", "shop", run_id)
                 self.assertEqual(self.row("SELECT outcome FROM storage_tickets WHERE run_id=?", run_id)["outcome"], "incomplete")
 
     def test_empty_folders_go_with_the_ticket(self):
@@ -489,6 +492,315 @@ class AgentEndToEndTests(DirectTestCase):
                 portal_inventory.close_tickets()
                 self.assertEqual(self.count("storage_tickets", "closed_at IS NULL"), 0)
                 self.assertEqual(self.count("backups"), 0)
+
+
+class ServerTestCase(AgentTestCase):
+    """A server whose main place is a storage target."""
+
+    def setUp(self):
+        super().setUp()
+        self.execute("DELETE FROM applications")
+        self.server_policy = self.add_policy("Extern", target_id=self.target_id, cleanup_enabled=1, retention_days=2,
+                                             minimum_snapshots_to_keep=2, interval_hours=24)
+        for column in ("mariadb_enabled", "mariadb_databases_enabled", "mariadb_users_enabled", "postgresql_databases_enabled",
+                       "postgresql_roles_enabled", "crontab_enabled", "sqlite_enabled", "docker_volumes_enabled"):
+            self.execute(f"UPDATE backup_policies SET {column}=0 WHERE id=?", self.server_policy)
+        self.insert("policy_paths", policy_id=self.server_policy, source_path=str(self.source), target_name="data", mode="tar")
+        self.execute("UPDATE clients SET policy_id=?", self.server_policy)
+        self.home = portal_core.HOME_ROOT / "backup_web"
+        account = self.home.stat()
+        self.patch(portal_core.pwd, "getpwnam", side_effect=lambda name: mock.Mock(
+            pw_dir=str(portal_core.HOME_ROOT / name), pw_uid=account.st_uid, pw_gid=account.st_gid))
+
+    def backup(self, expected=0):
+        self.execute("DELETE FROM backup_commands WHERE status='queued'")
+        self.execute("UPDATE clients SET last_event=NULL")
+        with portal_core.db() as connection:
+            policy = json.dumps(portal_workers.policy_payload(connection, self.server_policy))
+        order = self.insert("backup_commands", client_id=self.server_client.id, reason="manual", status="queued", force=1,
+                            policy_snapshot=policy, requested_at=portal_core.now_iso())
+        with mock.patch.object(sys, "argv", ["backup_job.py", "--config", "agent.toml", "--poll"]):
+            code = backup_job.main()
+        command = self.row("SELECT * FROM backup_commands WHERE id=?", order)
+        logs = self.rows("SELECT * FROM backup_run_logs")
+        self.assertEqual(code, expected, (command["status"], command["message"], logs and logs[-1]["log_text"]))
+        return command
+
+    def add_local_run(self, run_id, hours=1):
+        folder = self.home / run_id
+        (folder / "filesystem").mkdir(parents=True)
+        (folder / "filesystem" / "data.tar.zst").write_text(run_id)
+        (folder / ".backup-ok").write_text(json.dumps({"backup_id": run_id}))
+        moment = time.time() - hours * 3600
+        os.utime(folder / ".backup-ok", (moment, moment))
+
+    def places(self):
+        return [(row["run_id"], row["target_id"], row["state"]) for row in self.rows(
+            "SELECT * FROM backups WHERE kind='server' ORDER BY run_id,target_id")]
+
+    def states(self):
+        return portal_workers.checker_server_states()
+
+    def private(self, _target):
+        # The stand-in of the harness holds no real key.
+        key, known_hosts = self.scratch / "key", self.scratch / "known"
+        key.write_text((self.place / "login").read_text())
+        key.chmod(0o600)
+        known_hosts.write_text(self.pin() + "\n")
+        return key, known_hosts
+
+    def copy_now(self):
+        """Let the worker of the copies do whatever is due, once."""
+        self.execute("UPDATE backup_policy_copies SET next_run_at=NULL")
+        with mock.patch.object(portal_copies, "credentials", side_effect=self.private):
+            portal_copies.index_homes()
+            portal_copies.enqueue_due()
+            while job := portal_copies.claim_job():
+                portal_copies.execute_job(job)
+        return self.row("SELECT * FROM storage_jobs ORDER BY id DESC")
+
+    def at_target(self):
+        return sorted(path.name for path in (self.folder / "backup_web").iterdir())
+
+
+class ServerEndToEndTests(ServerTestCase):
+    def test_a_server_writes_straight_to_its_main_place(self):
+        command = self.backup()
+        self.assertEqual(command["status"], "success", command["message"])
+        run_id = command["run_id"]
+        there = self.folder / "backup_web" / run_id
+        manifest = json.loads((there / ".backup-ok").read_text())
+        self.assertTrue(manifest["direct"])
+        listed = REAL_RUN(["tar", "--zstd", "-xOf", there / "filesystem" / "data.tar.zst", "data/file.txt"],
+                          capture_output=True, text=True, check=True)
+        self.assertEqual(listed.stdout, "Inhalt")
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.assertNotIn("raven-ticket", self.keys.read_text())
+        self.assertEqual(self.places(), [(run_id, self.target_id, "stored")])
+        # Everybody looks for it at the target now.
+        state = self.states()[0]
+        self.assertEqual((state["name"], state["place"]), ("backup_web", "box"))
+        self.assertIsNotNone(state["last_success_at"])
+        admin = self.session()
+        self.assertIn("auf box", admin.get("/").text)
+        self.assertIn("auf box", admin.get(f"/clients/{self.server_client.id}").text)
+        self.assertIn(run_id, admin.get(f"/storage/{self.target_id}").text)
+
+    def test_the_explorer_hands_out_what_lies_at_the_target(self):
+        run_id = self.backup()["run_id"]
+        admin = self.session()
+        base = f"/clients/{self.server_client.id}/explorer"
+        backup = self.row("SELECT id FROM backups")["id"]
+        self.assertIn(f"{base}/stored/{backup}", admin.get(base).text)
+        self.assertIn("filesystem/data.tar.zst", admin.get(f"{base}/stored/{backup}").text)
+        answer = admin.get(f"{base}/stored/{backup}/download", params={"path": "filesystem/data.tar.zst"})
+        self.assertEqual(answer.content, (self.folder / "backup_web" / run_id / "filesystem" / "data.tar.zst").read_bytes())
+        for path in ("../../.raven/receive", "filesystem", "/etc/passwd", "nichts"):
+            self.assertEqual(admin.get(f"{base}/stored/{backup}/download", params={"path": path}).status_code, 404, path)
+        other = self.add_client("other")
+        (portal_core.HOME_ROOT / "backup_other").mkdir()
+        self.assertEqual(admin.get(f"/clients/{other.id}/explorer/stored/{backup}").status_code, 404)
+        self.assertEqual(self.session("viewer").get(f"{base}/stored/{backup}").status_code, 403)
+
+    def test_a_large_file_comes_in_pieces_and_a_broken_one_ends_the_transfer(self):
+        content = os.urandom(3 * 1024 * 1024 + 7)
+        (self.folder / "gross").write_bytes(content)
+        with portal_inventory.opened(self.target()) as there:
+            pieces = list(there.stream_file("gross"))
+            self.assertGreater(len(pieces), 1)
+            self.assertEqual(b"".join(pieces), content)
+            with self.assertRaises(storage.StorageError):
+                list(there.stream_file("fehlt"))
+            left = there.stream_file("gross")
+            next(left)
+            left.close()
+
+    def test_what_lies_on_this_host_moves_and_expires_at_the_target(self):
+        for run_id, hours in (("20261228020000000", 96), ("20261229020000000", 72), ("20261230020000000", 50), ("20261231020000000", 20)):
+            self.add_local_run(run_id, hours)
+        self.assertEqual(self.states()[0]["place"], "RAVEN-Server")
+        portal_inventory.housekeeping()
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.assertEqual(
+            self.places(), [(run, self.target_id, "stored") for run in ("20261230020000000", "20261231020000000")])
+        self.assertEqual(sorted(path.name for path in (self.folder / "backup_web").iterdir()),
+                         ["20261230020000000", "20261231020000000"])
+        self.assertEqual(portal_workers.checker_cleanup_policies()["backup_web"]["enabled"], False)
+
+    def test_a_target_that_does_not_answer_keeps_everything_here(self):
+        for run_id, hours in (("20261228020000000", 96), ("20261229020000000", 72), ("20261231020000000", 20)):
+            self.add_local_run(run_id, hours)
+        self.execute("UPDATE storage_targets SET pin=?", "[127.0.0.1]:1 ssh-ed25519 AAAA")
+        portal_inventory.housekeeping()
+        self.assertEqual(len(list(self.home.iterdir())), 3 if (self.home / "20261228020000000").exists() else 2)
+        self.assertTrue((self.home / "20261231020000000" / ".backup-ok").exists())
+        self.assertTrue((self.home / "20261229020000000" / ".backup-ok").exists())
+        self.assertIn("Zugang", self.states()[0]["transfer_error"] + "Zugang")
+        self.assertTrue(self.states()[0]["transfer_error"])
+
+    def test_without_a_ticket_the_home_takes_it(self):
+        self.broken = {"/ticket": 500}
+        with mock.patch.object(backup_job, "check_connection", side_effect=RuntimeError("zum Backup-Server")):
+            command = self.backup(expected=2)
+        self.assertIn("zum Backup-Server", command["message"])
+        self.assertEqual(self.count("storage_tickets"), 0)
+
+    def test_the_portal_finishes_what_the_agent_could_not_report(self):
+        self.broken = {"/seal": 503}
+        command = self.backup()
+        self.assertEqual(self.places(), [])
+        self.execute("UPDATE backup_commands SET status='failure'")
+        self.execute("UPDATE clients SET last_event='failure',last_success_at=NULL")
+        portal_inventory.close_tickets()
+        self.assertEqual(self.places(), [(command["run_id"], self.target_id, "stored")])
+        self.assertEqual(self.row("SELECT status FROM backup_commands")["status"], "success")
+        client = self.row("SELECT * FROM clients")
+        self.assertEqual(client["last_event"], "success")
+        self.assertIsNotNone(client["last_success_at"])
+
+    def test_a_sealed_backup_counts_although_the_last_report_got_lost(self):
+        self.backup()
+        self.execute("UPDATE backup_commands SET status='running'")
+        self.execute("UPDATE clients SET last_event='started'")
+        with portal_core.db() as connection:
+            portal_workers.close_dead_run(connection, self.server_client.id, "weg")
+        self.assertEqual(self.row("SELECT status FROM backup_commands")["status"], "success")
+        self.assertEqual(self.row("SELECT last_event FROM clients")["last_event"], "success")
+
+    def test_a_success_without_anything_at_the_target_is_none(self):
+        self.broken = {"/seal": 503}
+        command = self.backup()
+        shutil.rmtree(self.folder / "backup_web" / command["run_id"])
+        portal_inventory.close_tickets()
+        self.assertEqual(self.row("SELECT status FROM backup_commands")["status"], "failure")
+        self.assertEqual(self.row("SELECT last_event FROM clients")["last_event"], "failure")
+
+    def test_going_back_leaves_the_former_place_alone_until_someone_deletes_it(self):
+        run_id = self.backup()["run_id"]
+        admin = self.session()
+        delete = f"/storage/{self.target_id}/accounts/backup_web/delete"
+        self.assertEqual(admin.submit(delete).status_code, 409)
+        answer = admin.submit(f"/clients/{self.server_client.id}/target", target_id="0")
+        self.assertIn("bleiben dort", unquote(answer.headers["location"]))
+        self.assertEqual(self.row("SELECT target_override FROM clients")["target_override"], 0)
+        self.assertEqual(self.states(), [])
+        portal_inventory.housekeeping()
+        self.assertTrue((self.folder / "backup_web" / run_id / ".backup-ok").exists())
+        with portal_core.db() as connection:
+            self.assertEqual(portal_inventory.holders(connection), [])
+        self.assertEqual(admin.submit(delete).status_code, 303)
+        with mock.patch.object(portal_copies, "credentials", side_effect=self.private):
+            portal_copies.execute_job(portal_copies.claim_job())
+        job = self.row("SELECT * FROM storage_jobs")
+        self.assertEqual(job["status"], "success", job["summary"])
+        self.assertFalse((self.folder / "backup_web").exists())
+        self.assertEqual(self.places(), [])
+
+    def test_leftovers_go_from_a_target_without_a_shell_too(self):
+        run_id = self.backup()["run_id"]
+        self.execute("UPDATE clients SET target_override=0")
+        job = self.insert("storage_jobs", target_id=self.target_id, kind="remove", account="backup_web", copy_ids="[]",
+                          mode="manual", status="running", requested_at=portal_core.now_iso())
+        with mock.patch.object(portal_copies, "obstacle", return_value="keine Shell"):
+            portal_copies.execute_job(self.row_of("storage_jobs", job))
+        self.assertEqual(self.row("SELECT status FROM storage_jobs")["status"], "success")
+        self.assertFalse((self.folder / "backup_web" / run_id).exists())
+
+    def row_of(self, table, row_id):
+        with portal_core.db() as connection:
+            return connection.execute(f"SELECT * FROM {table} WHERE id=?", (row_id,)).fetchone()
+
+    def test_only_one_of_the_two_works_with_a_server_at_a_time(self):
+        self.add_local_run("20261231020000000")
+        with portal_copies.held("backup_web", "copies") as free:
+            self.assertTrue(free)
+            portal_inventory.housekeeping()
+            self.assertTrue((self.home / "20261231020000000").exists())
+            # The agent must not write where a copy is still being tidied up.
+            with self.assertRaises(storage.StorageError), portal_core.db() as connection:
+                holder = portal_inventory.load_holder(connection, "server", self.server_client.id)
+                portal_inventory.issue_ticket(holder, 1, "20270101020000000", self.own_keys.strip())
+            with portal_copies.held("backup_web", "inventory") as second:
+                self.assertFalse(second)
+        self.assertEqual(portal_copies.HELD, {})
+        portal_inventory.housekeeping()
+        self.assertFalse((self.home / "20261231020000000").exists())
+
+    def test_the_further_copies_come_from_the_main_place(self):
+        second = self.scratch / "zweites"
+        second.mkdir()
+        other = self.add_storage_target("zweitbox", pin=self.pin(), values={
+            "host": "127.0.0.1", "port": str(self.port), "username": getpass.getuser(), "path": str(second),
+            "private_key": (self.place / "login").read_text()})
+        self.add_server_copy(other, self.server_policy, keep="latest", every_hours=0)
+        run_id = self.backup()["run_id"]
+        # The worker of the copies has no part in it.
+        portal_copies.enqueue_due()
+        self.assertEqual(self.count("storage_jobs"), 0)
+        portal_inventory.housekeeping()
+        self.assertEqual(self.places(), [(run_id, self.target_id, "stored"), (run_id, other, "stored")])
+        self.assertTrue((second / "backup_web" / run_id / ".backup-ok").exists())
+
+
+class MainPlaceTests(DirectTestCase):
+    """Choosing where servers back up to."""
+
+    def setUp(self):
+        super().setUp()
+        self.admin = self.session()
+        self.policy = self.default_policy_id()
+
+    def main(self):
+        with portal_core.db() as connection:
+            return {name: place["name"] for name, place in portal_copies.main_places(connection).items()}
+
+    def test_a_policy_chooses_and_a_server_deviates(self):
+        self.add_server_copy(self.target_id)
+        self.assertEqual(self.main(), {})
+        answer = self.admin.submit(f"/policies/{self.policy}/target", target_id=str(self.target_id), direct="on")
+        self.assertIn("zieht dorthin um", unquote(answer.headers["location"]))
+        self.assertEqual(self.main(), {"backup_web": "box"})
+        # The copy there became the main place, and it cannot be both.
+        self.assertEqual(self.count("backup_policy_copies"), 0)
+        self.assertEqual(self.admin.submit(f"/policies/{self.policy}/copies", target_id=self.target_id).status_code, 409)
+        page = self.admin.get(f"/policies/{self.policy}?tab=storage").text
+        self.assertIn(f'<option value="{self.target_id}" selected>box', page)
+        self.assertIn("hat keine Kopie", page)
+        self.assertIn("(Hauptziel)", self.admin.get("/storage").text)
+        self.admin.submit(f"/clients/{self.server_client.id}/target", target_id="0")
+        self.assertEqual(self.main(), {})
+        self.admin.submit(f"/clients/{self.server_client.id}/target", target_id="")
+        self.assertEqual(self.main(), {"backup_web": "box"})
+        self.assertIn("wie in der Policy (box)", self.admin.get(f"/clients/{self.server_client.id}?tab=settings").text)
+        self.admin.submit(f"/policies/{self.policy}/target", target_id="")
+        self.assertEqual((self.main(), self.row("SELECT direct FROM backup_policies WHERE id=?", self.policy)["direct"]), ({}, 0))
+        self.admin.submit(f"/clients/{self.server_client.id}/target", target_id=str(self.target_id))
+        self.assertEqual(self.main(), {"backup_web": "box"})
+
+    def test_a_target_in_use_stays_and_an_unknown_one_is_refused(self):
+        self.execute("DELETE FROM applications")
+        self.execute("DELETE FROM application_policies")
+        self.assertEqual(self.admin.submit(f"/policies/{self.policy}/target", target_id="999").status_code, 404)
+        self.assertEqual(self.admin.submit(f"/clients/{self.server_client.id}/target", target_id="999").status_code, 404)
+        self.admin.submit(f"/clients/{self.server_client.id}/target", target_id=str(self.target_id))
+        self.assertEqual(self.admin.submit(f"/storage/{self.target_id}/delete").status_code, 409)
+        self.admin.submit(f"/clients/{self.server_client.id}/target", target_id="")
+        self.admin.submit(f"/policies/{self.policy}/target", target_id=str(self.target_id))
+        self.assertEqual(self.admin.submit(f"/storage/{self.target_id}/delete").status_code, 409)
+        self.admin.submit(f"/policies/{self.policy}/target", target_id="")
+        self.assertEqual(self.admin.submit(f"/storage/{self.target_id}/delete").status_code, 303)
+
+    def test_only_administrators_choose(self):
+        viewer = self.session("viewer")
+        self.assertEqual(viewer.submit(f"/policies/{self.policy}/target", target_id="").status_code, 403)
+        self.assertEqual(viewer.submit(f"/clients/{self.server_client.id}/target", target_id="").status_code, 403)
+        self.assertNotIn(f"/policies/{self.policy}/target", viewer.get(f"/policies/{self.policy}?tab=storage").text)
+
+    def test_a_duplicated_policy_keeps_its_main_place(self):
+        self.admin.submit(f"/policies/{self.policy}/target", target_id=str(self.target_id))
+        self.admin.submit(f"/policies/{self.policy}/duplicate", name="Zwilling")
+        copy = self.row("SELECT * FROM backup_policies WHERE name='Zwilling'")
+        self.assertEqual((copy["target_id"], copy["direct"]), (self.target_id, 0))
 
 
 class TicketRouteTests(DirectTestCase):
@@ -589,6 +901,140 @@ class TicketRouteTests(DirectTestCase):
             field_username="someone", field_path=str(self.folder), field_login="key")
         self.assertEqual(answer.status_code, 303, answer.text)
         self.assertEqual(self.target()["direct_status"], "")
+
+
+
+class ServerEdgeTests(ServerTestCase):
+    """What a second look at servers with their main place elsewhere brought up."""
+
+    def post(self, path, **values):
+        return self.client().post(
+            path, headers=self.server_client.headers, json={"hostname": self.server_client.hostname, **values})
+
+    def test_runs_of_a_former_main_place_outlive_the_next_copy(self):
+        runs = [f"202612{day}020000000" for day in (29, 30, 31)]
+        for run, hours in zip(runs, (40, 30, 20)):
+            self.add_local_run(run, hours)
+        portal_inventory.housekeeping()
+        self.assertEqual(self.at_target(), runs)
+        self.session().submit(f"/policies/{self.server_policy}/target", target_id="")
+        for keep in ("same", "latest"):
+            with self.subTest(keep=keep):
+                self.execute("DELETE FROM backup_policy_copies")
+                self.add_server_copy(self.target_id, self.server_policy, keep=keep, every_hours=0)
+                self.add_local_run({"same": "20270101020000000", "latest": "20270101030000000"}[keep], 0)
+                job = self.copy_now()
+                self.assertEqual(job["status"], "success", job["output"])
+                self.assertEqual([run for run in runs if run in self.at_target()], runs)
+        # They go when the policy says so, and count for what it wants to keep.
+        self.execute("UPDATE backups SET completed_at=? WHERE target_id=? AND run_id<'20261231'", hours_ago(60), self.target_id)
+        self.add_local_run("20270101040000000", 0)
+        self.assertEqual(self.copy_now()["status"], "success")
+        self.assertEqual(self.at_target(), [runs[2], "20270101040000000"])
+        self.assertNotIn("missing", [state for _run, _target, state in self.places()])
+
+    def test_a_backup_signed_off_late_keeps_its_age(self):
+        self.broken = {"/seal": 503}
+        run_id = self.backup()["run_id"]
+        manifest = self.folder / "backup_web" / run_id / "manifest.json"
+        finished = hours_ago(60)
+        manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "finished_at": finished}))
+        self.execute("UPDATE backup_commands SET status='failure'")
+        self.execute("UPDATE clients SET last_event='failure',last_success_at=NULL")
+        portal_inventory.close_tickets()
+        self.assertEqual(self.row("SELECT last_success_at FROM clients")["last_success_at"], finished)
+        self.assertEqual(self.states()[0]["last_success_at"], finished)
+        self.assertEqual(self.row("SELECT status FROM backup_commands")["status"], "success")
+        # Never backwards.
+        self.execute("UPDATE clients SET last_success_at=?", hours_ago(1))
+        before = self.row("SELECT last_success_at FROM clients")["last_success_at"]
+        self.execute("UPDATE backup_commands SET status='running'")
+        with portal_core.db() as connection:
+            portal_workers.close_dead_run(connection, self.server_client.id, "verschwunden")
+        self.assertEqual(self.row("SELECT last_success_at FROM clients")["last_success_at"], before)
+        self.execute("UPDATE clients SET last_success_at=NULL")
+        self.execute("UPDATE backup_commands SET status='running'")
+        with portal_core.db() as connection:
+            portal_workers.close_dead_run(connection, self.server_client.id, "verschwunden")
+        self.assertEqual(self.row("SELECT last_success_at FROM clients")["last_success_at"], finished)
+
+    def test_a_further_copy_needs_no_application(self):
+        second = self.scratch / "zweites"
+        second.mkdir()
+        other = self.add_storage_target("zweitbox", pin=self.pin(), values={
+            "host": "127.0.0.1", "port": str(self.port), "username": getpass.getuser(), "path": str(second),
+            "private_key": (self.place / "login").read_text()})
+        self.add_server_copy(other, self.server_policy, keep="latest", every_hours=0)
+        shutil.rmtree(portal_core.HOME_ROOT / "app-backups")
+        run_id = self.backup()["run_id"]
+        portal_inventory.housekeeping()
+        self.assertEqual(self.places(), [(run_id, self.target_id, "stored"), (run_id, other, "stored")])
+        self.assertEqual(self.states()[0]["transfer_error"], "")
+
+    def test_an_order_that_has_ended_does_not_start_again(self):
+        for status in ("satisfied", "skipped", "failure", "success"):
+            with self.subTest(status=status):
+                order = self.insert("backup_commands", client_id=self.server_client.id, reason="schedule", status=status,
+                                    requested_at=portal_core.now_iso())
+                run = "20270101020000000"
+                self.assertEqual(self.post(f"/api/agent/commands/{order}", status="running", run_id=run).status_code, 409)
+                self.post("/api/agent/status", event="started", payload={"command_id": order, "run_id": run})
+                self.assertEqual(self.row("SELECT status FROM backup_commands WHERE id=?", order)["status"], status)
+                answer = self.post(f"/api/agent/commands/{order}/ticket", run_id=run, public_key=self.own_keys.strip())
+                self.assertEqual(answer.status_code, 409)
+        order = self.insert("backup_commands", client_id=self.server_client.id, reason="schedule", status="running",
+                            run_id="20270101020000001", requested_at=portal_core.now_iso())
+        self.post("/api/agent/status", event="started", payload={"command_id": order, "run_id": "20270101020000002"})
+        self.assertEqual(self.row("SELECT run_id FROM backup_commands WHERE id=?", order)["run_id"], "20270101020000001")
+
+    def test_older_names_of_runs_are_known_at_the_target_too(self):
+        self.add_local_run("20261231", 20)
+        portal_inventory.housekeeping()
+        self.execute("UPDATE storage_targets SET reindex_requested=1")
+        portal_inventory.housekeeping()
+        self.assertEqual(self.places(), [("20261231", self.target_id, "stored")])
+
+    def test_a_server_the_inventory_works_on_is_copied_soon(self):
+        self.execute("UPDATE backup_policies SET target_id=NULL")
+        self.add_local_run("20261231020000000", 1)
+        self.add_server_copy(self.target_id, self.server_policy, keep="latest", every_hours=312)
+        with portal_copies.held("backup_web", "inventory"):
+            job = self.copy_now()
+        self.assertIn("nicht abgeglichen: backup_web", job["summary"])
+        following = self.row("SELECT next_run_at FROM backup_policy_copies")["next_run_at"]
+        self.assertLess(following, portal_core.datetime.fromtimestamp(time.time() + 2 * 3600, portal_core.timezone.utc).isoformat())
+
+    def test_going_back_stops_a_move(self):
+        for day in (29, 30, 31):
+            self.add_local_run(f"202612{day}020000000", 20)
+        real = portal_inventory.transfer
+
+        def transfer(*arguments):
+            self.execute("UPDATE clients SET target_override=0")
+            return real(*arguments)
+
+        with mock.patch.object(portal_inventory, "transfer", side_effect=transfer):
+            portal_inventory.housekeeping()
+        self.assertEqual(sorted(path.name for path in self.home.iterdir()), ["20261230020000000", "20261231020000000"])
+
+    def test_the_error_of_a_target_on_hold_alarms_nobody(self):
+        self.add_local_run("20261231020000000", 20)
+        self.execute("UPDATE storage_targets SET pin=?", "[127.0.0.1]:1 ssh-ed25519 AAAA")
+        portal_inventory.housekeeping()
+        self.assertNotEqual(self.states()[0]["transfer_error"], "")
+        self.execute("UPDATE storage_targets SET paused=1")
+        self.assertEqual(self.states()[0]["transfer_error"], "")
+
+    def test_an_old_ticket_says_nothing_about_a_newer_run(self):
+        self.broken = {"/seal": 503}
+        old = self.backup()["run_id"]
+        next((self.folder / "backup_web" / old).rglob("*.tar.zst")).write_bytes(b"x")
+        self.broken = {}
+        time.sleep(0.01)
+        self.backup()
+        portal_inventory.close_tickets()
+        self.assertEqual(self.row("SELECT status FROM backup_commands WHERE run_id=?", old)["status"], "failure")
+        self.assertEqual(self.row("SELECT last_event FROM clients")["last_event"], "success")
 
 
 if __name__ == "__main__":

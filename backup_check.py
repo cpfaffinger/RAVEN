@@ -644,6 +644,27 @@ def application_results(applications: list[dict[str, Any]], now: datetime) -> li
     return results
 
 
+def server_results(servers: list[dict[str, Any]], now: datetime) -> list[Result]:
+    """Judge the servers whose backups lie at a storage target; the portal knows what is there."""
+    results: list[Result] = []
+    for server in servers:
+        last_success = server.get("last_success_at")
+        age = (now - datetime.fromisoformat(str(last_success))).total_seconds() / 3600 if last_success else None
+        limit = float(server["max_age_hours"])
+        place = server.get("place") or "dem Speicherziel"
+        status, detail = "OK", f"Backup auf {place}"
+        if age is None:
+            status, detail = "STALE", f"noch kein vollständiges Backup auf {place}"
+        elif age > limit:
+            status, detail = "STALE", f"letztes Backup auf {place} ist {age:.0f} h alt (Grenze {limit:g} h)"
+        for key, text in (("transfer_error", "Übertragung fehlgeschlagen"), ("retention_error", "Aufräumen fehlgeschlagen")):
+            if server.get(key):
+                status = "ERROR"
+                detail += f"; {text}: {server[key]}"
+        results.append(Result(str(server["name"]), status, "target", last_success, age, detail))
+    return results
+
+
 def storage_target_results(targets: list[dict[str, Any]]) -> list[Result]:
     """Report every storage target that did not answer when it was last read or holds more than it may."""
     results: list[Result] = []
@@ -661,7 +682,10 @@ def storage_target_results(targets: list[dict[str, Any]]) -> list[Result]:
     return results
 
 
-def evaluate(cfg: dict[str, Any], previous_state: dict[str, Any] | None = None) -> list[Result]:
+def evaluate(
+    cfg: dict[str, Any], previous_state: dict[str, Any] | None = None, elsewhere: frozenset[str] = frozenset(),
+) -> list[Result]:
+    """Judge every account on this host, except those whose backups lie ``elsewhere``."""
     mon = cfg["monitor"]
     home_root = Path(mon.get("home_root", "/home"))
     user_glob = str(mon.get("user_glob", "backup_*"))
@@ -918,7 +942,7 @@ def evaluate(cfg: dict[str, Any], previous_state: dict[str, Any] | None = None) 
             "BACKUP_TARGET_HOMES", "OK", "account", None, None, f"unter {home_root} liegen wieder Konten",
         ))
     for user_path in sorted(homes):
-        if ignored(user_path.name, ignore_patterns):
+        if ignored(user_path.name, ignore_patterns) or user_path.name in elsewhere:
             continue
         try:
             results.append(evaluate_account(user_path))
@@ -1117,7 +1141,16 @@ def main() -> int:
 
         state_path = Path(str(alerts.get("state_file", "/var/lib/backup-check/state.json")))
         state = load_state(state_path)
-        results = evaluate(cfg, state)
+        stored: dict[str, Any] = {}
+        unread: Result | None = None
+        if args.applications_json_file:
+            try:
+                stored = read_json_override(args.applications_json_file, "Applikations-Override-Datei")
+            except Exception as exc:
+                unread = Result("APPLICATION_CHECK", "ERROR", "application", None, None, str(exc))
+        servers = list(stored.get("servers", []))
+        results = evaluate(cfg, state, frozenset(str(server["name"]) for server in servers))
+        results.extend(server_results([server for server in servers if server.get("active", True)], local_now()))
         if args.copies_json_file:
             try:
                 copies = read_json_override(args.copies_json_file, "Kopien-Override-Datei")
@@ -1130,9 +1163,10 @@ def main() -> int:
                 results.extend(snapshot_results(list(snapshots.get("snapshots", [])), local_now()))
             except Exception as exc:
                 results.append(Result("SNAPSHOT_CHECK", "ERROR", "replica", None, None, str(exc)))
-        if args.applications_json_file:
+        if unread:
+            results.append(unread)
+        elif stored:
             try:
-                stored = read_json_override(args.applications_json_file, "Applikations-Override-Datei")
                 results.extend(application_results(list(stored.get("applications", [])), local_now()))
                 results.extend(storage_target_results(list(stored.get("targets", []))))
             except Exception as exc:

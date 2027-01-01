@@ -28,7 +28,8 @@ import mirror
 from core import (
     HOME_ROOT, LOG, application_settings, db, format_size, now_iso, parsed_timestamp, system_account_exists,
 )
-from storage_adapters import target_values
+from storage import remove_folder
+from storage_adapters import connect, target_values
 
 
 COPY_STOP = threading.Event()
@@ -50,10 +51,13 @@ OUTPUT_LIMIT = 250_000
 PUBLISH_SECONDS = 2.0
 JOBS_KEPT = 50
 
+# The target a server (s) with its policy (p) has as its main place; nothing stands for this host.
+MAIN_TARGET = "NULLIF(COALESCE(s.target_override,p.target_id,0),0)"
+# Servers with their main place elsewhere are none of this worker's business: see application_inventory.
 COPY_QUERY = (
     "SELECT c.*,p.name AS policy_name,p.interval_hours AS policy_interval_hours,t.name AS target_name,t.paused,"
-    "(SELECT COUNT(*) FROM clients s WHERE s.policy_id=p.id) AS servers,"
-    "(SELECT COUNT(*) FROM clients s WHERE s.policy_id=p.id AND s.active=1) AS active_servers "
+    f"(SELECT COUNT(*) FROM clients s WHERE s.policy_id=p.id AND {MAIN_TARGET} IS NULL) AS servers,"
+    f"(SELECT COUNT(*) FROM clients s WHERE s.policy_id=p.id AND s.active=1 AND {MAIN_TARGET} IS NULL) AS active_servers "
     "FROM backup_policy_copies c JOIN backup_policies p ON p.id=c.policy_id "
     "JOIN storage_targets t ON t.id=c.target_id "
 )
@@ -160,11 +164,53 @@ class Plan:
     # Accounts whose older runs stay at the target until the retention of their copy removes them.
     copies: dict[str, sqlite3.Row] = field(default_factory=dict)
     kept: dict[str, str] = field(default_factory=dict)
+    # Runs from the time the target was the main place of a server. They lie nowhere on this host, so they
+    # stay there until the retention of the policy ends them; the second part names those it has ended.
+    former: dict[str, set[str]] = field(default_factory=dict)
+    outlived: dict[str, set[str]] = field(default_factory=dict)
     problem: str = ""
 
     @property
     def keep_others(self) -> list[str]:
         return [account for account in self.selection if self.copies[account]["keep"] == "days"]
+
+
+def outside_accounts(connection: sqlite3.Connection, target_id: int | None = None) -> set[str]:
+    """Name the accounts of the servers with their main place elsewhere, or those with anything to do with one target."""
+    return {row["username"] for row in connection.execute(
+        f"SELECT s.username FROM clients s JOIN backup_policies p ON p.id=s.policy_id WHERE {MAIN_TARGET} IS NOT NULL "
+        f"AND (? IS NULL OR {MAIN_TARGET}=? OR EXISTS (SELECT 1 FROM backup_policy_copies c WHERE c.policy_id=p.id "
+        "AND c.target_id=?) OR EXISTS (SELECT 1 FROM backups b WHERE b.kind='server' AND b.slug=s.username "
+        "AND b.target_id=?))", (target_id, target_id, target_id, target_id))}
+
+
+def main_places(connection: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    """Return the main place of every server that has it elsewhere, and how much lies there."""
+    return {row["username"]: dict(row) for row in connection.execute(
+        "SELECT s.username,t.id,t.name,(SELECT SUM(b.size_bytes) FROM backups b WHERE b.kind='server' "
+        "AND b.slug=s.username AND b.target_id=t.id AND b.state='stored') AS size_bytes FROM clients s "
+        f"JOIN backup_policies p ON p.id=s.policy_id JOIN storage_targets t ON t.id={MAIN_TARGET}")}
+
+
+# The accounts a job of this worker or application_inventory works with right now, and which of the two. The main place
+# of a server can change at any time; whoever began is done before the other one starts.
+HELD: dict[str, str] = {}
+HELD_LOCK = threading.Lock()
+
+
+@contextmanager
+def held(account: str, by: str) -> Iterator[bool]:
+    """Take a server for oneself; the block learns whether that worked."""
+    with HELD_LOCK:
+        free = account not in HELD
+        if free:
+            HELD[account] = by
+    try:
+        yield free
+    finally:
+        if free:
+            with HELD_LOCK:
+                del HELD[account]
 
 
 def account_prefix() -> str:
@@ -250,7 +296,9 @@ def planned(copies: Iterable[sqlite3.Row]) -> Plan:
     plan = Plan(problem=problem)
     by_policy = {row["policy_id"]: row for row in copies}
     with db() as connection:
-        servers = connection.execute("SELECT username,policy_id FROM clients ORDER BY username").fetchall()
+        outside = outside_accounts(connection)
+        servers = [row for row in connection.execute("SELECT username,policy_id FROM clients ORDER BY username").fetchall()
+                   if row["username"] not in outside]
     for server in servers:
         account, copy = str(server["username"]), by_policy.get(server["policy_id"])
         if copy is None or not account.startswith(prefix):
@@ -260,7 +308,29 @@ def planned(copies: Iterable[sqlite3.Row]) -> Plan:
             plan.kept[account] = kept[account]
         elif not problem:
             plan.selection[account] = chosen_runs(runs[account], copy)
+            if copy["keep"] != "days":
+                add_former(plan, account, copy, runs[account])
     return plan
+
+
+def add_former(plan: Plan, account: str, copy: sqlite3.Row, here: dict[str, float | None]) -> None:
+    """Find what a target still holds of the time it was the main place of a server."""
+    with db() as connection:
+        # Only the inventory of a main place counts the files.
+        rows = connection.execute(
+            "SELECT run_id,completed_at FROM backups WHERE kind='server' AND slug=? AND target_id=? AND state='stored' "
+            "AND file_count IS NOT NULL", (account, copy["target_id"])).fetchall()
+        policy = connection.execute(
+            "SELECT cleanup_enabled,retention_days AS keep_days,minimum_snapshots_to_keep AS keep_minimum "
+            "FROM backup_policies WHERE id=?", (copy["policy_id"],)).fetchone()
+    former: dict[str, float | None] = {}
+    for row in rows:
+        completed = parsed_timestamp(row["completed_at"])
+        if here.get(row["run_id"]) is None and mirror.RUN_NAME_PATTERN.fullmatch(row["run_id"]):
+            former[row["run_id"]] = completed.timestamp() if completed else time.time()
+    if former:
+        plan.former[account] = set(former)
+        plan.outlived[account] = set(former) & expired_runs({**here, **former}, policy) if policy["cleanup_enabled"] else set()
 
 
 # The inventory
@@ -292,9 +362,18 @@ def enter_runs(
     ``unread``, so theirs stay as they are.
     """
     with db() as connection:
+        if target_id is not None:
+            # Theirs are compared file by file, and some are being written or deleted right now.
+            outside = outside_accounts(connection)
+            runs = {key: finished for key, finished in runs.items() if key[0] not in outside}
+            unread = {*unread, *outside}
         known = {(row["slug"], row["run_id"]): row for row in connection.execute(
             "SELECT * FROM backups WHERE kind='server' AND target_id IS ?", (target_id,)
         ).fetchall() if row["slug"] not in unread}
+        # Its deletion has begun and gets finished, whatever is left of it.
+        going = {key for key, row in known.items() if row["state"] == "deleting"}
+        runs = {key: finished for key, finished in runs.items() if key not in going}
+        known = {key: row for key, row in known.items() if key not in going}
         unsized = {account for (account, run), finished in runs.items()
                    if finished is not None and (not (row := known.get((account, run))) or row["size_bytes"] is None)}
         sizes = run_sizes(connection, unsized) if unsized else {}
@@ -497,6 +576,7 @@ class Transfer:
         self.job, self.remote, self.copies = job, remote, copies
         self.sections: list[str] = []
         self.removed: list[str] = []
+        self.busy = False
         self.quota = int(remote.target["quota_bytes"]) if remote.target["quota_bytes"] else None
 
     def publish(self, *more: str) -> None:
@@ -581,7 +661,7 @@ class Transfer:
     def transfer(self, plan: Plan) -> tuple[int, str]:
         command = mirror.rsync_command(
             source_path=str(HOME_ROOT), remote_path=self.remote.path, selection=plan.selection,
-            keep_others=plan.keep_others, bandwidth_mbytes=self.remote.target["bandwidth_mbytes"], **self.remote.transport,
+            keep_others=plan.keep_others, former=plan.former, bandwidth_mbytes=self.remote.target["bandwidth_mbytes"], **self.remote.transport,
         )
         LOG.info("Kopie nach %s gestartet", self.remote.target["name"])
         self.publish("rsync laeuft ...")
@@ -614,6 +694,8 @@ class Transfer:
             if account not in plan.selection:
                 return False
             copy = plan.copies[account]
+            if run in plan.former.get(account, ()):
+                return f"{account}/{run}" in removed
             if copy["keep"] != "days":
                 return run not in plan.selection[account] or not (HOME_ROOT / account / run / mirror.MARKER).is_file()
             completed = parsed_timestamp(row["completed_at"])
@@ -622,7 +704,7 @@ class Transfer:
         return told
 
     def expire(self, plan: Plan, there: dict[tuple[str, str], float | None]) -> dict[tuple[str, str], float | None]:
-        """Apply the retention of the copies that have one of their own and return what is left."""
+        """Apply the retention of the copies that have one of their own, and that of former main places; return what is left."""
         self.removed = []
         going: list[tuple[str, str]] = []
         for account in plan.keep_others:
@@ -631,16 +713,33 @@ class Transfer:
             # Without its marker it is the rest of a transfer whose source is gone by now.
             old |= {run for run, finished in runs.items() if finished is None}
             going += [(account, run) for run in sorted(old - set(plan.selection[account]))]
+        going += [(account, run) for account, runs in sorted(plan.outlived.items()) for run in sorted(runs) if (account, run) in there]
         if not going:
             return there
         self.removed = removed = self.remote.ask(mirror.remove_runs_command(self.remote.path, going)).split()
-        self.sections.append(f"Nach eigener Frist entfernt ({len(removed)}):\n" + "\n".join(removed))
+        self.sections.append(f"Nach Ablauf der Frist entfernt ({len(removed)}):\n" + "\n".join(removed))
         return {key: finished for key, finished in there.items() if "/".join(key) not in removed}
 
     def execute(self) -> tuple[str, str, int | None, int | None]:
         """Bring the target in line with its copies; return status, summary, exit code and transferred bytes."""
         self.check_room()
-        plan = planned(self.copies)
+        with HELD_LOCK:
+            plan = planned(self.copies)
+            for account in HELD:
+                if plan.copies.pop(account, None):
+                    self.busy = True
+                    plan.selection.pop(account, None)
+                    plan.kept[account] = "wird gerade noch ausgelagert"
+            mine = set(plan.copies)
+            HELD.update(dict.fromkeys(mine, "copies"))
+        try:
+            return self.bring(plan)
+        finally:
+            with HELD_LOCK:
+                for account in mine:
+                    del HELD[account]
+
+    def bring(self, plan: Plan) -> tuple[str, str, int | None, int | None]:
         if plan.problem:
             raise Refused(f"{plan.problem}; nichts kopiert, die Kopien bleiben unverändert")
         self.leave_complete(plan)
@@ -673,21 +772,33 @@ class Transfer:
 
 
 def has_copy(connection: sqlite3.Connection, account: str, target_id: int) -> bool:
-    """Tell whether the policy of a server still brings it to a target."""
+    """Tell whether a server still goes to a target, as its main place or as a copy."""
     return connection.execute(
-        "SELECT 1 FROM clients s JOIN backup_policy_copies c ON c.policy_id=s.policy_id "
-        "WHERE s.username=? AND c.target_id=?", (account, target_id)
+        "SELECT 1 FROM clients s JOIN backup_policies p ON p.id=s.policy_id WHERE s.username=? "
+        f"AND ({MAIN_TARGET}=? OR EXISTS (SELECT 1 FROM backup_policy_copies c WHERE c.policy_id=p.id AND c.target_id=?))",
+        (account, target_id, target_id),
     ).fetchone() is not None
 
 
-def remove_account(job: sqlite3.Row, remote: Remote) -> str:
-    """Delete what a target still holds of a server that has no copy there any more."""
+def remove_account(job: sqlite3.Row, target: sqlite3.Row) -> str:
+    """Delete what a target still holds of a server that does not go there any more."""
     account = str(job["account"])
-    with db() as connection:
-        covered = has_copy(connection, account, int(job["target_id"]))
-    if covered or not account.startswith(account_prefix()):
-        raise Refused(f"{account} wird weiterhin hierher kopiert; nichts gelöscht")
-    remote.ask(mirror.remove_account_command(remote.path, account))
+    with held(account, "copies") as free:
+        with db() as connection:
+            covered = has_copy(connection, account, int(job["target_id"]))
+            runs = [str(row["run_id"]) for row in connection.execute(
+                "SELECT run_id FROM backups WHERE kind='server' AND slug=? AND target_id=? ORDER BY run_id",
+                (account, job["target_id"]))]
+        if covered or not free or not account.startswith(account_prefix()):
+            raise Refused(f"{account} wird weiterhin hierher gesichert; nichts gelöscht")
+        if obstacle(target):
+            # Without a shell there only what RAVEN knows of can go.
+            with connect(target, COPY_STOP) as there:
+                for run_id in runs:
+                    remove_folder(there, f"{account}/{run_id}", mirror.MARKER)
+        else:
+            with connected(target) as remote:
+                remote.ask(mirror.remove_account_command(remote.path, account))
     with db() as connection:
         connection.execute(
             "DELETE FROM backups WHERE kind='server' AND slug=? AND target_id=?", (account, job["target_id"]))
@@ -711,13 +822,19 @@ def execute_job(job: sqlite3.Row) -> None:
         return "\n\n".join([*(transfer.sections if transfer else []), *more])
 
     try:
+        if job["kind"] == "remove":
+            finish_job(job, "success", summary=remove_account(job, target))
+            return
         with connected(target) as remote:
-            if job["kind"] == "remove":
-                finish_job(job, "success", summary=remove_account(job, remote))
-                return
             transfer = Transfer(job, remote, copies)
             status, summary, code, transferred = transfer.execute()
         finish_job(job, status, summary=summary, output=output(), exit_code=code, transferred=transferred)
+        if transfer.busy:
+            soon = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+            with db() as connection:
+                connection.execute(
+                    f"UPDATE backup_policy_copies SET next_run_at=? WHERE next_run_at>? AND id IN ({','.join('?' for _ in ids)})",
+                    (soon, soon, *ids))
         LOG.info("Kopie nach %s beendet: %s", target["name"], summary)
     except subprocess.TimeoutExpired as exc:
         partial = exc.output.decode("utf-8", "replace") if isinstance(exc.output, bytes) else (exc.output or "")

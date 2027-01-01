@@ -16,7 +16,7 @@ import backup_schedule
 
 from core import POLICY_TARGET_RE, application_settings, checker_cleanup_configuration, db, now_iso
 from auth import audit, require_user, verify_csrf
-from routes_copies import SERVERS, free_targets, server_copies
+from routes_copies import SERVERS, free_targets, server_copies, target_choices, target_name
 from rendering import policy_mail_summary, render, validated_schedule
 
 
@@ -38,7 +38,7 @@ def validated_retention(
     return bool(cleanup_enabled), days, minimum
 
 
-def validated_policy_path(source_path: str, target_name: str, mode: str) -> tuple[str, str, str]:
+def validated_policy_path(source_path: str, target_name: str) -> tuple[str, str]:
     source_path = source_path.strip().rstrip("/") or "/"
     target_name = target_name.strip().lower()
     path = Path(source_path)
@@ -46,9 +46,7 @@ def validated_policy_path(source_path: str, target_name: str, mode: str) -> tupl
         raise HTTPException(400, "Quellpfad muss ein sicherer absoluter Ordnerpfad unterhalb von / sein")
     if not POLICY_TARGET_RE.fullmatch(target_name):
         raise HTTPException(400, "Zielname muss mit Kleinbuchstaben beginnen und darf nur a-z, 0-9, _ und - enthalten")
-    if mode not in {"sync", "tar"}:
-        raise HTTPException(400, "Ungueltiger Policy-Modus")
-    return source_path, target_name, mode
+    return source_path, target_name
 
 
 EXCLUSION_MAX_LENGTH = 300
@@ -216,7 +214,9 @@ def policy_detail(request: Request, policy_id: int):
             raise HTTPException(404)
         copy_name = suggested_copy_name(connection, str(policy["name"]))
         copies = server_copies(connection, policy_id)
-        choices = free_targets(connection, SERVERS, policy_id)
+        choices = free_targets(connection, SERVERS, policy_id, policy["target_id"])
+        targets = target_choices(connection)
+        place = target_name(connection, policy["target_id"])
     now = backup_schedule.local_time(datetime.now().astimezone())
     _current, following = backup_schedule.schedule_window(
         now, policy["schedule_hour"], policy["schedule_minute"], policy["interval_hours"]
@@ -239,6 +239,8 @@ def policy_detail(request: Request, policy_id: int):
             "copy_name": copy_name,
             "copies": copies,
             "choices": choices,
+            "targets": targets,
+            "place": place,
             "cleanup_defaults": checker_cleanup_configuration(),
             "message": request.query_params.get("message", ""),
         },
@@ -355,13 +357,13 @@ def policy_duplicate(
             cursor = connection.execute(
                 "INSERT INTO backup_policies(name,description,mariadb_enabled,mariadb_databases_enabled,"
                 "mariadb_users_enabled,postgresql_databases_enabled,postgresql_roles_enabled,crontab_enabled,"
-                "sqlite_enabled,docker_volumes_enabled,"
+                "sqlite_enabled,docker_volumes_enabled,target_id,direct,"
                 "schedule_hour,schedule_minute,interval_hours,start_offset_minutes,"
                 "mail_on_success,mail_on_failure,mail_on_skipped,cleanup_enabled,retention_days,"
                 "minimum_snapshots_to_keep,active,created_at,updated_at) "
                 "SELECT ?,description,mariadb_enabled,mariadb_databases_enabled,mariadb_users_enabled,"
                 "postgresql_databases_enabled,postgresql_roles_enabled,crontab_enabled,"
-                "sqlite_enabled,docker_volumes_enabled,"
+                "sqlite_enabled,docker_volumes_enabled,target_id,direct,"
                 "schedule_hour,schedule_minute,interval_hours,start_offset_minutes,mail_on_success,"
                 "mail_on_failure,mail_on_skipped,cleanup_enabled,retention_days,minimum_snapshots_to_keep,"
                 "active,?,? FROM backup_policies WHERE id=?",
@@ -461,12 +463,11 @@ def policy_path_add(
     policy_id: int,
     source_path: str = Form(...),
     target_name: str = Form(...),
-    mode: str = Form(...),
     csrf_token: str = Form(...),
 ):
     user = require_user(request, admin=True)
     verify_csrf(user, csrf_token)
-    source_path, target_name, mode = validated_policy_path(source_path, target_name, mode)
+    source_path, target_name = validated_policy_path(source_path, target_name)
     try:
         with db() as connection:
             if not connection.execute("SELECT 1 FROM backup_policies WHERE id=?", (policy_id,)).fetchone():
@@ -475,8 +476,8 @@ def policy_path_add(
                 "SELECT COALESCE(MAX(sort_order),0)+10 FROM policy_paths WHERE policy_id=?", (policy_id,)
             ).fetchone()[0]
             connection.execute(
-                "INSERT INTO policy_paths(policy_id,source_path,target_name,mode,sort_order) VALUES(?,?,?,?,?)",
-                (policy_id, source_path, target_name, mode, order),
+                "INSERT INTO policy_paths(policy_id,source_path,target_name,mode,sort_order) VALUES(?,?,?,'tar',?)",
+                (policy_id, source_path, target_name, order),
             )
             connection.execute("UPDATE backup_policies SET updated_at=? WHERE id=?", (now_iso(), policy_id))
             connection.execute(
@@ -485,7 +486,7 @@ def policy_path_add(
             )
     except sqlite3.IntegrityError:
         raise HTTPException(409, "Quellpfad oder Zielname existiert in dieser Policy bereits")
-    audit(request, "policy.path_add", str(policy_id), f"{source_path} mode={mode}", user_id=user["id"])
+    audit(request, "policy.path_add", str(policy_id), source_path, user_id=user["id"])
     return RedirectResponse(
         f"/policies/{policy_id}?tab=paths&message={quote('Ordner hinzugefügt')}", status_code=303
     )

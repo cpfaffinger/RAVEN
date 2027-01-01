@@ -7,10 +7,9 @@ import re
 import secrets
 import sqlite3
 from typing import Any
-from urllib.parse import quote
 
 from fastapi import APIRouter, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse
 
 import applications
 import backup_schedule
@@ -18,7 +17,9 @@ import backup_schedule
 from application_inventory import index_local, inventory
 from core import db, now_iso, token_hash
 from auth import audit, require_user, verify_csrf
-from routes_copies import APPLICATIONS, application_copies, free_targets
+from routes_copies import (
+    APPLICATIONS, application_copies, back, choose_target, free_targets, optional_number, target_choices, target_name,
+)
 from rendering import render, validated_schedule
 from routes_policies import validated_exclusion, validated_policy_path, validated_retention
 
@@ -30,11 +31,6 @@ DATABASE_RE = re.compile(r"^[^\x00-\x1f\x7f/\\`'\"]{1,64}$")
 SOURCES_PER_APPLICATION = 50
 RUNS_SHOWN = 50
 SCHEDULE_FIELDS = ("schedule_mode", "schedule_times", "schedule_hour", "schedule_minute", "interval_hours")
-
-
-def back(path: str, message: str) -> RedirectResponse:
-    joiner = "&" if "?" in path else "?"
-    return RedirectResponse(f"{path}{joiner}message={quote(message)}", status_code=303)
 
 
 def validated_name(value: str) -> str:
@@ -55,7 +51,7 @@ def validated_source(kind: str, value: str, container: str) -> tuple[str, str, s
             raise HTTPException(400, "Kein gültiger Datenbankname; * steht für alle Datenbanken")
         return kind, container, value
     if kind == "path":
-        return kind, "", validated_policy_path(value, "ordner", "tar")[0]
+        return kind, "", validated_policy_path(value, "ordner")[0]
     if kind in {"volume", "container"}:
         if not CONTAINER_RE.fullmatch(value):
             raise HTTPException(400, f"Kein gültiger Name für: {applications.SOURCE_LABELS[kind]}")
@@ -91,33 +87,8 @@ def validated_policy(form: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def choose_target(connection: sqlite3.Connection, value: str) -> int | None:
-    """Read the field for a storage target; empty or 0 means this host."""
-    target_id = optional_number(value, 0, 2**62, "Speicherziel") or None
-    if target_id and not connection.execute("SELECT 1 FROM storage_targets WHERE id=?", (target_id,)).fetchone():
-        raise HTTPException(404, "Speicherziel nicht gefunden")
-    return target_id
-
-
 def copy_names(connection: sqlite3.Connection, policy_id: int, main_id: int | None) -> list[str]:
     return [str(row["name"]) for row in applications.copy_targets(connection, policy_id, main_id)]
-
-
-def target_choices(connection: sqlite3.Connection) -> list[dict[str, Any]]:
-    return [dict(row) for row in connection.execute("SELECT id,name FROM storage_targets ORDER BY name").fetchall()]
-
-
-def optional_number(value: str, lowest: int, highest: int, label: str) -> int | None:
-    """Read a field that falls back to the policy when it is empty."""
-    if not value.strip():
-        return None
-    try:
-        number = int(value)
-    except ValueError as exc:
-        raise HTTPException(400, f"{label}: keine Zahl") from exc
-    if not lowest <= number <= highest:
-        raise HTTPException(400, f"{label} muss zwischen {lowest} und {highest} liegen")
-    return number
 
 
 def require_application(connection: sqlite3.Connection, application_id: int) -> sqlite3.Row:
@@ -138,11 +109,6 @@ def retention_text(source: Any, days: str = "retention_days", minimum: str = "mi
     if not source["cleanup_enabled"]:
         return "unbegrenzt"
     return f"{source[days]} Tage, mind. {source[minimum]} Stände"
-
-
-def target_name(connection: sqlite3.Connection, target_id: int | None) -> str | None:
-    row = connection.execute("SELECT name FROM storage_targets WHERE id=?", (target_id,)).fetchone()
-    return str(row["name"]) if row else None
 
 
 def application_entry(connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:

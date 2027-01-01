@@ -94,20 +94,6 @@ class LiveSourceTests(unittest.TestCase):
             backup_job.status_api_post(cfg, "https://portal.test/logs", {"file": "k\udcfcche"})
             self.assertIn(b"k?che", urlopen.call_args.args[0].data)
 
-    def rsync(self):
-        cfg = {"backup": {"ssh_target": "target"}}
-        backup_job.rsync_source(cfg, "/home", "/target/home", None, 1)
-
-    def test_rsync_accepts_vanished_files(self):
-        with self.tool(24) as called:
-            self.rsync()
-        self.assertEqual(called.call_count, 1)
-
-    def test_rsync_still_fails_on_real_errors(self):
-        for code in (12, 23, 255):
-            with self.subTest(code), self.tool(code), self.assertRaises(RuntimeError):
-                self.rsync()
-
 
 if __name__ == "__main__":
     unittest.main()

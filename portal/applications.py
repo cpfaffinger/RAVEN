@@ -92,7 +92,7 @@ def local_now() -> datetime:
 
 
 APPLICATION_QUERY = (
-    "SELECT a.*,c.slug AS client_slug,c.username,c.source_hostname,c.active AS client_active,"
+    "SELECT a.*,'application' AS kind,c.slug AS client_slug,c.username,c.source_hostname,c.active AS client_active,"
     "c.agent_token_hash,c.last_poll_at,p.name AS policy_name,p.schedule_mode,p.schedule_times,p.schedule_hour,"
     "p.schedule_minute,p.interval_hours,p.schedule_since AS policy_since,p.cleanup_enabled,"
     "COALESCE(a.retention_days,p.retention_days) AS effective_retention_days,"

@@ -6,7 +6,7 @@ RAVEN verbindet ein TLS-geschütztes Verwaltungsportal mit einem schlanken Pytho
 
 ## Funktionen
 
-- Policy-basierte Sicherung von Dateisystempfaden als Current Sync oder persistentes `tar.zst`
+- Policy-basierte Sicherung von Dateisystempfaden als `tar.zst`
 - zentral gepflegte Wunschzeit und Backup-Intervall je Policy, die der Agent bei jedem Abruf live übernimmt
 - je Policy einstellbar, bei welchen Backup-Ereignissen eine Mail entsteht, und je Checker-Lauf, bei welchen Prüfergebnissen
 - MariaDB-Dumps lokal und automatisch erkannter MariaDB-/MySQL-Container einschließlich optionaler Benutzer und Rechte
@@ -309,7 +309,7 @@ Ein Ziel kann Server- und Applikations-Backups zugleich aufnehmen. Im Zielordner
 
 ### Ablage in der Policy
 
-Jede Policy hat einen Reiter **Ablage**, für Server und Applikationen gleich aufgebaut: ein **Hauptziel** und beliebig viele **Kopien**. Server sichern auf den RAVEN-Server; bei Applikationen kann auch ein Speicherziel das Hauptziel sein. Hat eine Policy keine Kopie, weist die Seite darauf hin.
+Jede Policy hat einen Reiter **Ablage**, für Server und Applikationen gleich aufgebaut: ein **Hauptziel** und beliebig viele **Kopien**. Das Hauptziel ist der RAVEN-Server oder ein Speicherziel; einzelne Server und Applikationen können in ihren Einstellungen davon abweichen. Hat eine Policy keine Kopie, weist die Seite darauf hin.
 
 | Einstellung je Kopie | Bedeutung |
 | --- | --- |
@@ -322,32 +322,41 @@ Jede Policy hat einen Reiter **Ablage**, für Server und Applikationen gleich au
 
 RAVEN führt ein gemeinsames **Inventar**: welcher Stand an welchem Ort liegt. Es kommt aus dem Lesen der Ziele, nicht aus den eigenen Aufzeichnungen. Fehlt am Ziel ein Stand, der dort sein sollte, meldet es der Checker.
 
-### Applikations-Backups auslagern
+### Server mit Hauptziel außerhalb
 
-Fertige Applikations-Backups kann RAVEN auf ein anderes System verschieben. Der RAVEN-Server ist dann nur Zwischenspeicher: Nach dem Lauf kopiert er den Stand zum Ziel, vergleicht dort Dateien und Größen und löscht erst danach die eigene Kopie. Scheitert das, bleibt der Stand lokal liegen, und der nächste Durchgang (stündlich) versucht es erneut.
+Standard für Server bleibt der RAVEN-Server: Dort liegt der schnellste Weg zurück, und die Kopien übertragen per rsync nur Geändertes. Liegt das Hauptziel außerhalb, gilt für den Server dasselbe Verfahren wie für Applikationen (nächster Abschnitt): direkt schreiben oder verschieben, Kopien vom Hauptziel aus, Aufbewahrung über alle Orte.
+
+- **Umstellen auf ein Speicherziel:** Was von dem Server auf dem RAVEN-Server liegt, zieht um. Ein Stand verschwindet hier erst, wenn er am Ziel vollständig angekommen ist. Eine Kopie der Policy auf dieses Ziel entfällt, weil es jetzt das Hauptziel ist.
+- **Zurückstellen auf den RAVEN-Server:** Die Stände am früheren Ziel bleiben dort und lassen sich auf dessen Seite löschen. Ist es danach als Kopie eingetragen, laufen sie nach der Aufbewahrung der Policy ab. Auf dem RAVEN-Server liegt erst nach dem nächsten Backup wieder ein Stand; bis dahin meldet der Checker den Server. Am besten gleich ein Backup anfordern.
+- Der Checker nimmt das Alter für solche Server aus dem Inventar. Ihr Home auf dem RAVEN-Server bewertet und bereinigt er nicht.
+- Der Explorer listet Stände an Speicherzielen unter **An Speicherzielen** und lädt einzelne Dateien von dort herunter, ohne den Stand vorher zu holen. In Archive hineinsehen kann er nur auf dem RAVEN-Server.
+
+### Backups auslagern
+
+Fertige Backups kann RAVEN auf ein anderes System verschieben. Der RAVEN-Server ist dann nur Zwischenspeicher: Nach dem Lauf kopiert er den Stand zum Ziel, vergleicht dort Dateien und Größen und löscht erst danach die eigene Kopie. Scheitert das, bleibt der Stand lokal liegen, und der nächste Durchgang (stündlich) versucht es erneut.
 
 | Adapter | Ziel |
 | --- | --- |
 | `sftp` | jeder Server mit SSH und SFTP, per Schlüssel oder Passwort, mit gepinntem Hostschlüssel |
 | `s3` | AWS S3 und kompatible Speicher; der Bucket muss bestehen |
 
-**Direkt schreiben:** Mit dem Schalter **Direkt schreiben, wenn das Ziel es kann** in der Ablage einer Applikations-Policy schickt der Agent das Backup ohne den Umweg über den RAVEN-Server an das Hauptziel. Das Ziel braucht dafür SSH mit Shell, `python3` und `zstd`; **Verbindung prüfen** stellt fest, ob es geht, und ohne bestandene Prüfung bleibt es beim bisherigen Weg.
+**Direkt schreiben:** Mit dem Schalter **Direkt schreiben, wenn das Ziel es kann** in der Ablage einer Policy schickt der Agent das Backup ohne den Umweg über den RAVEN-Server an das Hauptziel. Das Ziel braucht dafür SSH mit Shell, `python3` und `zstd`; **Verbindung prüfen** stellt fest, ob es geht, und ohne bestandene Prüfung bleibt es beim bisherigen Weg.
 
-- Je Lauf erzeugt der Agent ein Schlüsselpaar und schickt dem Portal den öffentlichen Teil. RAVEN trägt ihn am Ziel in `~/.ssh/authorized_keys2` ein, höchstens 24 Stunden gültig und fest an das Skript `.raven/receive` im Zielordner gebunden. Damit lässt sich nur in den Ordner dieses einen Laufs schreiben, nichts lesen und kein fremdes Backup löschen. `authorized_keys` fasst RAVEN nicht an.
+- Je Lauf erzeugt der Agent ein Schlüsselpaar und schickt dem Portal den öffentlichen Teil. RAVEN trägt ihn am Ziel in `~/.ssh/authorized_keys2` ein, höchstens 24 Stunden gültig und fest an das Skript `.raven/receive` im Zielordner gebunden. Ein Lauf bekommt genau ein solches Zugangsticket. Damit lässt sich nur in den Ordner dieses einen Laufs schreiben, nichts lesen und kein fremdes Backup löschen. `authorized_keys` fasst RAVEN nicht an.
 - Am Ende entzieht RAVEN den Schlüssel, vergleicht Dateien und Größen am Ziel mit dem Manifest und setzt erst dann den Erfolgsmarker. Zugangsdaten zum Ziel bekommt der Quellserver nie.
 - Ist das Ziel nicht erreichbar, angehalten oder zu voll, schreibt der Agent wie bisher auf den RAVEN-Server, und der Stand wird später verschoben. Fällt das Portal während des Laufs aus, schreibt der Agent zu Ende; RAVEN schließt den Lauf innerhalb einer Stunde nach seiner Rückkehr ab. Was ein abgebrochener Lauf hinterlässt, verschwindet nach 48 Stunden.
 - Meldet sich RAVEN am Ziel als `root` an, gibt es keine Zugänge für Agenten. Dort zuerst ein eigenes Konto nur für Backups anlegen.
 
 **Kopien:** Jedes Backup geht zuerst zum Hauptziel. Was dort liegt, kopiert RAVEN im eingestellten Rhythmus auf die weiteren Ziele, auch Stände, die schon vor der Einstellung da waren, und Kopien, die der Re-Index als verloren meldet. Die Speicher reden nicht direkt miteinander: Die Daten laufen über den RAVEN-Server. Solange ein neuer Stand dort noch liegt, wird er gleich verteilt; später holt RAVEN ihn vom Hauptziel in den Ordner `/home/app-backups/.transfer` und löscht ihn danach wieder.
 
-- Ein weiteres Ziel, das nicht antwortet, hält weder das Hauptziel noch die anderen auf. Die Kopie wird stündlich nachgeholt, bis dahin meldet der Checker die Applikation.
+- Ein weiteres Ziel, das nicht antwortet, hält weder das Hauptziel noch die anderen auf. Die Kopie wird stündlich nachgeholt, bis dahin meldet der Checker die Applikation oder den Server.
 - Ohne eigene Frist gilt an der Kopie dieselbe Aufbewahrung wie am Hauptziel. Ein Stand zählt für die Mindestzahl nur einmal, egal wie viele Kopien es gibt. Ein Ziel, das gerade nicht erreichbar ist, wird beim Aufräumen ausgelassen und später nachgezogen.
 - Wird eine Kopie entfernt, bleiben seine Kopien liegen, bis sie ablaufen.
-- Weicht eine Applikation beim Hauptziel von ihrer Policy ab, gelten die Kopien der Policy trotzdem.
+- Weicht eine Applikation oder ein Server beim Hauptziel von ihrer Policy ab, gelten die Kopien der Policy trotzdem.
 
 RAVEN führt ein **Inventar** aller Stände und liest jedes Ziel regelmäßig neu ein (Standard: alle 24 Stunden, jederzeit von Hand). Der Re-Index erkennt fehlende und beschädigte Stände und nimmt auf, was schon am Ziel lag. Ist ein Ziel nicht erreichbar, ändert sich am Inventar nichts. Die Aufbewahrung gilt über alle Orte hinweg; vor jedem Löschen wird das Ziel neu gelesen.
 
-**Nutzung und Kontingent:** Jeder Re-Index misst, wie viel im Zielordner liegt, fremde Dateien eingeschlossen; liegen dort auch Kopien von Servern, misst jede Kopie mit und der Re-Index nur einmal pro Woche. Dazwischen rechnet RAVEN jede Kopie und jede Löschung mit. Ein SFTP-Server nennt meist auch den Platz seiner Platte, S3 nicht. Bei vielen Anbietern gehört diese Platte aber dem ganzen Server. Mit einem **Kontingent in GB** je Ziel zeigt RAVEN deshalb nur noch dieses Volumen mit Belegung und Rest und prüft vor jeder Kopie, ob sie noch hineinpasst. Passt sie nicht, bleibt das Backup, wo es ist, der Checker meldet die Applikation, und RAVEN versucht es stündlich wieder. Um Platz zu schaffen, löscht RAVEN nichts außer der Reihe; Platz entsteht nur durch die Aufbewahrung oder ein höheres Kontingent. Liegt schon mehr am Ziel, als das Kontingent erlaubt, meldet der Checker das Ziel selbst.
+**Nutzung und Kontingent:** Jeder Re-Index misst, wie viel im Zielordner liegt, fremde Dateien eingeschlossen; liegen dort auch Kopien von Servern, misst jede Kopie mit und der Re-Index nur einmal pro Woche. Dazwischen rechnet RAVEN jede Kopie und jede Löschung mit. Ein SFTP-Server nennt meist auch den Platz seiner Platte, S3 nicht. Bei vielen Anbietern gehört diese Platte aber dem ganzen Server. Mit einem **Kontingent in GB** je Ziel zeigt RAVEN deshalb nur noch dieses Volumen mit Belegung und Rest und prüft vor jeder Kopie, ob sie noch hineinpasst. Passt sie nicht, bleibt das Backup, wo es ist, der Checker meldet es, und RAVEN versucht es stündlich wieder. Um Platz zu schaffen, löscht RAVEN nichts außer der Reihe; Platz entsteht nur durch die Aufbewahrung oder ein höheres Kontingent. Liegt schon mehr am Ziel, als das Kontingent erlaubt, meldet der Checker das Ziel selbst.
 
 **rsync:** Kann ein SFTP-Server auch rsync, überträgt RAVEN die Ordner damit. Eine abgebrochene Datei wird dann fortgesetzt und nicht von vorn begonnen, und die Dateien am Ziel sind nur für das eigene Konto lesbar (`600`, Ordner `700`). Eine Einstellung gibt es dafür nicht: RAVEN legt per SFTP eine Testdatei an und prüft, ob rsync sie am selben Ort findet. Geht das nicht oder bricht rsync ab, läuft die Übertragung per SFTP weiter. Auflisten, Prüfen und Löschen bleiben immer bei SFTP. Was ein Ziel nutzt, steht auf seiner Seite und im Ergebnis von **Verbindung prüfen**; die Bandbreitengrenze gilt für beide Wege.
 
@@ -445,15 +454,15 @@ Dasselbe gilt für einen Container, der während des Laufs entfernt wird, etwa m
 - Nach allen Dumps, frühestens drei Minuten nach dem Auslassen, sieht er noch einmal nach. Ist der Container wieder da, weil sein Stack nur neu gestartet wurde, holt er den Dump nach. Liegen die Daten danach an einem anderen Ort, etwa in einem neuen anonymen Volume, kommt der alte Ort als Rohkopie mit.
 - In allen anderen Fällen schlägt der Lauf fehl: wenn der Container noch läuft, nur gestoppt oder umbenannt ist, wenn Docker nicht antwortet und bei jedem Fehler eines lokalen Clusters.
 
-Liegt das Datenverzeichnis einer gedumpten Instanz unterhalb eines Policy-Pfads – etwa ein Bind-Mount unter `/etc/docker/compose/…` –, lässt der Agent es im Archiv bzw. im Current-Sync aus und vermerkt das im Laufprotokoll. Eine Kopie der laufenden Datenbankdateien wäre ohnehin nicht konsistent und würde den Platz verdoppeln.
+Liegt das Datenverzeichnis einer gedumpten Instanz unterhalb eines Policy-Pfads – etwa ein Bind-Mount unter `/etc/docker/compose/…` –, lässt der Agent es im Archiv aus und vermerkt das im Laufprotokoll. Eine Kopie der laufenden Datenbankdateien wäre ohnehin nicht konsistent und würde den Platz verdoppeln.
 
-Weitere Ausschlüsse legt jede Policy unter **Ordner → Ausschlüsse** fest. Sie gelten für alle Ordner der Policy, für Archiv und Current-Sync gleich:
+Weitere Ausschlüsse legt jede Policy unter **Ordner → Ausschlüsse** fest. Sie gelten für alle Ordner der Policy:
 
 - `/etc/compose/chargeglobe/data/backups`: absoluter Pfad, wirkt nur unter dem Ordner, in dem er liegt
 - `terrain-cache`, `*.tmp`, `data/backups`: Name oder Pfadende in jeder Tiefe
 - `*`, `?` und `[…]` gelten innerhalb eines Namens; `**` und `\` sind gesperrt
 
-Der Agent übersetzt sie in `tar --exclude` (mit `--wildcards --no-wildcards-match-slash`, absolute Muster verankert) und `rsync --exclude`, Letzteres mit `--delete-excluded`, damit `current/` genau dem entspricht, was die Policy sichert. Das Manifest führt sie unter `policy.exclude_patterns` und je Quelle unter `exclude_patterns`.
+Der Agent übersetzt sie in `tar --exclude` (mit `--wildcards --no-wildcards-match-slash`, absolute Muster verankert). Das Manifest führt sie unter `policy.exclude_patterns` und je Quelle unter `exclude_patterns`.
 
 Wiederherstellen:
 

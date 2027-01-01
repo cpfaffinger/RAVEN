@@ -25,7 +25,7 @@ import shlex
 import subprocess
 import tempfile
 import time
-from typing import Any
+from typing import Any, Iterator
 
 import mirror as mirror_module
 
@@ -47,6 +47,7 @@ FLAGS = (
     # The portal runs on a small host; backups are few large files.
     "--transfers=2", "--checkers=4", "--buffer-size=4M",
 )
+STREAM_CHUNK = 1024 * 1024
 BASE_ENVIRONMENT = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "C.UTF-8", "RCLONE_CONFIG": "/dev/null"}
 # What rclone reports of the connection, in words that say what to look at.
 KNOWN_ERRORS = (
@@ -191,6 +192,29 @@ class RcloneAdapter(StorageAdapter):
 
     def read_file(self, path: str) -> str:
         return self.run("cat", self.remote(path))
+
+    def stream_file(self, path: str) -> Iterator[bytes]:
+        with tempfile.TemporaryFile() as errors:
+            try:
+                process = subprocess.Popen(
+                    [RCLONE, "cat", self.remote(path), *FLAGS], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=errors, env=self.environment, cwd="/",
+                )
+            except FileNotFoundError as exc:
+                raise StorageError(MISSING_RCLONE) from exc
+            try:
+                while chunk := process.stdout.read(STREAM_CHUNK):
+                    yield chunk
+                    if self.stop is not None and self.stop.is_set():
+                        raise StorageStopped("Das Portal wurde während der Übertragung beendet")
+                if code := process.wait(QUICK_TIMEOUT):
+                    errors.seek(0)
+                    raise self.failure(code, errors.read()[-16000:].decode("utf-8", "replace"))
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.stdout.close()
+                process.wait()
 
     def write_file(self, path: str, content: str) -> None:
         self.run("rcat", self.remote(path), stdin=content)

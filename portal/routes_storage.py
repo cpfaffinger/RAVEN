@@ -25,8 +25,8 @@ from workers import backup_target_storage
 from core import db, encrypt_deployment_token, format_size, now_iso
 from auth import audit, require_user, verify_csrf
 from rendering import render
-from routes_applications import back, optional_number, validated_name
-from routes_copies import copy_view, servers_at
+from routes_applications import validated_name
+from routes_copies import back, copy_view, optional_number, servers_at
 from routes_snapshots import submitted_fields
 from storage_adapters import ADAPTERS, adapter_of, checked_values, connect, target_values
 
@@ -131,6 +131,10 @@ def target_users(connection: sqlite3.Connection, target_id: int) -> dict[str, li
             "FROM application_policy_copies x WHERE x.policy_id=p.id AND x.target_id=?) ORDER BY a.name",
             (target_id, target_id),
         ).fetchall(),
+        "server_policies": connection.execute(
+            "SELECT id,name FROM backup_policies WHERE target_id=? ORDER BY name", (target_id,)).fetchall(),
+        "servers": connection.execute(
+            "SELECT id,slug FROM clients WHERE target_override=? ORDER BY slug", (target_id,)).fetchall(),
     }
 
 
@@ -164,7 +168,9 @@ def storage_page(request: Request):
                 "AS backups FROM storage_targets t ORDER BY t.name"
             ).fetchall()
         ]
-        servers = connection.execute("SELECT COUNT(*) FROM clients WHERE active=1").fetchone()[0]
+        servers = connection.execute(
+            "SELECT COUNT(*) FROM clients s LEFT JOIN backup_policies p ON p.id=s.policy_id "
+            f"WHERE s.active=1 AND {copies.MAIN_TARGET} IS NULL").fetchone()[0]
         local = connection.execute(
             applications.APPLICATION_QUERY + "WHERE COALESCE(a.target_override,p.target_id,0)=0 ORDER BY a.name"
         ).fetchall()
@@ -407,9 +413,11 @@ def storage_target_delete(request: Request, target_id: int, csrf_token: str = Fo
             "SELECT 1 FROM application_policies WHERE target_id=? UNION ALL "
             "SELECT 1 FROM application_policy_copies WHERE target_id=? UNION ALL "
             "SELECT 1 FROM applications WHERE target_override=? UNION ALL "
-            "SELECT 1 FROM backup_policy_copies WHERE target_id=?", (target_id,) * 4,
+            "SELECT 1 FROM backup_policies WHERE target_id=? UNION ALL "
+            "SELECT 1 FROM clients WHERE target_override=? UNION ALL "
+            "SELECT 1 FROM backup_policy_copies WHERE target_id=?", (target_id,) * 6,
         ).fetchone():
-            raise HTTPException(409, "Das Speicherziel wird noch von einer Policy oder Applikation verwendet")
+            raise HTTPException(409, "Das Speicherziel wird noch von einer Policy, einem Server oder einer Applikation verwendet")
         connection.execute("DELETE FROM storage_targets WHERE id=?", (target_id,))
     audit(request, "storage_target.delete", target["name"], user_id=user["id"])
     return back("/storage", "Speicherziel entfernt; die Backups dort bleiben liegen")

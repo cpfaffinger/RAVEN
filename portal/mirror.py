@@ -142,12 +142,16 @@ def checked_path(remote_path: str) -> str:
     return remote_path.rstrip("/") or "/"
 
 
-def copy_filters(selection: dict[str, list[str]], keep_others: Collection[str] = ()) -> list[str]:
+def copy_filters(
+    selection: dict[str, list[str]], keep_others: Collection[str] = (), former: dict[str, set[str]] | None = None,
+) -> list[str]:
     """Restrict a transfer to some runs of some accounts.
 
     The other runs of these accounts are hidden from the sender only, so they
     go from the target once the new ones are there. For the accounts in
-    ``keep_others`` they stay, and the retention of the copy decides. Every other entry
+    ``keep_others`` they stay, and the retention of the copy decides. The runs in
+    ``former`` came there when it was the main place and were never here, so
+    they stay as well. Every other entry
     at the target is left alone: it belongs to another policy, to the
     applications or to nobody RAVEN knows.
     """
@@ -157,7 +161,8 @@ def copy_filters(selection: dict[str, list[str]], keep_others: Collection[str] =
             raise ValueError(f"Fuer {account} ist kein Lauf ausgewaehlt")
         # What vanishes here after it was chosen must not take its copy with it: this host may just be cleaning up.
         rules.append(f"P /{account}/")
-        rules.extend("P /{}/{}/".format(*checked_run(account, run)) for run in sorted(runs))
+        staying = {*runs, *(former or {}).get(account, ())}
+        rules.extend("P /{}/{}/".format(*checked_run(account, run)) for run in sorted(staying))
         rules.append(f"+ /{account}/")
         rules.extend("+ /{}/{}/".format(*checked_run(account, run)) for run in sorted(runs))
         rules.extend([
@@ -280,6 +285,7 @@ def rsync_command(
     port: int,
     selection: dict[str, list[str]],
     keep_others: Collection[str] = (),
+    former: dict[str, set[str]] | None = None,
     bandwidth_mbytes: int | None = None,
 ) -> list[str]:
     """Build the command that copies the selected runs to one target."""
@@ -287,7 +293,7 @@ def rsync_command(
         "/usr/bin/rsync",
         *RSYNC_OPTIONS,
         *([f"--bwlimit={int(bandwidth_mbytes)}M"] if bandwidth_mbytes else []),
-        *copy_filters(selection, keep_others),
+        *copy_filters(selection, keep_others, former),
         "-e", shlex.join(ssh_transport(key_path, known_hosts_path, port)),
         source_path.rstrip("/") + "/",
         remote_destination(username, host, checked_path(remote_path)),

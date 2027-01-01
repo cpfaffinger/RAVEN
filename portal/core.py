@@ -518,6 +518,8 @@ def init_db() -> None:
               id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, username TEXT UNIQUE NOT NULL,
               source_hostname TEXT, home_path TEXT NOT NULL,
               run_initial_backup INTEGER NOT NULL DEFAULT 0,
+              -- The main target of this server alone: none follows the policy, 0 is this host.
+              target_override INTEGER, retention_error TEXT NOT NULL DEFAULT '',
               imported INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
               policy_id INTEGER REFERENCES backup_policies(id), agent_token_hash TEXT,
               agent_log_level TEXT NOT NULL DEFAULT 'INFO',
@@ -561,6 +563,8 @@ def init_db() -> None:
               cleanup_enabled INTEGER NOT NULL DEFAULT 1,
               retention_days INTEGER NOT NULL DEFAULT 7,
               minimum_snapshots_to_keep INTEGER NOT NULL DEFAULT 2,
+              -- Where the backups of its servers stay; none means this host. The agent writes there itself if it can.
+              target_id INTEGER REFERENCES storage_targets(id), direct INTEGER NOT NULL DEFAULT 1,
               active INTEGER NOT NULL DEFAULT 1,
               is_default INTEGER NOT NULL DEFAULT 0,
               created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -819,10 +823,13 @@ def init_db() -> None:
               target_id INTEGER REFERENCES storage_targets(id) ON DELETE CASCADE,
               client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
               application_run_id INTEGER REFERENCES application_runs(id) ON DELETE SET NULL,
+              command_id INTEGER REFERENCES backup_commands(id) ON DELETE SET NULL,
               kind TEXT NOT NULL, slug TEXT NOT NULL, run_id TEXT NOT NULL, path TEXT NOT NULL,
               fingerprint TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
               -- 'sealed': the backup counts, 'incomplete': something is missing, 'unused': nothing arrived.
-              closed_at TEXT, outcome TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT ''
+              closed_at TEXT, outcome TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '',
+              -- When the agent finished the backup; RAVEN may sign it off much later.
+              completed_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_storage_tickets_run ON storage_tickets(kind,slug,run_id);
             CREATE TABLE IF NOT EXISTS api_tokens (
@@ -901,6 +908,8 @@ def init_db() -> None:
             "last_success_at": "TEXT",
             "reported_hostname": "TEXT",
             "reported_hostname_at": "TEXT",
+            "target_override": "INTEGER",
+            "retention_error": "TEXT NOT NULL DEFAULT ''",
         }
         for column, definition in client_column_defaults.items():
             if column not in client_columns:
@@ -942,6 +951,9 @@ def init_db() -> None:
         if "mariadb_users_enabled" not in policy_columns:
             connection.execute("ALTER TABLE backup_policies ADD COLUMN mariadb_users_enabled INTEGER NOT NULL DEFAULT 1")
             connection.execute("UPDATE backup_policies SET mariadb_users_enabled=mariadb_enabled")
+        if "target_id" not in policy_columns:
+            connection.execute("ALTER TABLE backup_policies ADD COLUMN target_id INTEGER REFERENCES storage_targets(id)")
+            connection.execute("ALTER TABLE backup_policies ADD COLUMN direct INTEGER NOT NULL DEFAULT 1")
         # Existing policies follow their MariaDB choice: one that backs up
         # databases takes PostgreSQL along, one that deliberately skips them
         # keeps doing so. The agent only dumps instances it actually finds.
@@ -1046,11 +1058,11 @@ def init_db() -> None:
             connection.execute("UPDATE backup_policies SET is_default=1 WHERE id=?", (default_policy_id,))
         connection.execute("UPDATE clients SET policy_id=? WHERE policy_id IS NULL", (default_policy_id,))
         migrated_policy_ids = [
-            row[0] for row in connection.execute("SELECT DISTINCT policy_id FROM policy_paths WHERE mode='snapshot'")
+            row[0] for row in connection.execute("SELECT DISTINCT policy_id FROM policy_paths WHERE mode<>'tar'")
         ]
         if migrated_policy_ids:
             migration_time = now_iso()
-            connection.execute("UPDATE policy_paths SET mode='tar' WHERE mode='snapshot'")
+            connection.execute("UPDATE policy_paths SET mode='tar' WHERE mode<>'tar'")
             placeholders = ",".join("?" for _ in migrated_policy_ids)
             connection.execute(
                 f"UPDATE backup_policies SET updated_at=? WHERE id IN ({placeholders})",
@@ -1069,7 +1081,7 @@ def init_db() -> None:
                 queued_policy = json.loads(command["policy_snapshot"])
                 changed = False
                 for item in queued_policy.get("paths", []):
-                    if item.get("mode") == "snapshot":
+                    if item.get("mode") != "tar":
                         item["mode"] = "tar"
                         changed = True
                 if changed:
@@ -1094,6 +1106,12 @@ def init_db() -> None:
             connection.execute("UPDATE storage_targets SET app_layout=0")
         if "paused" not in storage_columns:
             connection.execute("ALTER TABLE storage_targets ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
+        ticket_columns = {row[1] for row in connection.execute("PRAGMA table_info(storage_tickets)")}
+        if "completed_at" not in ticket_columns:
+            connection.execute("ALTER TABLE storage_tickets ADD COLUMN completed_at TEXT")
+        if "command_id" not in ticket_columns:
+            connection.execute(
+                "ALTER TABLE storage_tickets ADD COLUMN command_id INTEGER REFERENCES backup_commands(id) ON DELETE SET NULL")
         for column in ("direct_status TEXT NOT NULL DEFAULT ''", "direct_note TEXT NOT NULL DEFAULT ''", "direct_checked_at TEXT"):
             if column.split()[0] not in storage_columns:
                 connection.execute(f"ALTER TABLE storage_targets ADD COLUMN {column}")

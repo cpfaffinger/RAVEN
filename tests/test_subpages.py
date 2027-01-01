@@ -104,7 +104,7 @@ class SubpageTests(PortalTestCase):
              f"/clients/{self.agent.id}?tab=settings&message="),
             (f"/clients/{self.agent.id}/agent-config", {"agent_log_level": "INFO", "agent_log_max_kb": 64},
              f"/clients/{self.agent.id}?tab=settings&message="),
-            (f"/policies/{policy}/paths", {"source_path": "/srv/app", "target_name": "app", "mode": "tar"},
+            (f"/policies/{policy}/paths", {"source_path": "/srv/app", "target_name": "app"},
              f"/policies/{policy}?tab=paths&message="),
             ("/checker/settings", {"interval_minutes": 60, "reminder_hours": 24}, "/checker?tab=settings&message="),
         )

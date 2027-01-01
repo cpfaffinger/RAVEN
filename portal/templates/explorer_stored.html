@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% from "macros.html" import icon %}
+{% block title %}{{ client.slug }} · {{ backup.run_id }} · RAVEN{% endblock %}
+{% block content %}
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/explorer">Backup Explorer</a><span class="sep">/</span><a href="/clients/{{ client.id }}/explorer">{{ client.slug }}</a></p><div class="title-line"><h1>{{ backup.run_id }}</h1>{% if backup.state != 'stored' %}<span class="status stale">{{ backup.state_label }}</span>{% endif %}</div><p class="muted">Liegt auf {{ backup.place }}. {{ files|length }} Dateien, {{ total|size }}. Ein Download läuft über den RAVEN-Server, ohne hier etwas abzulegen.</p></div></div>
+<section class="panel"><div class="table-wrap flush-top"><table><thead><tr><th>Datei</th><th>Größe</th><th></th></tr></thead><tbody>{% for name, size in files %}<tr><td><code>{{ name }}</code></td><td>{{ size|size }}</td><td class="col-actions"><a class="icon-button" title="Herunterladen" aria-label="{{ name }} herunterladen" href="/clients/{{ client.id }}/explorer/stored/{{ backup.id }}/download?path={{ name|urlencode }}">{{ icon('download') }}</a></td></tr>{% else %}<tr><td colspan="3" class="empty">Am Ziel liegt davon nichts mehr.</td></tr>{% endfor %}</tbody></table></div></section>
+{% endblock %}

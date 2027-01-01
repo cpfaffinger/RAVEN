@@ -15,7 +15,7 @@ import applications
 import copies
 import mirror
 
-from core import db, format_size, parsed_timestamp
+from core import db, format_size, now_iso, parsed_timestamp
 from auth import audit, require_user, verify_csrf
 from rendering import render, status_label
 
@@ -39,6 +39,36 @@ class PolicyKind:
 SERVERS = PolicyKind("backup_policies", "backup_policy_copies", "/policies", "policy")
 APPLICATIONS = PolicyKind(
     "application_policies", "application_policy_copies", "/applications/policies", "application_policy")
+
+
+def optional_number(value: str, lowest: int, highest: int, label: str) -> int | None:
+    """Read a field that falls back to the policy when it is empty."""
+    if not value.strip():
+        return None
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise HTTPException(400, f"{label}: keine Zahl") from exc
+    if not lowest <= number <= highest:
+        raise HTTPException(400, f"{label} muss zwischen {lowest} und {highest} liegen")
+    return number
+
+
+def choose_target(connection: sqlite3.Connection, value: str) -> int | None:
+    """Read the field for a storage target; empty or 0 means this host."""
+    target_id = optional_number(value, 0, 2**62, "Speicherziel") or None
+    if target_id and not connection.execute("SELECT 1 FROM storage_targets WHERE id=?", (target_id,)).fetchone():
+        raise HTTPException(404, "Speicherziel nicht gefunden")
+    return target_id
+
+
+def target_choices(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    return [dict(row) for row in connection.execute("SELECT id,name FROM storage_targets ORDER BY name").fetchall()]
+
+
+def target_name(connection: sqlite3.Connection, target_id: int | None) -> str | None:
+    row = connection.execute("SELECT name FROM storage_targets WHERE id=?", (target_id,)).fetchone()
+    return str(row["name"]) if row else None
 
 
 def rhythm_text(every_hours: int) -> str:
@@ -126,8 +156,8 @@ def add_copy(request: Request, kind: PolicyKind, policy_id: int, target_id: int,
         policy, target = require_names(connection, kind, policy_id, target_id)
         if kind is SERVERS and (reason := copies.obstacle(target)):
             raise HTTPException(409, reason)
-        if kind is APPLICATIONS and connection.execute(
-            "SELECT 1 FROM application_policies WHERE id=? AND target_id=?", (policy_id, target_id)
+        if connection.execute(
+            f"SELECT 1 FROM {kind.policies} WHERE id=? AND target_id=?", (policy_id, target_id)
         ).fetchone():
             raise HTTPException(409, "Dieses Ziel ist schon das Hauptziel der Policy")
         values = {"policy_id": policy_id, "target_id": target_id, **columns}
@@ -209,6 +239,62 @@ register(SERVERS)
 register(APPLICATIONS)
 
 
+# The main place of servers
+
+
+def main_place_message(name: str | None, former: str | None) -> str:
+    if name:
+        return f"Hauptziel ist jetzt {name}; was auf dem RAVEN-Server liegt, zieht dorthin um"
+    return "Hauptziel ist jetzt der RAVEN-Server" + (
+        f"; die Stände auf {former} bleiben dort. Hier liegt erst nach dem nächsten Backup wieder einer" if former else "")
+
+
+@router.post("/policies/{policy_id}/target")
+def policy_target(
+    request: Request, policy_id: int, target_id: str = Form(""), direct: str | None = Form(None), csrf_token: str = Form(...),
+):
+    """Set where the servers of a policy back up to; a copy that goes there already becomes the main place."""
+    user = require_user(request, admin=True)
+    verify_csrf(user, csrf_token)
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        policy = connection.execute("SELECT * FROM backup_policies WHERE id=?", (policy_id,)).fetchone()
+        if not policy:
+            raise HTTPException(404, "Policy nicht gefunden")
+        chosen = choose_target(connection, target_id)
+        connection.execute("UPDATE backup_policies SET target_id=?,direct=?,updated_at=? WHERE id=?",
+                           (chosen, direct is not None, now_iso(), policy_id))
+        connection.execute("DELETE FROM backup_policy_copies WHERE policy_id=? AND target_id=?", (policy_id, chosen))
+        name, former = target_name(connection, chosen), target_name(connection, policy["target_id"])
+    audit(request, "policy.target", policy["name"], (name or "RAVEN-Server") + (", direkt" if direct is not None else ""),
+          user_id=user["id"])
+    applications.APPLICATION_WAKEUP.set()
+    copies.COPY_WAKEUP.set()
+    return back(SERVERS.page(policy_id), "Hauptziel gespeichert" if name == former else main_place_message(name, former))
+
+
+@router.post("/clients/{client_id}/target")
+def client_target(request: Request, client_id: int, target_id: str = Form(""), csrf_token: str = Form(...)):
+    """Let a server back up to another place than its policy says."""
+    user = require_user(request, admin=True)
+    verify_csrf(user, csrf_token)
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        client = connection.execute("SELECT * FROM clients WHERE id=?", (client_id,)).fetchone()
+        if not client:
+            raise HTTPException(404, "Server nicht gefunden")
+        former = copies.main_places(connection).get(client["username"], {}).get("name")
+        override = None if not target_id.strip() else choose_target(connection, target_id) or 0
+        connection.execute("UPDATE clients SET target_override=? WHERE id=?", (override, client_id))
+        name = copies.main_places(connection).get(client["username"], {}).get("name")
+    audit(request, "client.target", client["slug"], f"{name or 'RAVEN-Server'}{' (Policy)' if override is None else ''}",
+          user_id=user["id"])
+    applications.APPLICATION_WAKEUP.set()
+    copies.COPY_WAKEUP.set()
+    return back(f"/clients/{client_id}?tab=settings",
+                "Hauptziel gespeichert" if name == former else main_place_message(name, former))
+
+
 # At the target
 
 
@@ -275,7 +361,7 @@ def storage_account_delete(request: Request, target_id: int, account: str, csrf_
         ).fetchone():
             raise HTTPException(404, "Davon liegt am Ziel nichts")
         if copies.has_copy(connection, account, target_id):
-            raise HTTPException(409, "Dieser Server wird weiterhin hierher kopiert")
+            raise HTTPException(409, "Dieser Server wird weiterhin hierher gesichert")
         job_id = copies.queue_job(connection, target_id, (), "manual", user["id"], account=account)
     audit(request, "storage_target.account_delete", account, f"target={target_id} job_id={job_id}", user_id=user["id"])
     copies.COPY_WAKEUP.set()
@@ -339,7 +425,8 @@ def servers_at(connection: sqlite3.Connection, target_id: int) -> list[dict[str,
     for row in connection.execute(
         "SELECT s.username AS slug,s.id AS client_id,s.slug AS client_slug,p.id AS policy_id,p.name AS policy_name "
         "FROM clients s JOIN backup_policies p ON p.id=s.policy_id JOIN backup_policy_copies c ON c.policy_id=p.id "
-        "WHERE c.target_id=?", (target_id,)
+        f"WHERE c.target_id=? UNION SELECT s.username,s.id,s.slug,p.id,p.name FROM clients s "
+        f"JOIN backup_policies p ON p.id=s.policy_id WHERE {copies.MAIN_TARGET}=?", (target_id, target_id)
     ).fetchall():
         empty = {"stored": 0, "missing": 0, "incomplete": 0, "newest": None, "completed_at": None, "size_bytes": None}
         found.setdefault(row["slug"], {**empty, **dict(row)})["covered"] = True

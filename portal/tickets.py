@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Collection
 
-from core import now_iso
+from core import now_iso, parsed_timestamp
 from storage import StorageError, StorageStopped
 from storage_adapters import adapter_of, connect, target_values
 from storage_rclone import SftpAdapter
@@ -146,25 +146,39 @@ def manifest_of(storage: SftpAdapter, path: str, run_id: str, files: dict[str, i
 
 def enter(
     connection: sqlite3.Connection, ticket: str, target_id: int, client_id: int, kind: str, slug: str, run_id: str,
-    path: str, key: str, expires: datetime, application_run_id: int | None = None,
+    path: str, key: str, expires: datetime, order_id: int | None = None,
 ) -> None:
     connection.execute(
-        "INSERT INTO storage_tickets(id,target_id,client_id,application_run_id,kind,slug,run_id,path,fingerprint,"
-        "created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        (ticket, target_id, client_id, application_run_id, kind, slug, run_id, path, fingerprint(public_key(key)),
+        f"INSERT INTO storage_tickets(id,target_id,client_id,{order_column(kind)},kind,slug,run_id,path,"
+        "fingerprint,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (ticket, target_id, client_id, order_id, kind, slug, run_id, path, fingerprint(public_key(key)),
          now_iso(), expires.isoformat()),
     )
 
 
-def given(connection: sqlite3.Connection, application_run_id: int) -> bool:
+def order_column(kind: str) -> str:
+    return "application_run_id" if kind == "application" else "command_id"
+
+
+def given(connection: sqlite3.Connection, kind: str, order_id: int) -> bool:
     """Tell whether an order had its ticket already; it gets one and no more."""
     return connection.execute(
-        "SELECT 1 FROM storage_tickets WHERE application_run_id=?", (application_run_id,)).fetchone() is not None
+        f"SELECT 1 FROM storage_tickets WHERE {order_column(kind)}=?", (order_id,)).fetchone() is not None
 
 
-def close(connection: sqlite3.Connection, ticket: str, outcome: str, message: str = "") -> None:
+def finished(manifest: dict[str, Any]) -> str:
+    """Return when a backup was finished, by the clock of its server but never in the future."""
+    now = datetime.now(timezone.utc)
+    told = parsed_timestamp(manifest.get("finished_at"))
+    return min(now, told.astimezone(timezone.utc)).isoformat() if told else now.isoformat()
+
+
+def close(
+    connection: sqlite3.Connection, ticket: str, outcome: str, message: str = "", completed_at: str | None = None,
+) -> None:
     connection.execute(
-        "UPDATE storage_tickets SET outcome=?,message=?,closed_at=? WHERE id=?", (outcome, message[:500], now_iso(), ticket)
+        "UPDATE storage_tickets SET outcome=?,message=?,closed_at=?,completed_at=? WHERE id=?",
+        (outcome, message[:500], now_iso(), completed_at, ticket),
     )
 
 

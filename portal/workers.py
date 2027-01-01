@@ -302,6 +302,46 @@ def checker_age_limits() -> dict[str, float]:
     return limits
 
 
+def checker_server_states() -> list[dict[str, Any]]:
+    """Return the servers with their main place elsewhere; their home says nothing about their backups."""
+    with db() as connection:
+        outside = copies.outside_accounts(connection)
+    if not outside:
+        return []
+    try:
+        copies.index_homes()
+    except Exception:
+        # What did not get on its way yet counts by the last look.
+        LOG.exception("Server-Backups nicht indiziert")
+    states = []
+    with db() as connection:
+        places = copies.main_places(connection)
+        for client in connection.execute(
+            "SELECT username,policy_id,active,retention_error FROM clients ORDER BY username"
+        ).fetchall():
+            account = str(client["username"])
+            if account not in outside:
+                continue
+            _hour, _minute, interval_hours, offset = policy_schedule(connection, client["policy_id"])
+            newest = connection.execute(
+                "SELECT b.completed_at,t.name FROM backups b LEFT JOIN storage_targets t ON t.id=b.target_id WHERE b.kind='server' "
+                "AND b.slug=? AND b.state='stored' ORDER BY b.run_id DESC,b.target_id IS NULL LIMIT 1", (account,)).fetchone()
+            stuck = connection.execute(
+                # Nothing is moved to a target on hold, and the error of the last try says nothing any more.
+                "SELECT transfer_error FROM backups WHERE kind='server' AND slug=? AND transfer_error<>'' AND NOT EXISTS ("
+                "SELECT 1 FROM storage_targets t WHERE t.id=? AND t.paused=1 AND backups.target_id IS NULL) "
+                "ORDER BY run_id DESC LIMIT 1", (account, places.get(account, {}).get("id"))).fetchone()
+            states.append({
+                "name": account, "active": bool(client["active"]),
+                "max_age_hours": backup_schedule.checker_max_age_hours(interval_hours, offset),
+                "last_success_at": newest["completed_at"] if newest else None,
+                "place": (newest["name"] or "RAVEN-Server") if newest else places.get(account, {}).get("name", ""),
+                "transfer_error": str(stuck["transfer_error"])[:300] if stuck else "",
+                "retention_error": str(client["retention_error"] or "")[:300],
+            })
+    return states
+
+
 def checker_alert_settings() -> dict[str, Any]:
     """Return the portal-managed mail triggers of the checker."""
     with db() as connection:
@@ -324,9 +364,11 @@ def checker_cleanup_policies() -> dict[str, dict[str, Any]]:
             "SELECT c.username,p.cleanup_enabled,p.retention_days,p.minimum_snapshots_to_keep "
             "FROM clients c JOIN backup_policies p ON p.id=c.policy_id WHERE c.active=1"
         ).fetchall()
+        outside = copies.outside_accounts(connection)
     return {
         str(row["username"]): {
-            "enabled": bool(row["cleanup_enabled"]),
+            # Elsewhere the retention counts over all places; see application_inventory.
+            "enabled": bool(row["cleanup_enabled"]) and row["username"] not in outside,
             "retention_days": int(row["retention_days"]),
             "minimum_snapshots_to_keep": int(row["minimum_snapshots_to_keep"]),
         }
@@ -407,13 +449,14 @@ def policy_cleanup_payload(policy_id: int) -> dict[str, dict[str, Any]]:
             "WHERE c.active=1 AND p.id=? ORDER BY c.username",
             (policy_id,),
         ).fetchall()
+        outside = copies.outside_accounts(connection)
     return {
         str(row["username"]): {
             "enabled": True,
             "retention_days": int(row["retention_days"]),
             "minimum_snapshots_to_keep": int(row["minimum_snapshots_to_keep"]),
         }
-        for row in rows
+        for row in rows if row["username"] not in outside
     }
 
 
@@ -515,7 +558,8 @@ def execute_checker_run(run: sqlite3.Row) -> None:
         payload_paths.append(copies_path)
         snapshots_path = write_run_payload("snapshots", run, checker_snapshot_states())
         payload_paths.append(snapshots_path)
-        applications_path = write_run_payload("applications", run, application_inventory.checker_application_states())
+        applications_path = write_run_payload(
+            "applications", run, {**application_inventory.checker_application_states(), "servers": checker_server_states()})
         payload_paths.append(applications_path)
         command = [
             sys.executable,
@@ -871,8 +915,25 @@ def close_dead_run(connection: sqlite3.Connection, client_id: int, message: str)
     """Release a host whose agent ended a run without reporting its outcome.
 
     The scheduler and the manual trigger refuse a host with an open run, so an
-    agent killed mid-run would otherwise block that host for good.
+    agent killed mid-run would otherwise block that host for good. A backup that
+    was signed off at its target is complete all the same.
     """
+    sealed = connection.execute(
+        "SELECT b.id,b.run_id,COALESCE(k.completed_at,k.closed_at) AS completed_at FROM backup_commands b "
+        "JOIN storage_tickets k ON k.command_id=b.id AND k.run_id=b.run_id AND k.outcome='sealed' "
+        "WHERE b.client_id=? AND b.status='running' LIMIT 1", (client_id,)
+    ).fetchone()
+    if sealed:
+        message = "Backup vollständig; die Abschlussmeldung des Agenten ging verloren"
+        connection.execute(
+            "UPDATE backup_commands SET status='success',finished_at=?,message=? WHERE id=?", (now_iso(), message, sealed["id"]))
+        connection.execute(
+            "UPDATE clients SET last_event='success',last_event_at=?,"
+            "last_success_at=MAX(COALESCE(last_success_at,''),?) WHERE id=?", (now_iso(), sealed["completed_at"], client_id))
+        connection.execute(
+            "INSERT INTO status_events(client_id,event,run_id,payload,created_at) VALUES(?,'success',?,?,?)",
+            (client_id, sealed["run_id"], json.dumps({"message": message}, ensure_ascii=False), now_iso()))
+        return
     closed = connection.execute(
         "UPDATE backup_commands SET status='failure',finished_at=?,message=? WHERE client_id=? AND status='running'",
         (now_iso(), message, client_id),

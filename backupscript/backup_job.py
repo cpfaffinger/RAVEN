@@ -181,8 +181,8 @@ def configured_backup_paths(cfg: dict[str, Any]) -> list[dict[str, str]]:
             raise ValueError(f"doppelter Policy-Zielname: {target}")
         if mode not in {"sync", "snapshot", "tar"}:
             raise ValueError(f"ungueltiger Policy-Modus fuer {source}: {mode}")
-        if mode == "snapshot":
-            mode = "tar"
+        # Older policies also knew folders that were only kept in step; every run has its archive now.
+        mode = "tar"
         seen_targets.add(target)
         normalized.append({"source_path": source, "target_name": target, "mode": mode})
     return normalized
@@ -685,14 +685,14 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
     postgresql_enabled = bool(backup.get("postgresql_databases_enabled", False)) or bool(
         backup.get("postgresql_roles_enabled", False)
     )
-    required = ["rsync", "ssh", "zstd", "du"]
+    required = ["ssh", "zstd", "du"]
     configured_exclude_patterns(cfg)
-    if any(item["mode"] == "tar" for item in configured_backup_paths(cfg)):
+    if configured_backup_paths(cfg):
         required.append("tar")
     require_programs(required)
     if local_server and mariadb_enabled:
         find_local_mariadb_tools(local_server)
-    actual_source, expected_values, remote_home, available_bytes = check_connection(cfg)
+    actual_source = check_source(cfg)
     version = check_local_mariadb() if mariadb_enabled else "deaktiviert"
     mariadb_containers, mariadb_skipped = (
         docker_mariadb_instances() if mariadb_policy_databases or mariadb_policy_users else ([], [])
@@ -728,18 +728,21 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
         for instance in postgres:
             database_estimated_bytes += estimated_database_bytes(instance, postgres_database_inventory)
     estimated_upper_bound = source_estimated_bytes + database_estimated_bytes
-    minimum_free = check_free_space(cfg, available_bytes, estimated_upper_bound)
+    remote_home = str(backup["expected_remote_home"])
+    if cfg.get("direct") and direct_ready(cfg, estimated_upper_bound):
+        place = f"Speicherziel {cfg['direct']['target']}"
+    else:
+        expected_values, remote_home, available_bytes = check_connection(cfg)[1:]
+        minimum_free = check_free_space(cfg, available_bytes, estimated_upper_bound)
+        place = (
+            f"{expected_values['user']}@{expected_values['hostname']}:{expected_values['port']} remote_home={remote_home} "
+            f"free={format_size(available_bytes)} reserve={format_size(minimum_free)}"
+        )
     LOG.info(
-        "Preflight OK: source=%s target=%s@%s:%s remote_home=%s free=%s estimated=%s reserve=%s mariadb=%s "
-        "postgresql=%s",
+        "Preflight OK: source=%s target=%s estimated=%s mariadb=%s postgresql=%s",
         actual_source,
-        expected_values["user"],
-        expected_values["hostname"],
-        expected_values["port"],
-        remote_home,
-        format_size(available_bytes),
+        place,
         format_size(estimated_upper_bound),
-        format_size(minimum_free),
         ", ".join(
             ([f"lokal {version}"] if mariadb_enabled and mariadb_containers else [version])
             + [f"{item['label']} {item['version']}" for item in mariadb_containers]
@@ -751,7 +754,6 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
     )
     return {
         "remote_home": remote_home,
-        "available_bytes": available_bytes,
         "estimated_upper_bound": estimated_upper_bound,
         "mariadb_version": version,
         "mariadb_enabled": mariadb_enabled,
@@ -992,14 +994,17 @@ def poll_portal(cfg: dict[str, Any], config_path: str) -> dict[str, Any]:
     return result
 
 
+def command_endpoint(cfg: dict[str, Any], command_id: int) -> str:
+    return f"{str(cfg.get('status', {}).get('command_endpoint', '')).rstrip('/')}/{command_id}"
+
+
 def post_command_state(
     cfg: dict[str, Any], command_id: int, status: str, *, run_id: str | None = None, message: str = ""
 ) -> bool:
-    endpoint_base = str(cfg.get("status", {}).get("command_endpoint", "")).rstrip("/")
     try:
         status_api_post(
             cfg,
-            f"{endpoint_base}/{command_id}",
+            command_endpoint(cfg, command_id),
             {"status": status, "run_id": run_id, "message": message},
         )
         return True
@@ -3222,42 +3227,6 @@ def excluded_below(source: str, excluded_paths: list[str]) -> list[str]:
     return sorted(relative)
 
 
-# Files vanished between listing and transfer. The rest arrived, and a retry
-# would meet the next ones: tar's exit 1 is accepted for the same reason.
-RSYNC_VANISHED = frozenset({24})
-
-
-def rsync_source(
-    cfg: dict[str, Any], source: str, destination: str, previous: str | None, attempts: int,
-    excluded: list[str] | None = None, below: list[str] | None = None, anywhere: list[str] | None = None,
-    replaced: list[str] | None = None,
-) -> None:
-    ssh_transport = shlex.join(["/usr/bin/ssh", *ssh_options(cfg)])
-    # --delete-excluded keeps current/ equal to what the policy backs up, so a
-    # newly excluded folder also leaves the mirror.
-    args = [
-        "/usr/bin/rsync", "-aHAXz", "--numeric-ids", "--delete", "--delete-delay", "--delete-excluded",
-        "--partial", "--partial-dir=.rsync-partial", "--human-readable", "--stats",
-        "--rsync-path=/usr/bin/rsync --fake-super",
-        "-e", ssh_transport,
-    ]
-    if previous:
-        args.append(f"--link-dest={previous}")
-    args.extend(f"--exclude=/{path}/" for path in excluded or [])
-    args.extend(f"--exclude=/{pattern}" for pattern in below or [])
-    args.extend(f"--exclude={pattern}" for pattern in anywhere or [])
-    with exclude_list([rsync_literal(f"/{path}") for path in excluded_below(source, replaced or [])]) as list_file:
-        if list_file:
-            args.append(f"--exclude-from={list_file}")
-        args.extend([source.rstrip("/") + "/", f"{cfg['backup']['ssh_target']}:{destination.rstrip('/')}/"])
-        retry(f"rsync {source}", attempts, lambda: run(args, tolerated_exit_codes=RSYNC_VANISHED))
-
-
-def rsync_literal(path: str) -> str:
-    """Return a pattern that matches only this path; rsync knows the backslash only next to a wildcard."""
-    return re.sub(r"([\\*?\[])", r"\\\1", path) if any(char in path for char in "*?[") else path
-
-
 @contextmanager
 def exclude_list(lines: list[str]) -> Iterator[str | None]:
     """Hold exact paths to leave out in a file; as arguments, many could outgrow the command line."""
@@ -3314,7 +3283,7 @@ def stream_tar(
 
 
 def backup_filesystems(
-    cfg: dict[str, Any], remote_home: str, run_dir: str, previous_run: str | None,
+    cfg: dict[str, Any], run_dir: str,
     excluded_paths: list[str] | None = None, replaced: list[str] | None = None,
 ) -> dict[str, Any]:
     backup = cfg["backup"]
@@ -3334,27 +3303,19 @@ def backup_filesystems(
         below, anywhere, applied = exclusions_for_source(source, patterns)
         if applied:
             LOG.info("%s: Ausschluesse der Policy: %s", source, ", ".join(applied))
-        if mode == "sync":
-            destination = f"{remote_home}/current/{name}"
-            LOG.info("Current-Sync %s -> %s", source, destination)
-            ssh(cfg, f"umask 077; mkdir -p {shlex.quote(destination)}", timeout=60)
-            rsync_source(cfg, source, destination, None, attempts, excluded, below, anywhere, replaced)
-            size_proc = ssh(cfg, f"du -sb -- {shlex.quote(destination)}", capture=True, timeout=600)
-            stored_bytes = int(size_proc.stdout.split()[0])
-        else:
-            destination = f"{run_dir}/filesystem/{name}.tar.zst"
-            LOG.info("Persistentes Tar.Zstd %s -> %s", source, destination)
-            stored_bytes = stream_tar(
-                cfg, source, destination, attempts=attempts, excluded=excluded, below=below, anywhere=anywhere,
-                replaced=replaced or [],
-            )
+        destination = f"{run_dir}/filesystem/{name}.tar.zst"
+        LOG.info("Persistentes Tar.Zstd %s -> %s", source, destination)
+        stored_bytes = stream_tar(
+            cfg, source, destination, attempts=attempts, excluded=excluded, below=below, anywhere=anywhere,
+            replaced=replaced or [],
+        )
         report["sources"][source] = {
             "target_name": name,
             "mode": mode,
             "destination": destination,
             "logical_bytes": logical_bytes,
             "stored_bytes": stored_bytes,
-            "persistent": mode != "sync",
+            "persistent": True,
             "excluded": excluded,
             "exclude_patterns": applied,
         }
@@ -3530,19 +3491,36 @@ def notify_degraded(
         LOG.exception("Warnmail ueber ausgelassene Objekte konnte nicht gesendet werden")
 
 
-def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, Any]:
-    global CURRENT_PHASE, CURRENT_RUN_ID
-    backup = cfg["backup"]
+def execute_backup(cfg: dict[str, Any], force_success_mail: bool, direct: bool = False) -> dict[str, Any]:
+    """Back up this server, straight to its storage target if the order says so and the portal grants a ticket."""
+    global CURRENT_RUN_ID
     started = datetime.now().astimezone()
     run_id = started.strftime("%Y%m%d%H%M%S") + f"{started.microsecond // 1000:03d}"
     CURRENT_RUN_ID = run_id
     RUN_CONTENT_HASHES.clear()
+    RUN_FILE_SIZES.clear()
+    if direct and CURRENT_COMMAND_ID is not None:
+        # The ticket is good for this one run, so the portal has to know its name before it is asked for one.
+        post_command_state(cfg, CURRENT_COMMAND_ID, "running", run_id=run_id, message="Backup geht an das Speicherziel")
+    with (
+        direct_access(cfg, command_endpoint(cfg, CURRENT_COMMAND_ID), run_id, f"{cfg['backup']['expected_remote_home']}/{run_id}")
+        if direct and CURRENT_COMMAND_ID is not None else nullcontext()
+    ):
+        return perform_backup(cfg, run_id, started, force_success_mail)
+
+
+def perform_backup(cfg: dict[str, Any], run_id: str, started: datetime, force_success_mail: bool) -> dict[str, Any]:
+    global CURRENT_PHASE
+    backup = cfg["backup"]
     CURRENT_PHASE = "preflight"
     preflight_result = preflight(cfg)
     remote_home = preflight_result["remote_home"]
     run_dir = f"{remote_home}/{run_id}"
-    ssh(cfg, f"umask 077; mkdir -p {shlex.quote(run_dir)}", timeout=60)
-    previous = find_previous_backup(cfg, remote_home)
+    direct = cfg.get("direct")
+    previous = None
+    if not direct:
+        ssh(cfg, f"umask 077; mkdir -p {shlex.quote(run_dir)}", timeout=60)
+        previous = find_previous_backup(cfg, remote_home)
     LOG.info("Backup %s gestartet; vorheriger erfolgreicher Lauf: %s", run_id, previous or "keiner")
     post_status(
         cfg,
@@ -3605,12 +3583,12 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
     sqlite_report = backup_sqlite(cfg, run_dir, sqlite_roots(cfg, data_directories, volume_plan))
     replaced = sqlite_live_files(sqlite_report)
     CURRENT_PHASE = "filesystem"
-    fs_report = backup_filesystems(cfg, remote_home, run_dir, previous, data_directories, replaced)
+    fs_report = backup_filesystems(cfg, run_dir, data_directories, replaced)
     CURRENT_PHASE = "volumes"
     volume_report = backup_docker_volumes(cfg, run_dir, volume_plan, replaced)
     CURRENT_PHASE = "finalize"
-    size_proc = ssh(cfg, f"du -sb -- {shlex.quote(run_dir)}", capture=True, timeout=1800)
-    run_bytes = int(size_proc.stdout.split()[0])
+    run_bytes = sum(RUN_FILE_SIZES.values()) if direct else int(
+        ssh(cfg, f"du -sb -- {shlex.quote(run_dir)}", capture=True, timeout=1800).stdout.split()[0])
     finished = datetime.now().astimezone()
     classifications: dict[str, Any] = {}
     for source, source_report in fs_report["sources"].items():
@@ -3690,7 +3668,8 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
         "status": "ok",
         "run_id": run_id,
         "source_hostname": socket.getfqdn(),
-        "target_hostname": str(cfg["backup"]["expected_remote_hostname"]),
+        "target_hostname": direct["target"] if direct else str(cfg["backup"]["expected_remote_hostname"]),
+        "direct": bool(direct),
         "started_at": started.isoformat(),
         "finished_at": finished.isoformat(),
         "duration_seconds": round((finished - started).total_seconds(), 3),
@@ -3718,9 +3697,18 @@ def execute_backup(cfg: dict[str, Any], force_success_mail: bool) -> dict[str, A
     }
     if CURRENT_COMMAND_ID is not None:
         report["command_id"] = CURRENT_COMMAND_ID
-    write_remote_json(cfg, f"{run_dir}/manifest.json", report)
-    append_remote_log(cfg, f"{run_dir}/backup.log", report)
-    write_remote_json(cfg, f"{run_dir}/.backup-ok", report)
+    if direct:
+        # The portal compares the target with this list and then writes the marker itself.
+        report["files"] = {path.removeprefix(run_dir + "/"): size for path, size in RUN_FILE_SIZES.items()}
+        attempts = int(backup.get("stream_attempts", 2))
+        retry("Abschluss des Laufs", attempts, lambda: write_remote_json(cfg, f"{run_dir}/manifest.json", report))
+        if waiting := seal_direct(cfg, run_id):
+            LOG.warning("%s", waiting)
+        del report["files"]
+    else:
+        write_remote_json(cfg, f"{run_dir}/manifest.json", report)
+        append_remote_log(cfg, f"{run_dir}/backup.log", report)
+        write_remote_json(cfg, f"{run_dir}/.backup-ok", report)
     record_successful_backup(cfg, report)
     # The list of databases can outgrow the portal's request limit; the manifest keeps it.
     post_status(cfg, "success", {**report, "sqlite": without_details(sqlite_report, "files")})
@@ -4267,7 +4255,7 @@ def execute_application_backup(cfg: dict[str, Any], order: dict[str, Any], run_i
             replaced = sqlite_live_files(sqlite)
             warnings += [f"SQLite {item['instance']} nur als Rohkopie: {item['reason']}" for item in sqlite["failed"]]
             phase("filesystem")
-            filesystem = backup_filesystems(cfg, "", run_dir, None, plan["data_directories"], replaced)
+            filesystem = backup_filesystems(cfg, run_dir, plan["data_directories"], replaced)
             phase("volumes")
             volumes = backup_docker_volumes(cfg, run_dir, plan["volumes"], replaced)
             if volumes["failed"]:
@@ -4582,7 +4570,7 @@ def main() -> int:
             )
             attempted = True
             ATTEMPT_STARTED_AT = datetime.now(timezone.utc).isoformat()
-            report = execute_backup(cfg, args.notify_success)
+            report = execute_backup(cfg, args.notify_success, bool(command.get("direct")))
             final_report = report
             post_command_state(
                 cfg,

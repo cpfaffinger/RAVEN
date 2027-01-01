@@ -92,7 +92,7 @@ class LocalTargetTestCase(unittest.TestCase):
         return backup_job.backup_sqlite(self.cfg, str(self.run_dir), self.roots(volumes))
 
     def archive_files(self, replaced):
-        backup_job.backup_filesystems(self.cfg, str(self.root / "target"), str(self.run_dir), None, [], replaced)
+        backup_job.backup_filesystems(self.cfg, str(self.run_dir), [], replaced)
         return self.names(self.run_dir / "filesystem" / "etc.tar.zst")
 
     @staticmethod
@@ -254,19 +254,6 @@ class ArchiveTests(LocalTargetTestCase):
     def test_tar_leaves_out_exactly_the_dumped_files(self):
         self.tree()
         self.assertEqual(self.archive_files(self.live_files()), {f"etc/{name}" for name in self.KEPT})
-
-    @unittest.skipUnless(shutil.which("rsync"), "rsync is required")
-    def test_rsync_leaves_out_the_same_files_and_drops_them_from_the_mirror(self):
-        self.tree()
-        mirror = self.root / "mirror"
-        with mock.patch.object(backup_job, "run", side_effect=lambda args, **_kwargs: subprocess.run(
-            [arg for arg in args[:-2] if arg not in ("-e", "--rsync-path=/usr/bin/rsync --fake-super")
-             and "BatchMode" not in arg] + [args[-2], str(mirror) + "/"], check=True, capture_output=True,
-        )):
-            backup_job.rsync_source(self.cfg, str(self.source), "/ignored", None, 1)
-            self.assertTrue((mirror / "app" / "plain.db").exists())
-            backup_job.rsync_source(self.cfg, str(self.source), "/ignored", None, 1, replaced=self.live_files())
-        self.assertEqual({path.relative_to(mirror).as_posix() for path in mirror.rglob("*") if path.is_file()}, self.KEPT)
 
     def test_a_file_that_changes_is_a_warning_and_the_archive_is_kept(self):
         growing = self.source / "log"

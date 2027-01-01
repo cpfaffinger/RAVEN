@@ -16,10 +16,13 @@ from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 
+import application_inventory
 import archive_index
 from core import HOME_ROOT, LOG, db, format_size
 from auth import audit, require_user
 from rendering import render
+from storage import StorageError
+from storage_adapters import connect
 
 
 router = APIRouter()
@@ -327,7 +330,62 @@ def explorer_directory(
         "total": total,
         "sort": sort,
         "direction": direction,
+        "elsewhere": stored_elsewhere(client) if not relative else [],
     })
+
+
+def stored_elsewhere(client: sqlite3.Row) -> list[dict[str, Any]]:
+    """Return the backups of a server that lie at the storage targets."""
+    with db() as connection:
+        return application_inventory.inventory(
+            connection, "b.kind='server' AND b.slug=? AND b.target_id IS NOT NULL AND b.state IN ('stored','incomplete')",
+            client["username"])
+
+
+def files_elsewhere(client: sqlite3.Row, backup_id: int) -> tuple[dict[str, Any], sqlite3.Row, str, dict[str, int]]:
+    """Ask a target for the files of one backup; return it, its target, its folder and the files with their sizes."""
+    backup = next((item for item in stored_elsewhere(client) if item["id"] == backup_id), None)
+    if not backup:
+        raise HTTPException(404, "Backup nicht gefunden")
+    target = application_inventory.load_target(backup["target_id"])
+    folder = application_inventory.place(application_inventory.SERVER, backup["slug"], backup["run_id"])
+    try:
+        with connect(target) as storage:
+            return backup, target, folder, storage.list_files(folder)
+    except StorageError as exc:
+        raise HTTPException(502, f"{target['name']} antwortet nicht: {exc}") from exc
+
+
+@router.get("/clients/{client_id}/explorer/stored/{backup_id}", response_class=HTMLResponse)
+def explorer_stored(request: Request, client_id: int, backup_id: int):
+    """List one backup at a storage target without bringing it here."""
+    require_user(request, admin=True)
+    client = explorer_client(client_id)
+    backup, _target, _folder, files = files_elsewhere(client, backup_id)
+    return render(request, "explorer_stored.html", {
+        "client": dict(client), "backup": backup, "files": sorted(files.items()), "total": sum(files.values())})
+
+
+@router.get("/clients/{client_id}/explorer/stored/{backup_id}/download")
+def explorer_stored_download(request: Request, client_id: int, backup_id: int, path: str):
+    """Hand one file through from a storage target; only a file the target listed can be asked for."""
+    user = require_user(request, admin=True)
+    client = explorer_client(client_id)
+    backup, target, folder, files = files_elsewhere(client, backup_id)
+    if path not in files:
+        raise HTTPException(404, "Datei nicht gefunden")
+
+    def chunks() -> Generator[bytes, None, None]:
+        with connect(target) as storage:
+            yield from storage.stream_file(f"{folder}/{path}")
+
+    name = PurePosixPath(path).name
+    audit(request, "backup.download", client["slug"], f"{target['name']}: {backup['run_id']}/{path}", user_id=user["id"])
+    return ClosingResponse(
+        chunks(), media_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name, safe='')}",
+                 "Content-Length": str(files[path])},
+    )
 
 
 @router.get("/clients/{client_id}/explorer/download")
@@ -478,16 +536,15 @@ def close_fd(file_fd: int) -> None:
         pass
 
 
-class DescriptorResponse(StreamingResponse):
-    """Stream from an open descriptor and close it however the transfer ends.
+class ClosingResponse(StreamingResponse):
+    """Stream what a generator yields and end it however the transfer ends.
 
     A background task does not run when the client leaves or reading fails, so
-    every aborted download would keep its file, and possibly a tar, open.
+    every aborted download would keep its file, and possibly a process, open.
     """
 
-    def __init__(self, descriptor: int, chunks: Generator[bytes, None, None], **kwargs: Any) -> None:
+    def __init__(self, chunks: Generator[bytes, None, None], **kwargs: Any) -> None:
         super().__init__(chunks, **kwargs)
-        self.descriptor = descriptor
         self.chunks = chunks
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
@@ -495,6 +552,19 @@ class DescriptorResponse(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             self.chunks.close()
+
+
+class DescriptorResponse(ClosingResponse):
+    """Stream from an open descriptor and close it as well."""
+
+    def __init__(self, descriptor: int, chunks: Generator[bytes, None, None], **kwargs: Any) -> None:
+        super().__init__(chunks, **kwargs)
+        self.descriptor = descriptor
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
             close_fd(self.descriptor)
 
 
