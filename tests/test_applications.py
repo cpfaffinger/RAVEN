@@ -1353,9 +1353,11 @@ class CopyTests(ApplicationTestCase):
         with mock.patch.object(FolderAdapter, "upload_folder", newest_only):
             inventory.housekeeping()
         self.assertEqual(self.places()[runs[0]], ["Haupt"])
-        self.store(RUN)
+        # Newer than the others on every day this test may run.
+        latest = run_id(0)
+        self.store(latest)
         inventory.housekeeping()
-        self.assertEqual(self.places(), {**{run: ["Haupt", "Zwei"] for run in runs}, RUN: ["Haupt"]})
+        self.assertEqual(self.places(), {**{run: ["Haupt", "Zwei"] for run in runs}, latest: ["Haupt"]})
         self.assertEqual(self.errors(), [])
 
     def test_a_held_target_gets_and_loses_nothing(self):
