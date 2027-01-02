@@ -13,7 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_agent_flow import (  # noqa: E402
-    AgentTestCase, FakeHost, FakePortal, POLL_URL, STATUS_URL, backup_command, backup_job, finished,
+    AgentTestCase, COMMAND_URL, FakeHost, FakePortal, POLL_URL, STATUS_URL, backup_command, backup_job, finished,
 )
 
 APP_URL = "https://portal.test/api/applications"
@@ -309,6 +309,79 @@ class LocalCallTests(ApplicationAgentTestCase):
         code, output = self.call("--list-applications")
         self.assertEqual(code, 0)
         self.assertIn("shop\tShop\ttäglich 06:00", output)
+
+
+TRIGGER_URL = f"{COMMAND_URL}/trigger"
+
+
+class LocalServerBackupTests(ApplicationAgentTestCase):
+    """The backup of the whole server, called for on the server itself."""
+
+    call = LocalCallTests.call
+    waiting = {"action": "none", "run": {"id": 7, "status": "queued", "finished": False}}
+
+    def test_a_forced_call_gets_an_order_and_runs_it(self):
+        self.remember_recent_success()
+        self.portal.answers[TRIGGER_URL] = backup_command(force=True, reason="local")
+        self.assertEqual(self.call("--force")[0], 0)
+        self.assertEqual(self.portal.bodies(TRIGGER_URL), [
+            {"force": True, "claim": True, "features": ["applications", "receiver"]}])
+        self.assertEqual(self.portal.bodies(f"{COMMAND_URL}/7")[-1]["status"], "success")
+        self.assertEqual(self.portal.bodies(POLL_URL), [])
+
+    def test_the_order_says_how_the_backup_gets_to_its_place(self):
+        self.portal.answers[TRIGGER_URL] = backup_command(force=True, receiver="only", direct=True)
+        report = {"run_id": "1", "logical_run_bytes": 0}
+        with mock.patch.object(backup_job, "execute_backup", return_value=report) as execute:
+            self.assertEqual(self.call("--force")[0], 0)
+        self.assertEqual(execute.call_args.args[2:], (True, "only"))
+
+    def test_without_force_a_backup_that_is_not_due_orders_nothing(self):
+        self.remember_recent_success()
+        self.assertEqual(self.call()[0], 0)
+        self.assertEqual(self.portal.requests, [])
+
+    def test_without_force_a_due_backup_is_ordered_as_such(self):
+        self.portal.answers[TRIGGER_URL] = backup_command(reason="local")
+        self.assertEqual(self.call()[0], 0)
+        self.assertFalse(self.portal.bodies(TRIGGER_URL)[0]["force"])
+
+    def test_a_call_during_another_backup_is_queued(self):
+        backup_job.acquire_local_lock.return_value = None
+        self.portal.answers[TRIGGER_URL] = self.waiting
+        code, output = self.call("--force")
+        self.assertEqual(code, 3)
+        self.assertIn("Auftrag 7", output)
+        self.assertIn("anderes Backup", output)
+        self.assertFalse(self.portal.bodies(TRIGGER_URL)[0]["claim"])
+        self.assertEqual(self.host.pipelines, [])
+
+    def test_waiting_lets_go_of_the_lock_and_returns_the_outcome(self):
+        for status, expected in (("success", 0), ("failure", 2), ("skipped", 2)):
+            with self.subTest(status):
+                lock = backup_job.acquire_local_lock.return_value = mock.Mock()
+                self.portal.answers[TRIGGER_URL] = self.waiting
+                self.portal.answers[f"{COMMAND_URL}/7/query"] = [
+                    502, {"run": {"status": status, "finished": True, "message": "Ende"}}]
+                code, output = self.call("--force", "--wait")
+                self.assertEqual(code, expected)
+                self.assertIn("Cleanup", output)
+                self.assertIn("Ende", output)
+                lock.close.assert_called()
+
+    def test_a_refusal_is_shown_and_not_taken_for_a_failed_backup(self):
+        self.portal.answers[TRIGGER_URL] = 409
+        code, output = self.call("--force")
+        self.assertEqual(code, 2)
+        self.assertIn("abgelehnt", output)
+        self.send_mail.assert_not_called()
+        self.assertEqual(self.portal.bodies(STATUS_URL), [])
+
+    def test_an_agent_without_a_portal_backs_up_by_itself(self):
+        self.cfg["status"]["enabled"] = False
+        self.assertEqual(self.call("--force")[0], 0)
+        self.assertEqual(len(self.host.markers()), 1)
+        self.assertEqual(self.portal.bodies(TRIGGER_URL), [])
 
 
 class SelectionTests(unittest.TestCase):

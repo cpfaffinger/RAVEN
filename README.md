@@ -230,7 +230,7 @@ Der zentrale Scheduler queued einen Auftrag, sobald der laufende Termin offen is
 
 - Bei jedem Poll liefert das Portal Wunschzeit, Intervall, den laufenden Termin und den Zeitpunkt des letzten Erfolgs mit. Eine geänderte Policy wirkt deshalb ab dem nächsten Abruf, ohne dass ein Client neu ausgerollt werden muss.
 - Der Agent vergleicht das Portalergebnis mit seinem lokalen Zustand unter `/var/lib/raven-backup/` und lehnt einen Auftrag ab, solange der Termin bereits durch ein erfolgreiches Backup erfüllt ist. Der Auftrag erscheint dann als `SKIPPED`.
-- Nur ein ausdrücklich erzwungener Auftrag umgeht die Prüfung: das Kontrollkästchen **Intervall ignorieren (Force)** auf der Seite der Sicherung oder `--force` beim direkten Aufruf des Agenten.
+- Nur ein ausdrücklich erzwungener Auftrag umgeht die Prüfung: das Kontrollkästchen **Intervall ignorieren (Force)** auf der Seite der Sicherung oder `--force` beim Aufruf auf dem Server.
 
 Auch das Agent-Skript selbst wird über denselben Kanal aktuell gehalten: Der Agent meldet die Prüfsumme seiner Datei, und das Portal liefert bei Abweichung die aktuelle Fassung aus. Sie wird geprüft, atomar geschrieben und ab dem folgenden Lauf verwendet.
 
@@ -269,14 +269,17 @@ Applikationen stehen unter **Sicherungen** neben den Servern, ihre Policies unte
 
 ### Backup von Hand starten
 
-- **Weboberfläche:** „Backup jetzt starten“ auf der Seite der Applikation, für Administratoren und Viewer.
+- **Weboberfläche:** „Backup jetzt starten“ auf der Seite der Applikation, für Administratoren und Viewer; „Backup anfordern“ auf der Seite des ganzen Servers, für Administratoren.
 - **Auf dem Server selbst**, etwa durch einen anderen Agenten vor einem Update:
 
   ```bash
+  python3 /root/backup --force --wait                  # der ganze Server
   python3 /root/backup --list-applications
   python3 /root/backup --application goactive          # Exit 0 fertig, 2 Fehler, 3 eingereiht
   python3 /root/backup --application goactive --wait   # wartet auch auf einen eingereihten Auftrag
   ```
+
+  Der Agent fordert dafür einen Auftrag beim Portal an und bekommt damit seinen Zugang; das Portal muss also erreichbar sein. Läuft gerade ein Backup, kommt ein neues Server-Backup dahinter, damit es den Stand nach dem Aufruf enthält. Die Exit-Codes sind überall gleich.
 
 - **API** mit einem Token aus **Einstellungen → API-Tokens**, wahlweise auf eine Applikation beschränkt:
 
@@ -336,7 +339,7 @@ Server aus früheren Versionen melden sich noch mit einem dauerhaften Schlüssel
 3. **Shell wieder erlauben** trägt den Schlüssel wieder ein.
 
 - Schlüssel, die nicht RAVEN eingetragen hat, bleiben dabei unangetastet. Die Serverseite zeigt sie unter **Fremde Zugänge** mit Namen und Fingerabdruck; solange es einen gibt, hat dessen Besitzer weiterhin eine Shell. Ob ein Schlüssel von RAVEN stammt, entscheidet nicht der Kommentar, sondern die Liste der ausgestellten Tickets. Dort stehen auch Dateien, über die das Konto ohne Schlüssel Befehle ausführt, etwa eine eigene Crontab oder Dienste für systemd. Gesucht wird an den üblichen Stellen. War ein Server schon vor der Umstellung gekapert, ist ein neues Backup-Konto die sichere Lösung.
-- Nach der Umstellung geht jedes Backup über einen Auftrag im Portal. Ein Aufruf des Agenten von Hand ohne Auftrag hat keinen Zugang mehr.
+- Nach der Umstellung geht jedes Backup über einen Auftrag im Portal. `--force` auf dem Server fordert selbst einen an. `--preflight-only` meldet sich ohne Auftrag an und schlägt deshalb dort fehl; `--check-status` prüft die Verbindung zum Portal.
 - Auf dem RAVEN-Server müssen `python3` und `zstd` installiert sein, und der SSH-Dienst muss wie üblich auch `authorized_keys2` lesen.
 
 ### Server mit Hauptziel außerhalb

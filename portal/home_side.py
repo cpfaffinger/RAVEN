@@ -315,9 +315,9 @@ def running(uid: int) -> bool:
 def enter_shell_key(client: Any, line: str) -> None:
     """Let a server sign in with a key of its own again, in place of the one RAVEN knew.
 
-    One that came by ticket alone goes back to trying: the first connection and
-    the first backup happen before there is an order, and only an order brings
-    a ticket.
+    One that came by ticket alone goes back to trying: the bootstrap script
+    tests the connection before there is an order, and only an order brings a
+    ticket.
     """
     username = client["username"]
     # Nothing has changed yet if this takes too long, so the server can simply be set up again.

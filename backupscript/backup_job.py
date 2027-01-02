@@ -141,13 +141,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Backup auch dann ausfuehren, wenn das Intervall der Policy noch nicht abgelaufen ist",
+        help="Diesen Server jetzt sichern, auch wenn das Intervall der Policy noch nicht abgelaufen ist; "
+        "laeuft schon ein Backup, wird der Auftrag eingereiht",
     )
     parser.add_argument(
         "--application", "--app", metavar="KURZNAME",
         help="Eine Applikation dieses Servers sofort sichern; laeuft ein Server-Backup, wird der Auftrag eingereiht",
     )
-    parser.add_argument("--wait", action="store_true", help="Mit --application: auf einen eingereihten Auftrag warten")
+    parser.add_argument("--wait", action="store_true", help="Auf einen eingereihten Auftrag warten")
     parser.add_argument(
         "--list-applications", "--apps", action="store_true", help="Die Applikationen dieses Servers auflisten",
     )
@@ -647,8 +648,8 @@ def check_connection(cfg: dict[str, Any]) -> tuple[str, dict[str, str], str, int
         if "Permission denied" not in str(exc):
             raise
         raise RuntimeError(
-            "der Backup-Server laesst diesen Server nicht mehr direkt anmelden; nimmt er nur noch ueber den Empfaenger an, "
-            "das Backup im Portal anfordern") from exc
+            "der Backup-Server laesst diesen Server nicht direkt anmelden; nimmt er nur noch ueber den Empfaenger an, ist "
+            "das richtig so: Zugang gibt es dann je Auftrag, und --force fordert einen an") from exc
     lines = probe.stdout.splitlines()
     if len(lines) < 3:
         raise RuntimeError("ungueltige Antwort beim SSH-Preflight")
@@ -4532,6 +4533,70 @@ def list_applications(cfg: dict[str, Any]) -> int:
     return 0
 
 
+def acquire_lock_patiently(cfg: dict[str, Any]) -> Any | None:
+    """Take the run lock for somebody who called the agent, or return None while a backup runs."""
+    for attempt in range(APPLICATION_LOCK_ATTEMPTS):
+        # The minute poll holds the lock for a moment; a backup holds it for long.
+        handle = acquire_local_lock(cfg)
+        if handle is not None:
+            return handle
+        if attempt + 1 < APPLICATION_LOCK_ATTEMPTS:
+            time.sleep(1)
+    return None
+
+
+def follow_order(cfg: dict[str, Any], endpoint: str, order_id: int, wait: bool) -> int:
+    """Return how an order in the queue ends: 0 or 2, and 3 if nobody waits for it."""
+    if not wait:
+        return 3
+    deadline = time.monotonic() + APPLICATION_WAIT_SECONDS
+    while time.monotonic() < deadline:
+        time.sleep(10)
+        try:
+            state = status_api_post(cfg, endpoint, {})["run"]
+        except Exception as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code < 500:
+                raise
+            continue
+        if state["finished"]:
+            print(f"Auftrag {order_id}: {state['status']}, {state.get('message') or ''}", flush=True)
+            return 0 if state["status"] in {"success", "satisfied"} else 2
+    print(f"Auftrag {order_id} ist nach 24 Stunden noch nicht fertig.", file=sys.stderr)
+    return 3
+
+
+def order_server_backup(cfg: dict[str, Any], force: bool, wait: bool) -> tuple[dict[str, Any] | None, Any, int]:
+    """Get an order from the portal because somebody called the agent on the server itself.
+
+    Only an order brings access to the backup server. Returns it together with
+    the run lock if it can start at once. Otherwise it waits at the portal for
+    a free poll, and the last value is the exit code: 2 after a failure, 3 if
+    it waits, 0 if ``wait`` saw it through.
+    """
+    handle = acquire_lock_patiently(cfg)
+    try:
+        answer = status_api_post(
+            cfg, f"{str(cfg['status'].get('command_endpoint', '')).rstrip('/')}/trigger",
+            {"force": force, "claim": handle is not None, "features": AGENT_FEATURES})
+        if answer.get("action") == "backup":
+            return answer, handle, 0
+        order_id = int(answer["run"]["id"])
+        reason = (
+            "auf diesem Server laeuft gerade ein anderes Backup" if handle is None
+            else "im Portal laeuft gerade ein Cleanup fuer seine Policy"
+        )
+        if handle is not None:
+            # The poll that takes the order needs it.
+            handle.close()
+        print(f"Auftrag {order_id} ist eingereiht: {reason}. Er startet danach von selbst.", flush=True)
+        return None, None, follow_order(cfg, f"{command_endpoint(cfg, order_id)}/query", order_id, wait)
+    except Exception as exc:
+        if handle is not None:
+            handle.close()
+        print(f"Backup nicht gestartet: {portal_refusal(exc)}", file=sys.stderr)
+        return None, None, 2
+
+
 def start_application(cfg: dict[str, Any], slug: str, wait: bool) -> int:
     """Back up one application because somebody called the agent on the server itself.
 
@@ -4543,14 +4608,7 @@ def start_application(cfg: dict[str, Any], slug: str, wait: bool) -> int:
         if not APPLICATION_SLUG.fullmatch(slug):
             raise RuntimeError(f"ungueltiger Kurzname: {slug!r}")
         trigger = application_endpoint(cfg, "/trigger")
-        handle = None
-        for attempt in range(APPLICATION_LOCK_ATTEMPTS):
-            # The minute poll holds the lock for a moment; a backup holds it for long.
-            handle = acquire_local_lock(cfg)
-            if handle is not None:
-                break
-            if attempt + 1 < APPLICATION_LOCK_ATTEMPTS:
-                time.sleep(1)
+        handle = acquire_lock_patiently(cfg)
         try:
             answer = status_api_post(cfg, trigger, {"application": slug, "claim": handle is not None, "features": AGENT_FEATURES})
             if isinstance(answer.get("application_run"), dict):
@@ -4564,22 +4622,7 @@ def start_application(cfg: dict[str, Any], slug: str, wait: bool) -> int:
             else "auf diesem Server laeuft gerade ein anderes Backup"
         )
         print(f"Auftrag {order_id} fuer {slug} ist eingereiht: {reason}. Er startet danach von selbst.", flush=True)
-        if not wait:
-            return 3
-        deadline = time.monotonic() + APPLICATION_WAIT_SECONDS
-        while time.monotonic() < deadline:
-            time.sleep(10)
-            try:
-                state = status_api_post(cfg, application_endpoint(cfg, f"/runs/{order_id}/query"), {})["run"]
-            except Exception as exc:
-                if isinstance(exc, urllib.error.HTTPError) and exc.code < 500:
-                    raise
-                continue
-            if state["finished"]:
-                print(f"Auftrag {order_id}: {state['status']}, {state.get('message') or ''}", flush=True)
-                return 0 if state["status"] == "success" else 2
-        print(f"Auftrag {order_id} ist nach 24 Stunden noch nicht fertig.", file=sys.stderr)
-        return 3
+        return follow_order(cfg, application_endpoint(cfg, f"/runs/{order_id}/query"), order_id, wait)
     except Exception as exc:
         print(f"Applikations-Backup {slug} nicht gestartet: {portal_refusal(exc)}", file=sys.stderr)
         return 2
@@ -4621,16 +4664,29 @@ def main() -> int:
             return list_applications(cfg)
         if args.application:
             return start_application(cfg, args.application.strip().lower(), args.wait)
-        lock_handle = acquire_local_lock(cfg)
-        if lock_handle is None:
-            LOG.info("Backup-Agent ist bereits aktiv; dieser Aufruf wird uebersprungen")
-            return 0 if args.poll else 3
-        if args.poll:
-            try:
-                result = poll_portal(cfg, args.config)
-            except Exception as exc:
-                LOG.error("Portal-Polling fehlgeschlagen: %s", exc)
-                return 2
+        result: dict[str, Any] | None = None
+        if not args.poll:
+            due, reason = backup_due(cfg, None)
+            if not due and not args.force:
+                LOG.info("Backup uebersprungen: %s; mit --force laesst es sich trotzdem starten", reason)
+                notify_skipped(cfg, reason)
+                return 0
+            if bool(cfg.get("status", {}).get("enabled", False)):
+                result, lock_handle, code = order_server_backup(cfg, args.force, args.wait)
+                if result is None:
+                    return code
+        if result is None:
+            lock_handle = acquire_local_lock(cfg)
+            if lock_handle is None:
+                LOG.info("Backup-Agent ist bereits aktiv; dieser Aufruf wird uebersprungen")
+                return 0 if args.poll else 3
+            if args.poll:
+                try:
+                    result = poll_portal(cfg, args.config)
+                except Exception as exc:
+                    LOG.error("Portal-Polling fehlgeschlagen: %s", exc)
+                    return 2
+        if result is not None:
             portal_schedule = result.get("schedule") if isinstance(result.get("schedule"), dict) else None
             if result.get("action") != "backup":
                 if isinstance(result.get("application_run"), dict):
@@ -4673,11 +4729,7 @@ def main() -> int:
                 + warning_summary(report),
             )
             return 0
-        due, reason = backup_due(cfg, None)
-        if not due and not args.force:
-            LOG.info("Backup uebersprungen: %s; mit --force laesst es sich trotzdem starten", reason)
-            notify_skipped(cfg, reason)
-            return 0
+        # Without a portal there is nobody to order anything, and the agent signs in with its own key.
         attempted = True
         ATTEMPT_STARTED_AT = datetime.now(timezone.utc).isoformat()
         final_report = execute_backup(cfg, args.notify_success)

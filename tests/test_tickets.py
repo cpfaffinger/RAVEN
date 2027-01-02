@@ -567,6 +567,18 @@ class ServerTestCase(AgentTestCase):
 
 
 class ServerEndToEndTests(ServerTestCase):
+    def test_a_call_on_the_server_gets_its_own_ticket(self):
+        self.execute("DELETE FROM backup_commands")
+        (self.scratch / "state.json").write_text(json.dumps({"last_success_at": portal_core.now_iso()}))
+        with mock.patch.object(sys, "argv", ["backup_job.py", "--config", "agent.toml", "--force"]):
+            self.assertEqual(backup_job.main(), 0)
+        command = self.row("SELECT * FROM backup_commands")
+        self.assertEqual((command["reason"], command["status"]), ("local", "success"), command["message"])
+        self.assertTrue((self.folder / "backup_web" / command["run_id"] / ".backup-ok").exists())
+        self.assertIn("ticket", self.calls)
+        self.assertNotIn("poll", self.calls)
+        self.assertNotIn("raven-ticket", self.keys.read_text())
+
     def test_a_server_writes_straight_to_its_main_place(self):
         command = self.backup()
         self.assertEqual(command["status"], "success", command["message"])

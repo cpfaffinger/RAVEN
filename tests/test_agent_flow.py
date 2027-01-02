@@ -232,7 +232,8 @@ class HeldLockTests(AgentTestCase):
         poll_portal.assert_not_called()
         self.assertEqual(self.portal.requests, [])
 
-    def test_a_held_lock_without_poll_exits_three(self):
+    def test_a_held_lock_without_poll_or_portal_exits_three(self):
+        self.cfg["status"]["enabled"] = False
         backup_job.acquire_local_lock.return_value = None
         with mock.patch.object(backup_job, "execute_backup") as execute_backup:
             self.assertEqual(self.run_main(), 3)

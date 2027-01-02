@@ -18,7 +18,7 @@ from auth import audit, require_user, verify_csrf
 from rendering import policy_mail_summary, render
 from routes_copies import back, choose_target, main_place_message, target_choices
 from routes_dashboard import backup_entries
-from workers import client_schedule_state, policy_payload
+from workers import client_schedule_state, order_backup
 
 
 router = APIRouter()
@@ -238,15 +238,7 @@ def trigger_backup(request: Request, client_id: int, csrf_token: str = Form(...)
             "SELECT 1 FROM backup_commands WHERE client_id=? AND status='queued'", (client_id,)).fetchone()
         if queued or server_backups.running(connection, client_id):
             raise HTTPException(409, "Backup ist bereits queued oder aktiv")
-        command_id = connection.execute(
-            "INSERT INTO backup_commands(client_id,reason,status,force,due_at,policy_snapshot,"
-            "requested_by,requested_at) VALUES(?, 'manual', 'queued', ?, ?, ?, ?, ?)",
-            (
-                client_id, forced, client_schedule_state(connection, client)["current_slot"],
-                json.dumps(policy_payload(connection, client["policy_id"]), ensure_ascii=False),
-                user["id"], now_iso(),
-            ),
-        ).lastrowid
+        command_id = order_backup(connection, client, "manual", forced, user["id"])
     audit(request, "backup.trigger", client["slug"], f"command_id={command_id} force={forced}", user_id=user["id"])
     return back(page(client_id), (
         "Backup wurde beauftragt" if forced

@@ -142,6 +142,20 @@ def client_schedule_state(
     return state
 
 
+def order_backup(
+    connection: sqlite3.Connection, client: sqlite3.Row, reason: str, force: bool, user_id: int | None = None,
+) -> int:
+    """Queue a backup of a whole server because somebody asked for it, and return the order."""
+    return int(connection.execute(
+        "INSERT INTO backup_commands(client_id,reason,status,force,due_at,policy_snapshot,requested_by,requested_at) "
+        "VALUES(?,?,'queued',?,?,?,?,?)",
+        (
+            client["id"], reason, force, client_schedule_state(connection, client)["current_slot"],
+            json.dumps(policy_payload(connection, client["policy_id"]), ensure_ascii=False), user_id, now_iso(),
+        ),
+    ).lastrowid)
+
+
 def enqueue_due_schedules() -> None:
     local_now = backup_schedule.local_time(datetime.now().astimezone())
     with db() as connection:

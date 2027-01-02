@@ -760,6 +760,95 @@ class AgentPollTests(AgentTestCase):
         self.assertEqual(self.poll(script_sha256="xyz").status_code, 400)
 
 
+class AgentTriggerTests(AgentTestCase):
+    """A server orders the backup of itself."""
+
+    def trigger(self, agent=None, **body):
+        return self.http.post("/api/agent/commands/trigger", json={"force": True, "claim": True, "features": [], **body},
+                              headers=(agent or self.agent).headers)
+
+    def query(self, command_id, agent=None):
+        return self.http.post(f"/api/agent/commands/{command_id}/query", json={}, headers=(agent or self.agent).headers)
+
+    def test_only_an_agent_may_ask(self):
+        self.assertEqual(self.http.post("/api/agent/commands/trigger", json={}).status_code, 401)
+        self.execute("UPDATE clients SET active=0")
+        self.assertEqual(self.trigger().status_code, 401)
+        self.assertEqual(self.count("backup_commands"), 0)
+
+    def test_an_order_is_handed_out_at_once_like_one_from_a_poll(self):
+        answer = self.trigger().json()
+        command = self.command(answer["command_id"])
+        self.assertEqual((command["client_id"], command["reason"], command["status"], command["force"], command["requested_by"]),
+                         (self.agent.id, "local", "claimed", 1, None))
+        self.assertEqual(answer["action"], "backup")
+        self.execute("UPDATE backup_commands SET status='queued'")
+        polled = self.poll(features=[]).json()
+        self.assertEqual(set(polled) - set(answer), {"server_time"})
+        self.assertEqual({key: answer[key] for key in ("policy", "direct", "receiver", "force", "reason")},
+                         {key: polled[key] for key in ("policy", "direct", "receiver", "force", "reason")})
+        self.assertIn(self.agent.slug, self.row("SELECT * FROM audit_log WHERE action='backup.trigger'")["details"])
+
+    def test_the_ticket_stays_the_only_way_in(self):
+        self.execute("UPDATE clients SET receiver='only'")
+        self.assertEqual(self.trigger(features=["receiver"]).json()["receiver"], "only")
+        self.assertEqual(self.row("SELECT receiver FROM clients WHERE id=?", self.agent.id)["receiver"], "only")
+
+    def test_an_order_that_waits_already_is_taken_and_forced(self):
+        waiting = self.add_command(self.agent.id)
+        self.assertEqual(self.trigger().json()["command_id"], waiting)
+        self.assertEqual(self.command(waiting)["force"], 1)
+        self.assertEqual(self.count("backup_commands"), 1)
+
+    def test_during_a_backup_the_order_goes_behind_it(self):
+        running = self.add_command(self.agent.id, status="running")
+        answer = self.trigger(claim=False).json()
+        self.assertEqual((answer["action"], answer["run"]["status"], answer["run"]["finished"]), ("none", "queued", False))
+        self.assertNotEqual(answer["run"]["id"], running)
+        self.assertEqual(self.command(running)["status"], "running")
+        # Asking again adds nothing.
+        self.assertEqual(self.trigger(claim=False).json()["run"]["id"], answer["run"]["id"])
+
+    def test_what_a_dead_agent_left_behind_does_not_stand_in_the_way(self):
+        dead = self.add_command(self.agent.id, status="running")
+        self.assertEqual(self.trigger().json()["action"], "backup")
+        self.assertEqual(self.command(dead)["status"], "failure")
+
+    def test_an_order_taken_and_never_begun_is_handed_out_again(self):
+        taken = self.add_command(self.agent.id, status="claimed", claimed_at=core.now_iso())
+        self.assertEqual(self.trigger().json()["command_id"], taken)
+
+    def test_it_waits_for_a_cleanup_of_its_policy(self):
+        self.insert("policy_cleanup_runs", policy_id=self.default_policy_id(), policy_name="x", status="running",
+                    requested_at=core.now_iso())
+        answer = self.trigger().json()
+        self.assertEqual((answer["action"], answer["run"]["status"]), ("none", "queued"))
+
+    def test_a_paused_backup_can_be_asked_for_and_none_cannot(self):
+        self.execute("UPDATE server_backups SET active=0")
+        self.assertEqual(self.trigger().json()["action"], "backup")
+        self.execute("DELETE FROM backup_commands")
+        self.execute("DELETE FROM server_backups")
+        response = self.trigger()
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("keine Sicherung", response.text)
+        self.assertEqual(self.count("backup_commands"), 0)
+
+    def test_a_server_sees_only_its_own_orders(self):
+        command = self.trigger().json()["command_id"]
+        self.assertFalse(self.query(command).json()["run"]["finished"])
+        self.assertEqual(self.query(command, self.other).status_code, 404)
+        self.set_command_state(command, status="success", run_id="20260101000000000", message="fertig")
+        run = self.query(command).json()["run"]
+        self.assertEqual((run["status"], run["finished"], run["message"]), ("success", True, "fertig"))
+
+    def test_the_pages_say_where_the_order_came_from(self):
+        self.trigger()
+        admin = self.session("admin")
+        for path in (f"/clients/{self.agent.id}/backup?tab=history", "/processes?tab=runs"):
+            self.assertIn("Aufruf am Server", admin.get(path).text)
+
+
 class AgentCommandStateTests(AgentTestCase):
     def test_running_records_the_start(self):
         command_id = self.add_command(self.agent.id, status="claimed")

@@ -30,7 +30,7 @@ from core import (
 )
 from auth import audit
 from storage import StorageError
-from workers import NO_POLICY, client_schedule_state, close_dead_run, policy_payload, policy_schedule
+from workers import NO_POLICY, client_schedule_state, close_dead_run, order_backup, policy_payload, policy_schedule
 
 
 router = APIRouter()
@@ -216,6 +216,39 @@ def authenticated_agent(request: Request) -> sqlite3.Row:
     return client
 
 
+def settle_runs(connection: sqlite3.Connection, client_id: int, claimed_before: str) -> None:
+    """Close what an agent left open. It holds its run lock, so nothing of this host can still be running."""
+    message = "Agent hat den Lauf ohne Abschlussmeldung beendet"
+    close_dead_run(connection, client_id, message)
+    applications.close_dead_runs(connection, client_id, message)
+    server_backups.release_claims(connection, client_id, claimed_before)
+
+
+def claim_command(connection: sqlite3.Connection, client_id: int, features: Any) -> dict[str, Any] | None:
+    """Hand the waiting order for the backup of a server to its agent, unless its policy is being cleaned up."""
+    client = server_backups.load_client(connection, client_id)
+    command = connection.execute(
+        "SELECT * FROM backup_commands WHERE client_id=? AND status='queued' AND NOT EXISTS "
+        "(SELECT 1 FROM policy_cleanup_runs WHERE policy_id=? AND status IN ('queued','running')) ORDER BY id LIMIT 1",
+        (client_id, client["policy_id"]),
+    ).fetchone()
+    if not command:
+        return None
+    connection.execute("UPDATE backup_commands SET status='claimed',claimed_at=? WHERE id=?", (now_iso(), command["id"]))
+    holder = application_inventory.load_holder(connection, application_inventory.SERVER, client_id)
+    return {
+        "action": "backup",
+        "command_id": command["id"],
+        "reason": command["reason"],
+        "force": bool(command["force"]),
+        "due_at": command["due_at"],
+        "requested_at": command["requested_at"],
+        "policy": json.loads(command["policy_snapshot"]) if command["policy_snapshot"] else None,
+        "direct": bool(holder and applications.direct_target(connection, holder)),
+        "receiver": home_side.expected(client, features),
+    }
+
+
 @router.post("/api/agent/poll")
 async def agent_poll(request: Request):
     raw_agent_token = bearer(request)
@@ -251,36 +284,16 @@ async def agent_poll(request: Request):
             "reported_hostname=NULL,reported_hostname_at=NULL WHERE id=?",
             (now_iso(), reported_mariadb, reported_script_sha256, client["id"]),
         )
-        # The agent polls only while it holds its run lock, so nothing of this
-        # host can still be running when a poll arrives.
-        close_dead_run(connection, client["id"], "Agent hat den Lauf ohne Abschlussmeldung beendet")
-        applications.close_dead_runs(
-            connection, client["id"], "Agent hat den Lauf ohne Abschlussmeldung beendet"
-        )
-        server_backups.release_claims(connection, client["id"], claimed_cutoff)
-        server = server_backups.load_client(connection, client["id"])
-        cleanup_active = connection.execute(
-            "SELECT 1 FROM policy_cleanup_runs WHERE policy_id=? AND status IN ('queued','running')",
-            (server["policy_id"],),
-        ).fetchone()
-        command = None if cleanup_active else connection.execute(
-            "SELECT * FROM backup_commands WHERE client_id=? AND status='queued' ORDER BY id LIMIT 1",
-            (client["id"],),
-        ).fetchone()
-        if command:
-            connection.execute(
-                "UPDATE backup_commands SET status='claimed',claimed_at=? WHERE id=? AND status='queued'",
-                (now_iso(), command["id"]),
-            )
+        # The agent polls only while it holds its run lock.
+        settle_runs(connection, client["id"], claimed_cutoff)
+        features = data.get("features")
+        command = claim_command(connection, client["id"], features)
         # The server backup goes first; an application only gets a poll that has none.
         # An agent that does not know applications would lose the order.
-        features = data.get("features")
         application_run = None
         if not command and isinstance(features, list) and applications.AGENT_FEATURE in features:
             application_run = applications.claim_run(connection, client["id"])
         client = server_backups.load_client(connection, client["id"])
-        owner = application_inventory.load_holder(connection, application_inventory.SERVER, client["id"]) if command else None
-        direct = bool(owner and applications.direct_target(connection, owner))
         schedule_state = client_schedule_state(connection, client)
     # The schedule travels with every poll so a policy change reaches the agent
     # on its next request, without waiting for a configuration rewrite.
@@ -288,19 +301,8 @@ async def agent_poll(request: Request):
         "action": "none",
         "server_time": now_iso(),
         "schedule": schedule_state,
+        **(command or {}),
     }
-    if command:
-        response.update({
-            "action": "backup",
-            "command_id": command["id"],
-            "reason": command["reason"],
-            "force": bool(command["force"]),
-            "due_at": command["due_at"],
-            "requested_at": command["requested_at"],
-            "policy": json.loads(command["policy_snapshot"]) if command["policy_snapshot"] else None,
-            "direct": direct,
-            "receiver": home_side.expected(client, data.get("features")),
-        })
     if application_run:
         response["application_run"] = {**application_run, "receiver": home_side.expected(client, features)}
     script_update = agent_script_update(reported_script_sha256)
@@ -331,6 +333,61 @@ def slot_already_covered(connection: sqlite3.Connection, command: sqlite3.Row) -
     row = connection.execute("SELECT last_success_at FROM clients WHERE id=?", (command["client_id"],)).fetchone()
     last_success = parsed_timestamp(row["last_success_at"]) if row else None
     return due_at is not None and last_success is not None and last_success >= due_at
+
+
+def public_command(command: sqlite3.Row) -> dict[str, Any]:
+    return {"id": int(command["id"]), "status": command["status"], "finished": command["status"] not in OPEN_COMMANDS,
+            "message": command["message"]}
+
+
+@router.post("/api/agent/commands/trigger")
+async def agent_command_trigger(request: Request):
+    """Order the backup of a whole server from the server itself, see ``agent_application_trigger``.
+
+    The answer with an order is the one a poll gives. An order that has not
+    begun is taken over. One that runs has read part of the server already, so
+    a new one goes behind it: whoever asks wants things as they are now.
+    """
+    client = authenticated_agent(request)
+    data = await agent_json(request)
+    force = data.get("force") is True
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        client = server_backups.load_client(connection, client["id"])
+        if client["policy_id"] is None:
+            raise HTTPException(409, "Dieser Server hat im Portal keine Sicherung")
+        claim = data.get("claim") is True
+        if claim:
+            # Nobody else holds the lock, so an order that was taken is not going to begin any more.
+            settle_runs(connection, client["id"], (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat())
+        waiting = connection.execute(
+            "SELECT id FROM backup_commands WHERE client_id=? AND status='queued' ORDER BY id LIMIT 1", (client["id"],)
+        ).fetchone()
+        if waiting:
+            command_id = int(waiting["id"])
+            connection.execute("UPDATE backup_commands SET force=MAX(force,?) WHERE id=?", (force, command_id))
+        else:
+            try:
+                command_id = order_backup(connection, client, "local", force)
+            except RuntimeError as exc:
+                raise HTTPException(409, str(exc)) from exc
+        order = claim_command(connection, client["id"], data.get("features")) if claim else None
+        run = connection.execute("SELECT * FROM backup_commands WHERE id=?", (command_id,)).fetchone()
+        schedule = client_schedule_state(connection, client)
+    audit(request, "backup.trigger", client["slug"], f"command_id={command_id} force={force} via=server:{client['slug']}")
+    return JSONResponse({"action": "none", "run": public_command(run), "schedule": schedule, **(order or {})})
+
+
+@router.post("/api/agent/commands/{command_id}/query")
+async def agent_command_query(request: Request, command_id: int):
+    """Tell a waiting call on the server how its order is doing."""
+    client = authenticated_agent(request)
+    with db() as connection:
+        command = connection.execute(
+            "SELECT * FROM backup_commands WHERE id=? AND client_id=?", (command_id, client["id"])).fetchone()
+    if not command:
+        raise HTTPException(404, "Command not found")
+    return JSONResponse({"run": public_command(command)})
 
 
 @router.post("/api/agent/commands/{command_id}")

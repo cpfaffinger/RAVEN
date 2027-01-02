@@ -376,7 +376,7 @@ print("Onboarding, Preflight und Portal-Heartbeat erfolgreich.")
 if result.get("run_initial_backup"):
     print("Initiales Backup wird gestartet ...")
     subprocess.run(
-        ["/usr/bin/python3", str(backup_path), "--config", str(config_path), "--force"],
+        ["/usr/bin/python3", str(backup_path), "--config", str(config_path), "--force", "--wait"],
         check=True,
     )
     print("Initiales Backup erfolgreich.")
