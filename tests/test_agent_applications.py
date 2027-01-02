@@ -384,6 +384,79 @@ class LocalServerBackupTests(ApplicationAgentTestCase):
         self.assertEqual(self.portal.bodies(TRIGGER_URL), [])
 
 
+class CheckOnlyTests(ApplicationAgentTestCase):
+    """--preflight-only looks at everything that needs no access to the backup server and tells only the caller."""
+
+    call = LocalCallTests.call
+
+    def setUp(self):
+        super().setUp()
+        self.portal.answers[APP_URL] = {"applications": []}
+        self.banner = b"SSH-2.0-OpenSSH_10.0\r\n"
+        self.connect = self.start(mock.patch.object(backup_job.socket, "create_connection"))
+        self.connect.return_value.__enter__.return_value.recv.side_effect = lambda _size: self.banner
+
+    def assert_nobody_was_told(self):
+        self.send_mail.assert_not_called()
+        self.assertEqual({url for url, _body in self.portal.requests} - {APP_URL}, set())
+        self.assertEqual(self.host.remote_commands, [])
+        self.assertEqual(self.host.pipelines, [])
+
+    def test_a_good_server_passes_without_signing_in(self):
+        code, output = self.call("--preflight-only")
+        self.assertEqual(code, 0, output)
+        self.assertIn("1000 B", output)
+        self.assertIn("--force", output)
+        self.assertEqual(self.connect.call_args.args[0], ("target.test", 22))
+        self.assert_nobody_was_told()
+
+    def test_every_problem_is_named_and_none_is_mailed(self):
+        self.portal.answers[APP_URL] = 401
+        self.banner = b""
+        self.source.rmdir()
+        code, output = self.call("--preflight-only")
+        self.assertEqual(code, 2)
+        self.assertIn("abgelehnt", output)
+        self.assertIn("kein SSH-Dienst", output)
+        self.assertIn(str(self.source), output)
+        self.assertNotIn("Traceback", output)
+        self.assert_nobody_was_told()
+
+    def test_a_server_without_a_backup_is_told_so(self):
+        self.cfg["backup"].update({"policy_id": 0, "sources": []})
+        code, output = self.call("--preflight-only")
+        self.assertEqual(code, 0, output)
+        self.assertIn("keine Sicherung", output)
+        self.assertNotIn("--force", output)
+
+    def test_a_backup_server_out_of_reach_fails_the_check(self):
+        self.connect.side_effect = TimeoutError("timed out")
+        code, output = self.call("--preflight-only")
+        self.assertEqual(code, 2)
+        self.assertIn("timed out", output)
+        self.assert_nobody_was_told()
+
+    def test_a_database_that_refuses_is_named_but_a_backup_would_still_run(self):
+        self.cfg["backup"]["postgresql_databases_enabled"] = True
+        refused = {"instance": "Docker-Container shop-db", "reason": "password required"}
+        with mock.patch.object(backup_job, "postgres_instances", return_value=([], [refused])):
+            code, output = self.call("--preflight-only")
+        self.assertEqual(code, 0, output)
+        self.assertIn("Docker-Container shop-db", output)
+        self.assertIn("password required", output)
+
+    def test_an_agent_without_a_portal_signs_in_with_its_own_key(self):
+        self.cfg["status"]["enabled"] = False
+        self.assertEqual(self.call("--preflight-only")[0], 0)
+        self.assertTrue(self.host.remote_commands[0].startswith("hostname;"))
+        self.cfg["backup"]["min_remote_free_bytes"] = 10 ** 18
+        code, output = self.call("--preflight-only")
+        self.assertEqual(code, 2)
+        self.assertIn("zu wenig freier Zielspeicher", output)
+        self.assertEqual(self.portal.requests, [])
+        self.send_mail.assert_not_called()
+
+
 class SelectionTests(unittest.TestCase):
     def test_all_wins_over_a_name_whatever_the_order(self):
         for sources in ([source("mariadb", "a"), source("mariadb", "*")], [source("mariadb", "*"), source("mariadb", "a")]):

@@ -339,7 +339,7 @@ Server aus früheren Versionen melden sich noch mit einem dauerhaften Schlüssel
 3. **Shell wieder erlauben** trägt den Schlüssel wieder ein.
 
 - Schlüssel, die nicht RAVEN eingetragen hat, bleiben dabei unangetastet. Die Serverseite zeigt sie unter **Fremde Zugänge** mit Namen und Fingerabdruck; solange es einen gibt, hat dessen Besitzer weiterhin eine Shell. Ob ein Schlüssel von RAVEN stammt, entscheidet nicht der Kommentar, sondern die Liste der ausgestellten Tickets. Dort stehen auch Dateien, über die das Konto ohne Schlüssel Befehle ausführt, etwa eine eigene Crontab oder Dienste für systemd. Gesucht wird an den üblichen Stellen. War ein Server schon vor der Umstellung gekapert, ist ein neues Backup-Konto die sichere Lösung.
-- Nach der Umstellung geht jedes Backup über einen Auftrag im Portal. `--force` auf dem Server fordert selbst einen an. `--preflight-only` meldet sich ohne Auftrag an und schlägt deshalb dort fehl; `--check-status` prüft die Verbindung zum Portal.
+- Nach der Umstellung geht jedes Backup über einen Auftrag im Portal. `--force` auf dem Server fordert selbst einen an. `--preflight-only` prüft ohne Anmeldung, ob ein Backup starten könnte: Portal, Backup-Server, Datenbanken und Größe. Das Ergebnis steht nur im Terminal, ohne Mail und ohne Eintrag im Portal. Anmeldung und freier Platz zeigen sich erst mit einem Auftrag.
 - Auf dem RAVEN-Server müssen `python3` und `zstd` installiert sein, und der SSH-Dienst muss wie üblich auch `authorized_keys2` lesen.
 
 ### Server mit Hauptziel außerhalb

@@ -133,7 +133,11 @@ def format_size(value: int, *, signed: bool = False) -> str:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="/root/backup-job.toml")
-    parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument(
+        "--preflight-only", action="store_true",
+        help="Nur pruefen, ob ein Backup starten koennte: Portal, Backup-Server, Datenbanken und Groesse; "
+        "das Ergebnis steht nur hier",
+    )
     parser.add_argument("--check-status", action="store_true", help="Portal-Verbindung testen, ohne Backup zu starten")
     parser.add_argument("--poll", action="store_true", help="Zentralen Backup-Auftrag abfragen und gegebenenfalls ausfuehren")
     parser.add_argument("--test-email", action="store_true")
@@ -622,14 +626,9 @@ def check_source(cfg: dict[str, Any]) -> str:
     return actual_source
 
 
-def check_connection(cfg: dict[str, Any]) -> tuple[str, dict[str, str], str, int]:
-    """Check that this is the onboarded host and that SSH ends at the expected account of the backup server.
-
-    Returns the own host name, the checked SSH values, the home on the target
-    and the free bytes there.
-    """
+def check_ssh_alias(cfg: dict[str, Any]) -> dict[str, str]:
+    """Check that the SSH configuration leads to the expected account and return host name, user and port."""
     backup = cfg["backup"]
-    actual_source = check_source(cfg)
     target = str(backup["ssh_target"])
     effective = effective_ssh_config(target)
     expected_values = {
@@ -641,7 +640,18 @@ def check_connection(cfg: dict[str, Any]) -> tuple[str, dict[str, str], str, int
         actual = effective.get(key)
         if actual != expected:
             raise RuntimeError(f"SSH-Alias {target!r}: {key}={actual!r}, erwartet {expected!r}")
+    return expected_values
 
+
+def check_connection(cfg: dict[str, Any]) -> tuple[str, dict[str, str], str, int]:
+    """Check that this is the onboarded host and that SSH ends at the expected account of the backup server.
+
+    Returns the own host name, the checked SSH values, the home on the target
+    and the free bytes there.
+    """
+    backup = cfg["backup"]
+    actual_source = check_source(cfg)
+    expected_values = check_ssh_alias(cfg)
     try:
         probe = ssh(cfg, "hostname; pwd; df -PB1 . | tail -n 1", capture=True, timeout=60)
     except RuntimeError as exc:
@@ -679,7 +689,8 @@ def check_free_space(cfg: dict[str, Any], available_bytes: int, estimated_bytes:
     return minimum_free
 
 
-def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
+def inspect_source(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Look at everything on this host that a run depends on, without the place the backup goes to."""
     backup = cfg["backup"]
     mariadb_policy_databases, mariadb_policy_users = mariadb_policy_flags(backup)
     # Whether the host runs a MariaDB of its own is asked now, not taken from
@@ -738,8 +749,33 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
     if bool(backup.get("postgresql_databases_enabled", False)):
         for instance in postgres:
             database_estimated_bytes += estimated_database_bytes(instance, postgres_database_inventory)
-    estimated_upper_bound = source_estimated_bytes + database_estimated_bytes
-    remote_home = str(backup["expected_remote_home"])
+    return {
+        "source": actual_source,
+        "estimated_upper_bound": source_estimated_bytes + database_estimated_bytes,
+        "mariadb_version": version,
+        "mariadb_enabled": mariadb_enabled,
+        "mariadb_databases_enabled": mariadb_databases_enabled,
+        "mariadb_users_enabled": mariadb_users_enabled,
+        "mariadb_instances": mariadb_containers,
+        "mariadb_skipped": mariadb_skipped,
+        "postgresql_instances": postgres,
+        "postgresql_skipped": postgres_skipped,
+        "docker_volumes": volumes,
+        "mariadb_text": ", ".join(
+            ([f"lokal {version}"] if mariadb_enabled and mariadb_containers else [version])
+            + [f"{item['label']} {item['version']}" for item in mariadb_containers]
+        ) if mariadb_enabled or mariadb_containers else (
+            "keine Instanz gefunden" if mariadb_policy_databases or mariadb_policy_users else "deaktiviert"
+        ),
+        "postgresql_text": ", ".join(f"{item['label']} {item['version']}" for item in postgres)
+        or ("keine Instanz gefunden" if postgresql_enabled else "deaktiviert"),
+    }
+
+
+def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
+    found = inspect_source(cfg)
+    estimated_upper_bound = found["estimated_upper_bound"]
+    remote_home = str(cfg["backup"]["expected_remote_home"])
     if cfg.get("direct") and direct_ready(cfg, estimated_upper_bound):
         place = cfg["direct"]["target"]
     else:
@@ -751,31 +787,9 @@ def preflight(cfg: dict[str, Any]) -> dict[str, Any]:
         )
     LOG.info(
         "Preflight OK: source=%s target=%s estimated=%s mariadb=%s postgresql=%s",
-        actual_source,
-        place,
-        format_size(estimated_upper_bound),
-        ", ".join(
-            ([f"lokal {version}"] if mariadb_enabled and mariadb_containers else [version])
-            + [f"{item['label']} {item['version']}" for item in mariadb_containers]
-        ) if mariadb_enabled or mariadb_containers else (
-            "keine Instanz gefunden" if mariadb_policy_databases or mariadb_policy_users else "deaktiviert"
-        ),
-        ", ".join(f"{item['label']} {item['version']}" for item in postgres)
-        or ("keine Instanz gefunden" if postgresql_enabled else "deaktiviert"),
+        found["source"], place, format_size(estimated_upper_bound), found["mariadb_text"], found["postgresql_text"],
     )
-    return {
-        "remote_home": remote_home,
-        "estimated_upper_bound": estimated_upper_bound,
-        "mariadb_version": version,
-        "mariadb_enabled": mariadb_enabled,
-        "mariadb_databases_enabled": mariadb_databases_enabled,
-        "mariadb_users_enabled": mariadb_users_enabled,
-        "mariadb_instances": mariadb_containers,
-        "mariadb_skipped": mariadb_skipped,
-        "postgresql_instances": postgres,
-        "postgresql_skipped": postgres_skipped,
-        "docker_volumes": volumes,
-    }
+    return {**found, "remote_home": remote_home}
 
 
 def post_status(cfg: dict[str, Any], event: str, payload: dict[str, Any]) -> bool:
@@ -4533,6 +4547,69 @@ def list_applications(cfg: dict[str, Any]) -> int:
     return 0
 
 
+def check_backup_server(cfg: dict[str, Any]) -> str:
+    """See whether SSH answers at the backup server, without signing in.
+
+    Access comes with an order. A login without one is refused, and a few of
+    those may get this host banned there.
+    """
+    expected = check_ssh_alias(cfg)
+    place = f"{expected['hostname']}:{expected['port']}"
+    with socket.create_connection((expected["hostname"], int(expected["port"])), timeout=20) as connection:
+        if not connection.recv(64).startswith(b"SSH-"):
+            raise RuntimeError(f"an {place} antwortet kein SSH-Dienst")
+    return f"{place} ist erreichbar; Anmeldung und freier Platz zeigen sich erst mit einem Auftrag"
+
+
+def check_only(cfg: dict[str, Any]) -> int:
+    """Tell a person on this server whether a backup could start: 0 if so, else 2.
+
+    No backup is at stake, so neither the portal nor anybody by mail hears of
+    the outcome. Every check runs, for all problems to show at once.
+    """
+    with_portal = bool(cfg.get("status", {}).get("enabled", False))
+    found: dict[str, Any] = {}
+
+    def portal() -> str:
+        # Reads only. A heartbeat would cover up the last report of a backup.
+        status_api_post(cfg, application_endpoint(cfg), {})
+        return "erreichbar, Token gueltig"
+
+    def own_login() -> str:
+        available_bytes = check_connection(cfg)[3]
+        check_free_space(cfg, available_bytes, int(found.get("estimated_upper_bound", 0)))
+        return f"Anmeldung klappt, {format_size(available_bytes)} frei"
+
+    def source() -> str:
+        found.update(inspect_source(cfg))
+        return (
+            f"{found['source']}, hoechstens {format_size(found['estimated_upper_bound'])}; "
+            f"MariaDB: {found['mariadb_text']}; PostgreSQL: {found['postgresql_text']}"
+        )
+
+    checks: list[tuple[str, Callable[[], str]]] = [("Dieser Server", source)]
+    checks += [("Portal", portal), ("Backup-Server", lambda: check_backup_server(cfg))] if with_portal else [
+        ("Backup-Server", own_login)]
+    failed = False
+    for name, check in checks:
+        try:
+            print(f"OK      {name}: {check()}", flush=True)
+        except Exception as exc:
+            failed = True
+            LOG.debug("Pruefung %s", name, exc_info=True)
+            print(f"FEHLER  {name}: {portal_refusal(exc)}", flush=True)
+    for item in found.get("mariadb_skipped", []) + found.get("postgresql_skipped", []):
+        print(f"ACHTUNG {item['instance']} wuerde nicht gesichert: {item['reason']}", flush=True)
+    if failed:
+        print("So kann kein vollstaendiges Backup starten.", flush=True)
+        return 2
+    if cfg["backup"].get("policy_id") == 0:
+        print("Im Portal ist fuer diesen Server noch keine Sicherung angelegt.", flush=True)
+    else:
+        print("Ein Backup kann starten, sofort mit --force.", flush=True)
+    return 0
+
+
 def acquire_lock_patiently(cfg: dict[str, Any]) -> Any | None:
     """Take the run lock for somebody who called the agent, or return None while a backup runs."""
     for attempt in range(APPLICATION_LOCK_ATTEMPTS):
@@ -4649,8 +4726,7 @@ def main() -> int:
             LOG.info("Testmail versendet")
             return 0
         if args.preflight_only:
-            preflight(cfg)
-            return 0
+            return check_only(cfg)
         if args.check_status:
             if not post_status(
                 cfg,
