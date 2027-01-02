@@ -257,11 +257,7 @@ async def agent_poll(request: Request):
         applications.close_dead_runs(
             connection, client["id"], "Agent hat den Lauf ohne Abschlussmeldung beendet"
         )
-        connection.execute(
-            "UPDATE backup_commands SET status='queued',claimed_at=NULL,message='Claim timeout; erneut freigegeben' "
-            "WHERE client_id=? AND status='claimed' AND claimed_at<?",
-            (client["id"], claimed_cutoff),
-        )
+        server_backups.release_claims(connection, client["id"], claimed_cutoff)
         server = server_backups.load_client(connection, client["id"])
         cleanup_active = connection.execute(
             "SELECT 1 FROM policy_cleanup_runs WHERE policy_id=? AND status IN ('queued','running')",

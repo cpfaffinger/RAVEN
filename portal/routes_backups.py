@@ -64,6 +64,12 @@ def backup_new(request: Request, client: str = ""):
     })
 
 
+def next_start(connection: sqlite3.Connection, client_id: int) -> str:
+    """Say when the schedule starts the next backup; one that is due does not wait for its time."""
+    schedule = client_schedule_state(connection, server_backups.load_client(connection, client_id))
+    return "in den nächsten Minuten" if schedule["ready"] else f"am {schedule['next_due_display']}"
+
+
 @router.post("/backups/new")
 def backup_create(request: Request, client_id: int = Form(...), policy_id: int = Form(...), csrf_token: str = Form(...)):
     user = require_user(request, admin=True)
@@ -78,9 +84,10 @@ def backup_create(request: Request, client_id: int = Form(...), policy_id: int =
             server_backups.create(connection, client_id, policy_id)
         except server_backups.BackupError as exc:
             raise HTTPException(409, str(exc)) from exc
+        start = next_start(connection, client_id)
     audit(request, "server_backup.create", client["slug"], f"policy={policy['name']}", user_id=user["id"])
     return back(page(client_id), (
-        "Sicherung angelegt; das erste Backup startet in den nächsten Minuten" if client_already_deployed(client)
+        f"Sicherung angelegt; das nächste Backup startet {start}" if client_already_deployed(client)
         else "Sicherung angelegt; das erste Backup startet, sobald der Agent ausgeliefert ist"))
 
 
@@ -187,9 +194,10 @@ def backup_active(request: Request, client_id: int, active: int = Form(...), csr
         connection.execute("BEGIN IMMEDIATE")
         client = require_backup(connection, client_id)
         server_backups.set_active(connection, client_id, bool(active))
+        start = next_start(connection, client_id)
     audit(request, "server_backup.resume" if active else "server_backup.pause", client["slug"], user_id=user["id"])
     return back(page(client_id), (
-        "Sicherung fortgesetzt; ein verpasster Termin wird jetzt nachgeholt" if active
+        f"Sicherung fortgesetzt; das nächste Backup startet {start}" if active
         else "Sicherung pausiert; bis zum Fortsetzen gibt es nur Backups auf Anforderung und keinen Alarm"))
 
 

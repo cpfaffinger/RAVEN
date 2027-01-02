@@ -61,7 +61,14 @@ def create(connection: sqlite3.Connection, client_id: int, policy_id: int) -> No
         )
     except sqlite3.IntegrityError as exc:
         raise BackupError("Dieser Server hat bereits eine Sicherung; je Server gibt es höchstens eine") from exc
+    allow_retry(connection, client_id)
     renew_config(connection, client_id)
+
+
+def allow_retry(connection: sqlite3.Connection, client_id: int) -> None:
+    """Let the current slot start once more even if it has failed before; somebody just asked for backups."""
+    connection.execute(
+        "UPDATE backup_commands SET schedule_key=NULL WHERE client_id=? AND status IN ('failure','skipped')", (client_id,))
 
 
 def assign_policy(connection: sqlite3.Connection, client_id: int, policy_id: int) -> None:
@@ -72,13 +79,26 @@ def assign_policy(connection: sqlite3.Connection, client_id: int, policy_id: int
 
 def set_active(connection: sqlite3.Connection, client_id: int, active: bool) -> None:
     """Pause a backup or let it go on. A run that has begun is finished either way."""
-    connection.execute(
+    changed = connection.execute(
         "UPDATE server_backups SET active=?,since=CASE WHEN ? THEN ? ELSE since END,updated_at=? "
-        "WHERE client_id=? AND active<>?", (active, active, now_iso(), now_iso(), client_id, active))
+        "WHERE client_id=? AND active<>?", (active, active, now_iso(), now_iso(), client_id, active)).rowcount
+    if active and changed:
+        allow_retry(connection, client_id)
     if not active:
         # Taken back, not refused: the same slot may come up again once the backup goes on.
         connection.execute(
             "DELETE FROM backup_commands WHERE client_id=? AND status='queued' AND reason='schedule'", (client_id,))
+
+
+def release_claims(connection: sqlite3.Connection, client_id: int, before: str) -> None:
+    """Offer orders again that an agent took and never began, unless their backup was paused since."""
+    connection.execute(
+        "DELETE FROM backup_commands WHERE client_id=? AND status='claimed' AND claimed_at<? AND reason='schedule' "
+        "AND NOT EXISTS (SELECT 1 FROM server_backups g WHERE g.client_id=backup_commands.client_id AND g.active=1)",
+        (client_id, before))
+    connection.execute(
+        "UPDATE backup_commands SET status='queued',claimed_at=NULL,message='Claim timeout; erneut freigegeben' "
+        "WHERE client_id=? AND status='claimed' AND claimed_at<?", (client_id, before))
 
 
 def running(connection: sqlite3.Connection, client_id: int) -> bool:

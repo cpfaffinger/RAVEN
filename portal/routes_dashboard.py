@@ -501,6 +501,10 @@ def server_state(client: dict[str, Any], result: dict[str, Any], awaited: bool) 
     if not client["backup_active"]:
         return "paused", "Pausiert"
     if not awaited:
+        # Nothing to wait for any more once the awaited one has failed.
+        since, last = parsed_timestamp(client["backup_since"]), parsed_timestamp(client["last_event_at"])
+        if client["last_event"] == "failure" and since and last and last >= since:
+            return STATE_VIEWS["ERROR"]
         return "waiting", f"Wartet auf das {'nächste' if client['last_success_at'] else 'erste'} Backup"
     return STATE_VIEWS.get(str(result.get("status") or client["last_event"] or "").upper(), ("unknown", "Noch nicht geprüft"))
 
@@ -658,6 +662,7 @@ def overview_summary(clients: list[dict[str, Any]], counts: dict[str, int]) -> l
         (count_text(counts["error"], "Sicherung mit Fehler", "Sicherungen mit Fehler"), "", counts["error"]),
         (count_text(counts["stale"], "Backup überfällig", "Backups überfällig"), "", counts["stale"]),
         (count_text(counts["unknown"], "Sicherung noch nicht geprüft", "Sicherungen noch nicht geprüft"), "", counts["unknown"]),
+        (count_text(counts["waiting"], "Sicherung wartet auf ihr Backup", "Sicherungen warten auf ihr Backup"), "", counts["waiting"]),
         (count_text(agents, "Agent braucht Aufmerksamkeit", "Agenten brauchen Aufmerksamkeit"), "/servers?show=agent", agents),
     ]
     found = [(text, link) for text, link, count in points if count]

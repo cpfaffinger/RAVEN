@@ -650,10 +650,13 @@ def server_results(servers: list[dict[str, Any]], now: datetime) -> list[Result]
     for server in servers:
         last_success = server.get("last_success_at")
         age = (now - datetime.fromisoformat(str(last_success))).total_seconds() / 3600 if last_success else None
-        limit = float(server["max_age_hours"])
+        # Without a limit nobody awaits a backup right now, only the errors below count.
+        limit = float(server["max_age_hours"]) if server["max_age_hours"] is not None else None
         place = server.get("place") or "dem Speicherziel"
         status, detail = "OK", f"Backup auf {place}"
-        if age is None:
+        if limit is None:
+            pass
+        elif age is None:
             status, detail = "STALE", f"noch kein vollständiges Backup auf {place}"
         elif age > limit:
             status, detail = "STALE", f"letztes Backup auf {place} ist {age:.0f} h alt (Grenze {limit:g} h)"

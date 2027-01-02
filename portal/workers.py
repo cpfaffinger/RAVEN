@@ -320,7 +320,8 @@ def checker_server_states() -> list[dict[str, Any]]:
     """Return the servers whose home says nothing about their backups.
 
     Those with their main place elsewhere are judged by the inventory. Those
-    nobody awaits a backup of are only named, so the checker leaves them alone.
+    nobody awaits a backup of are only named, so the checker leaves them alone,
+    unless moving or cleaning up went wrong: that goes on during a pause.
     """
     with db() as connection:
         outside = copies.outside_accounts(connection)
@@ -336,10 +337,10 @@ def checker_server_states() -> list[dict[str, Any]]:
         for client in connection.execute(server_backups.CLIENT_QUERY + "ORDER BY c.username").fetchall():
             account = str(client["username"])
             _hour, _minute, interval_hours, offset = policy_schedule(connection, client["policy_id"])
-            if not server_backups.awaited(client, interval_hours, offset):
-                states.append({"name": account, "active": False})
-                continue
-            if account not in outside:
+            awaited = server_backups.awaited(client, interval_hours, offset)
+            if account not in outside or not client["active"]:
+                if not awaited:
+                    states.append({"name": account, "active": False})
                 continue
             newest = connection.execute(
                 "SELECT b.completed_at,t.name FROM backups b LEFT JOIN storage_targets t ON t.id=b.target_id WHERE b.kind='server' "
@@ -349,9 +350,12 @@ def checker_server_states() -> list[dict[str, Any]]:
                 "SELECT transfer_error FROM backups WHERE kind='server' AND slug=? AND transfer_error<>'' AND NOT EXISTS ("
                 "SELECT 1 FROM storage_targets t WHERE t.id=? AND t.paused=1 AND backups.target_id IS NULL) "
                 "ORDER BY run_id DESC LIMIT 1", (account, places.get(account, {}).get("id"))).fetchone()
+            if not awaited and not stuck and not client["retention_error"]:
+                states.append({"name": account, "active": False})
+                continue
             states.append({
                 "name": account, "active": True,
-                "max_age_hours": backup_schedule.checker_max_age_hours(interval_hours, offset),
+                "max_age_hours": backup_schedule.checker_max_age_hours(interval_hours, offset) if awaited else None,
                 "last_success_at": newest["completed_at"] if newest else None,
                 "place": (newest["name"] or "RAVEN-Server") if newest else places.get(account, {}).get("name", ""),
                 "transfer_error": str(stuck["transfer_error"])[:300] if stuck else "",
@@ -979,6 +983,11 @@ def release_silent_agents() -> None:
             close_dead_run(
                 connection, row["id"], f"Agent hat sich seit {SILENT_AGENT_HOURS} Stunden nicht gemeldet"
             )
+        # An order nobody began waits again, so that it can be taken back.
+        for row in connection.execute(
+            "SELECT DISTINCT client_id FROM backup_commands WHERE status='claimed' AND claimed_at<?", (cutoff,)
+        ).fetchall():
+            server_backups.release_claims(connection, row["client_id"], cutoff)
 
 
 def scheduler_loop() -> None:

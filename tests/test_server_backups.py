@@ -10,6 +10,7 @@ import sys
 import unittest
 from contextlib import closing
 from pathlib import Path
+from urllib.parse import unquote
 
 from portal_harness import (
     PortalTestCase, hours_ago, portal_core as core, portal_routes_dashboard as routes_dashboard,
@@ -282,6 +283,51 @@ class PauseTests(ServerBackupCase):
         self.assertIn("(pausiert)", self.admin.get("/servers").text)
         self.assertNotIn('class="run-dot missing"', page)
 
+    def test_an_order_the_agent_never_began_does_not_start_during_the_pause(self):
+        scheduled = self.add_command(self.agent.id, "claimed", reason="schedule", claimed_at=hours_ago(1))
+        manual = self.add_command(self.agent.id, "claimed", claimed_at=hours_ago(1))
+        self.switch(0)
+        self.assertEqual(self.poll(self.agent)["command_id"], manual)
+        self.assertEqual(self.count("backup_commands", "id=?", scheduled), 0)
+
+    def test_a_failed_slot_is_tried_once_more_after_going_on(self):
+        workers.enqueue_due_schedules()
+        self.execute("UPDATE backup_commands SET status='failure'")
+        workers.enqueue_due_schedules()
+        self.assertEqual(self.commands(self.agent), 0)
+        self.switch(0)
+        answer = self.admin.submit(f"/clients/{self.agent.id}/backup/active", active="1")
+        self.assertIn("in den nächsten Minuten", unquote(answer.headers["location"]))
+        workers.enqueue_due_schedules()
+        self.assertEqual((self.commands(self.agent), self.commands(self.agent, "failure")), (1, 1))
+
+    def test_going_on_right_after_a_backup_names_the_next_time(self):
+        self.execute("UPDATE clients SET last_success_at=?", core.now_iso())
+        self.switch(0)
+        answer = self.admin.submit(f"/clients/{self.agent.id}/backup/active", active="1")
+        self.assertIn("startet am ", unquote(answer.headers["location"]))
+
+    def test_only_a_failure_since_then_counts_while_a_backup_is_awaited(self):
+        self.execute("UPDATE clients SET last_event='failure',last_event_at=?,last_poll_at=?", hours_ago(1), core.now_iso())
+        self.switch(0)
+        self.switch(1)
+        page = self.admin.get("/").text
+        self.assertIn("1 Sicherung wartet auf ihr Backup", page)
+        self.assertNotIn("Alle Backups sind aktuell", page)
+        self.execute("UPDATE clients SET last_event_at=?", core.now_iso())
+        self.assertIn("1 Sicherung mit Fehler", self.admin.get("/").text)
+
+    def test_trouble_at_the_target_is_reported_during_the_pause(self):
+        target = self.add_storage_target()
+        self.execute("UPDATE server_backups SET target_override=?", target)
+        self.switch(0)
+        self.assertEqual(workers.checker_server_states(), [{"name": "backup_alpha", "active": False}])
+        self.execute("UPDATE server_backups SET retention_error='kein Zugriff'")
+        states = workers.checker_server_states()
+        self.assertEqual((states[0]["active"], states[0]["max_age_hours"]), (True, None))
+        result = backup_check.server_results(states, backup_check.local_now())[0]
+        self.assertEqual((result.status, "kein Zugriff" in result.detail), ("ERROR", True))
+
 
 class RemoveTests(ServerBackupCase):
     def setUp(self):
@@ -314,6 +360,14 @@ class RemoveTests(ServerBackupCase):
         self.execute("UPDATE clients SET last_event='started'")
         self.assertEqual(self.remove().status_code, 409)
         self.assertEqual(self.count("server_backups"), 1)
+
+    def test_an_agent_that_is_gone_does_not_hold_it_for_ever(self):
+        self.add_command(self.agent.id, "claimed", reason="schedule", claimed_at=hours_ago(workers.SILENT_AGENT_HOURS + 1))
+        self.assertEqual(self.remove().status_code, 409)
+        workers.release_silent_agents()
+        self.assertEqual(self.commands(self.agent), 1)
+        self.assertEqual(self.remove().status_code, 303)
+        self.assertEqual(self.count("backup_commands"), 0)
 
     def test_a_policy_is_free_again_afterwards(self):
         policy = self.add_policy("Nur hier")
