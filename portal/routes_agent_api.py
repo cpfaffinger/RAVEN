@@ -632,7 +632,8 @@ async def seal_run(request: Request, kind: str, order_id: int) -> JSONResponse:
     holder = direct_order(client, kind, order_id, backup_id)
     try:
         with one_at_a_time(client):
-            await run_in_threadpool(application_inventory.settle, kind, str(holder["slug"]), backup_id)
+            await run_in_threadpool(
+                application_inventory.settle, kind, str(holder["slug"]), backup_id, in_a_hurry=True)
     except application_inventory.Unfinished as exc:
         raise HTTPException(409, f"Das Backup ist am Ziel nicht vollständig: {exc}") from exc
     except (StorageError, OSError) as exc:

@@ -654,11 +654,13 @@ def issue_home_ticket(holder: sqlite3.Row, order_id: int, run_id: str, key: str)
     return {"ticket": ticket, "expires_at": expires.isoformat(), "target": home_side.NAME, **home_side.access(username)}
 
 
-def settle(kind: str, slug: str, run_id: str) -> None:
+def settle(kind: str, slug: str, run_id: str, *, in_a_hurry: bool = False) -> None:
     """Take back the tickets of a run and make the backup count if everything arrived.
 
     Raises Unfinished if it did not, and any other StorageError if the target
-    cannot be asked; then the tickets stay open and it is tried again.
+    cannot be asked; then the tickets stay open and it is tried again. In a
+    hurry, a target the run did not go to is left to close_tickets once the
+    backup is safe: it was given up on for not answering, and the agent waits.
     """
     with db() as connection:
         rows = connection.execute(
@@ -679,6 +681,8 @@ def settle(kind: str, slug: str, run_id: str) -> None:
     try:
         # A run that was refused at its target and went to this host has a ticket for both. This host answers at once.
         for target_id in sorted({row["target_id"] for row in waiting}, key=lambda value: value or 0):
+            if in_a_hurry and arrived and target_id is not None:
+                break
             ids = [row["id"] for row in waiting if row["target_id"] == target_id]
             try:
                 if target_id is None:

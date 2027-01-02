@@ -873,6 +873,27 @@ class TicketRouteTests(DirectTestCase):
         portal_inventory.close_tickets()
         self.assertNotIn("raven-ticket", self.keys.read_text())
 
+    def test_an_order_that_had_to_wait_too_long_enters_no_key_any_more(self):
+        import fcntl
+        impatient = self.scratch / "target_side.py"
+        impatient.write_text(tickets.TARGET_SIDE.read_text().replace("PATIENCE_SECONDS = 60", "PATIENCE_SECONDS = 0.5"))
+        run = self.add_run(run_id=self.RUN)
+        (self.folder / ".raven").mkdir(mode=0o700)
+        with (self.folder / ".raven" / "lock").open("w") as lock, mock.patch.object(tickets, "TARGET_SIDE", impatient):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            release = threading.Timer(3, fcntl.flock, (lock, fcntl.LOCK_UN))
+            release.start()
+            self.addCleanup(release.join)
+            answer = self.ask(run)
+            release.join()
+        self.assertEqual(answer.status_code, 409)
+        self.assertIn("zu stark ausgelastet", answer.json()["detail"])
+        self.assertFalse(self.keys.exists())
+        # Taking a ticket back is never too late.
+        self.execute("UPDATE application_runs SET status='failure'")
+        portal_inventory.close_tickets()
+        self.assertEqual(self.ticket_row()["outcome"], "unused")
+
     def test_a_full_quota_gives_no_ticket(self):
         self.execute("UPDATE storage_targets SET quota_bytes=1000,used_bytes=1000")
         answer = self.ask(self.add_run(run_id=self.RUN))
@@ -1199,19 +1220,24 @@ class ReceiverTests(ServerTestCase):
         with mock.patch.object(backup_job, "DIRECT_RESERVE_BYTES", 2**62):
             command = self.backup()
         self.assertEqual(command["status"], "success", command["message"])
-        self.assertEqual({(row["target_id"], row["outcome"]) for row in self.rows("SELECT * FROM storage_tickets")},
-                         {(None, "sealed"), (self.target_id, "unused")})
+        outcomes = "SELECT target_id,outcome FROM storage_tickets"
+        self.assertEqual({tuple(row.values()) for row in self.rows(outcomes)}, {(None, "sealed"), (self.target_id, "")})
         self.assertEqual(self.runs_here(), [command["run_id"]])
         portal_inventory.housekeeping()
+        # The worker takes the other one back; the agent did not have to wait for that.
+        self.assertEqual({tuple(row.values()) for row in self.rows(outcomes)}, {(None, "sealed"), (self.target_id, "unused")})
+        self.assertNotIn("raven-ticket", self.keys.read_text())
         self.assertEqual(self.runs_here(), [])
         self.assertEqual(self.places(), [(command["run_id"], self.target_id, "stored")])
 
     def test_a_target_away_at_the_end_does_not_hold_up_this_host(self):
         self.execute("UPDATE backup_policies SET target_id=?", self.target_id)
         with mock.patch.object(backup_job, "DIRECT_RESERVE_BYTES", 2**62), \
-                mock.patch.object(tickets, "withdraw", side_effect=storage.StorageError("keine Antwort")):
+                mock.patch.object(tickets, "withdraw", side_effect=storage.StorageError("keine Antwort")) as withdraw:
             command = self.backup()
         self.assertEqual(command["status"], "success", command["message"])
+        # It may take minutes to say nothing, and the backup is safe here already.
+        withdraw.assert_not_called()
         self.assertTrue((self.home / command["run_id"] / ".backup-ok").exists())
         portal_inventory.close_tickets()
         self.assertEqual(self.row("SELECT COUNT(*) AS n FROM storage_tickets WHERE closed_at IS NULL")["n"], 0)

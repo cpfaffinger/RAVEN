@@ -16,6 +16,8 @@ import sys
 import time
 
 COMMENT = re.compile(r" raven-ticket:([0-9a-f]{32})$")
+# RAVEN gives up on an order after two minutes, but the order itself goes on here until it has its turn.
+PATIENCE_SECONDS = 60
 EXPIRY = re.compile(r'expiry-time="([0-9]{14})Z"')
 
 
@@ -148,6 +150,7 @@ def withdraw(order, base):
 
 
 def main():
+    started = time.monotonic()
     os.umask(0o077)
     order = json.load(sys.stdin)
     folder = os.path.abspath(order["folder"])
@@ -161,6 +164,9 @@ def main():
         return
     with open(os.path.join(base, "lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if order["action"] == "grant" and time.monotonic() - started > PATIENCE_SECONDS:
+            # By now the ticket may have been withdrawn already, and nobody would take it back again.
+            raise Problem("das Ziel ist gerade zu stark ausgelastet")
         {"grant": grant, "withdraw": withdraw}[order["action"]](order, base)
 
 
