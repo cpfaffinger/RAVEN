@@ -1,4 +1,4 @@
-"""The server overview: daily history, filters, order and wording."""
+"""The overview of the backups and the list of the servers: daily history, filters, order and wording."""
 
 from __future__ import annotations
 
@@ -93,8 +93,8 @@ class OverviewTests(PortalTestCase):
         self.server("charlie", "STALE")
         self.server("delta", "ERROR")
         self.assertEqual(self.order(), ["delta", "charlie", "bravo", "alpha"])
-        self.assertEqual(self.order("?sort=server"), ["alpha", "bravo", "charlie", "delta"])
-        self.assertEqual(self.order("?sort=server&direction=desc"), ["delta", "charlie", "bravo", "alpha"])
+        self.assertEqual(self.order("?sort=name"), ["alpha", "bravo", "charlie", "delta"])
+        self.assertEqual(self.order("?sort=name&direction=desc"), ["delta", "charlie", "bravo", "alpha"])
 
     def test_unknown_sizes_stay_at_the_end(self):
         self.server("alpha", storage_bytes=10)
@@ -110,7 +110,7 @@ class OverviewTests(PortalTestCase):
         self.server("delta", "ERROR")
         for show, expected in (
             ("attention", ["delta", "charlie", "bravo"]), ("error", ["delta"]), ("stale", ["charlie"]),
-            ("agent", ["bravo"]), ("nonsense", ["delta", "charlie", "bravo", "alpha"]),
+            ("nonsense", ["delta", "charlie", "bravo", "alpha"]),
         ):
             with self.subTest(show):
                 self.assertEqual(self.order(f"?show={show}"), expected)
@@ -120,7 +120,7 @@ class OverviewTests(PortalTestCase):
         self.assertNotIn("show=stale", self.admin.get("/").text)
         page = self.admin.get("/?show=stale").text
         self.assertIn("show=stale", page)
-        self.assertIn("Kein Server in dieser Auswahl.", page)
+        self.assertIn("Keine Sicherung in dieser Auswahl.", page)
 
     # Wording
 
@@ -132,20 +132,20 @@ class OverviewTests(PortalTestCase):
         self.assertIn("1 von 1 aktuell", page)
         self.server("bravo", "ERROR", online=False)
         page = self.admin.get("/").text
-        self.assertIn("1 Server mit Fehler · 1 Agent braucht Aufmerksamkeit", page)
+        self.assertIn('1 Sicherung mit Fehler · <a href="/servers?show=agent">1 Agent braucht Aufmerksamkeit</a>', page)
         self.assertIn("Fehler: Detail bravo", page)
-        self.assertIn("Offline seit 2 Std.", page)
+        self.assertIn("Agent: Offline seit 2 Std.", page)
 
     def test_an_agent_that_backs_up_is_not_offline(self):
         # The agent holds its run lock and does not poll before the run has ended.
         alpha = self.server("alpha", online=False, last_event="started", last_event_at=hours_ago(2))
         page = self.admin.get("/").text
-        self.assertIn("Sichert gerade", page)
+        self.assertIn('<span class="status running" title="Läuft">', page)
         self.assertNotIn("Offline seit", page)
         self.assertIn("Alle Backups sind aktuell, alle Agenten sind online.", page)
         self.assertEqual(self.order("?show=attention"), [])
         page = self.admin.get(f"/clients/{alpha.id}").text
-        self.assertIn('<span class="status running">Sichert gerade</span>', page)
+        self.assertIn('>Sichert gerade</span>', page)
         self.assertIn("Backup läuft seit ", page)
         self.assertNotIn("Offline seit", page)
 
@@ -174,7 +174,7 @@ class OverviewTests(PortalTestCase):
     def test_an_agent_report_alone_is_not_a_checked_backup(self):
         self.add_client("alpha", last_event="success", last_event_at=hours_ago(1), last_poll_at=hours_ago(0.01),
                         agent_script_sha256=core.agent_script_asset()[0])
-        self.assertIn("1 Server noch nicht geprüft", self.admin.get("/").text)
+        self.assertIn("1 Sicherung noch nicht geprüft", self.admin.get("/").text)
 
     def test_a_heartbeat_is_not_taken_for_a_backup(self):
         self.add_client("alpha", last_event="heartbeat", last_event_at=hours_ago(1), last_success_at=hours_ago(30))

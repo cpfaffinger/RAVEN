@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Sicherung anlegen · RAVEN{% endblock %}
+{% block content %}
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/">Sicherungen</a>{% if chosen %}<span class="sep">/</span><a href="/clients/{{ chosen.id }}">{{ chosen.slug }}</a>{% endif %}</p><h1>Sicherung anlegen</h1></div></div>
+{% if not servers %}<section class="panel"><p class="muted">Eine Sicherung gehört zu einem Server, und es ist noch keiner aufgenommen.</p><div class="actions"><a class="primary button" href="/clients/new">Neuen Server onboarden</a></div></section>
+{% else %}
+<section class="panel settings">
+  <div class="setting"><div><h2>Ganzer Server</h2><p class="muted">Ordner, Datenbanken und Crontab nach einer Policy. Je Server gibt es höchstens eine solche Sicherung.</p></div><div class="setting-body">
+  {% if covered %}<p>{{ chosen.slug }} wird bereits als Ganzes gesichert.</p><div class="actions"><a class="secondary button" href="/clients/{{ chosen.id }}/backup">Sicherung ansehen</a></div>
+  {% elif not free %}<p>Alle Server werden bereits als Ganzes gesichert.</p>
+  {% elif not policies %}<p>Es fehlt noch eine Policy, die Zeitplan, Umfang und Aufbewahrung festlegt.</p><div class="actions"><a class="primary button" href="/policies">Policy anlegen</a></div>
+  {% else %}<form method="post" action="/backups/new" class="setting-body"><input type="hidden" name="csrf_token" value="{{ csrf }}"><div class="form-grid">
+    <label>Server<select name="client_id" required>{% for item in free %}<option value="{{ item.id }}"{% if chosen and item.id == chosen.id %} selected{% endif %}>{{ item.slug }}{% if item.source_hostname %} · {{ item.source_hostname }}{% endif %}</option>{% endfor %}</select></label>
+    <label>Policy<select name="policy_id" required>{% for policy in policies %}<option value="{{ policy.id }}" {% if policy.id == default_policy_id %}selected{% endif %}>{{ policy.name }}{% if policy.id == default_policy_id %} (Standard){% endif %}</option>{% endfor %}</select></label>
+  </div><div class="actions"><button class="primary">Ganzen Server sichern</button></div></form>{% endif %}
+  </div></div>
+  <div class="setting"><div><h2>Applikation</h2><p class="muted">Einzelne Datenbanken, Ordner, Volumes oder Container, auch mehrmals am Tag. Ergänzt die Sicherung des ganzen Servers.</p></div><div class="setting-body">
+  {% if chosen and not chosen.agent_token_hash %}<p>Dafür muss der Agent auf {{ chosen.slug }} schon laufen.</p><div class="actions"><a class="secondary button" href="/clients/{{ chosen.id }}">Agent ausliefern</a></div>
+  {% else %}<div class="actions"><a class="secondary button" href="/applications/new{% if chosen %}?client={{ chosen.id }}{% endif %}">Applikation anlegen</a></div>{% endif %}
+  </div></div>
+</section>{% endif %}
+{% endblock %}

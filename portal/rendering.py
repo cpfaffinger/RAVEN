@@ -52,7 +52,7 @@ STATUS_LABELS = {
     "interrupted": "Abgebrochen", "ok": "Aktuell", "problems": "Mit Befund", "propagated": "Verteilt",
     "queued": "Wartet", "running": "Läuft", "satisfied": "Erledigt", "skipped": "Übersprungen",
     "stale": "Überfällig", "started": "Gestartet", "success": "Erfolgreich", "test": "Probelauf", "timeout": "Zeit abgelaufen",
-    "unknown": "Unbekannt", "waiting_dns": "Wartet auf DNS",
+    "paused": "Pausiert", "waiting": "Wartet auf das erste Backup", "unknown": "Unbekannt", "waiting_dns": "Wartet auf DNS",
 }
 
 
@@ -107,26 +107,30 @@ templates.env.globals["build"] = BUILD_INFO
 
 NAV_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("explorer", ("/explorer",)),
-    ("policies", ("/policies",)),
-    ("applications", ("/applications",)),
+    ("policies", ("/policies", "/applications/policies")),
     ("checker", ("/checker",)),
     ("storage", ("/storage",)),
     ("snapshots", ("/snapshots",)),
     ("processes", ("/processes",)),
     ("settings", ("/settings/application",)),
     ("smtp", ("/settings/smtp",)),
+    ("tokens", ("/api-tokens",)),
     ("certificates", ("/certificates",)),
     ("users", ("/users",)),
     ("account", ("/account",)),
     ("manual", ("/manual",)),
-    ("servers", ("/", "/clients")),
+    ("servers", ("/servers", "/clients")),
+    ("backups", ("/", "/backups", "/applications")),
 )
+# What a page below a server is about, when it is not the server itself.
+CLIENT_SECTIONS = {"explorer": "explorer", "backup": "backups", "logs": "backups"}
 
 
 def nav_section(path: str) -> str:
     """Map a request path to the sidebar entry that should light up."""
-    if path.startswith("/clients/") and "/explorer" in path:
-        return "explorer"
+    parts = path.split("/")
+    if parts[1] == "clients" and len(parts) > 3 and parts[3] in CLIENT_SECTIONS:
+        return CLIENT_SECTIONS[parts[3]]
     for key, prefixes in NAV_SECTIONS:
         for prefix in prefixes:
             if path == prefix or (prefix != "/" and path.startswith(prefix)):

@@ -509,7 +509,7 @@ class ServerTestCase(AgentTestCase):
                        "postgresql_roles_enabled", "crontab_enabled", "sqlite_enabled", "docker_volumes_enabled"):
             self.execute(f"UPDATE backup_policies SET {column}=0 WHERE id=?", self.server_policy)
         self.insert("policy_paths", policy_id=self.server_policy, source_path=str(self.source), target_name="data", mode="tar")
-        self.execute("UPDATE clients SET policy_id=?", self.server_policy)
+        self.execute("UPDATE server_backups SET policy_id=?", self.server_policy)
         self.home = portal_core.HOME_ROOT / "backup_web"
         account = self.home.stat()
         self.patch(portal_core.pwd, "getpwnam", side_effect=lambda name: mock.Mock(
@@ -586,7 +586,7 @@ class ServerEndToEndTests(ServerTestCase):
         self.assertIsNotNone(state["last_success_at"])
         admin = self.session()
         self.assertIn("auf box", admin.get("/").text)
-        self.assertIn("auf box", admin.get(f"/clients/{self.server_client.id}").text)
+        self.assertIn("auf box", admin.get(f"/clients/{self.server_client.id}/backup").text)
         self.assertIn(run_id, admin.get(f"/storage/{self.target_id}").text)
 
     def test_the_explorer_hands_out_what_lies_at_the_target(self):
@@ -683,9 +683,9 @@ class ServerEndToEndTests(ServerTestCase):
         admin = self.session()
         delete = f"/storage/{self.target_id}/accounts/backup_web/delete"
         self.assertEqual(admin.submit(delete).status_code, 409)
-        answer = admin.submit(f"/clients/{self.server_client.id}/target", target_id="0")
+        answer = admin.submit(f"/clients/{self.server_client.id}/backup/target", target_id="0")
         self.assertIn("bleiben dort", unquote(answer.headers["location"]))
-        self.assertEqual(self.row("SELECT target_override FROM clients")["target_override"], 0)
+        self.assertEqual(self.row("SELECT target_override FROM server_backups")["target_override"], 0)
         self.assertEqual(self.states(), [])
         portal_inventory.housekeeping()
         self.assertTrue((self.folder / "backup_web" / run_id / ".backup-ok").exists())
@@ -701,7 +701,7 @@ class ServerEndToEndTests(ServerTestCase):
 
     def test_leftovers_go_from_a_target_without_a_shell_too(self):
         run_id = self.backup()["run_id"]
-        self.execute("UPDATE clients SET target_override=0")
+        self.execute("UPDATE server_backups SET target_override=0")
         job = self.insert("storage_jobs", target_id=self.target_id, kind="remove", account="backup_web", copy_ids="[]",
                           mode="manual", status="running", requested_at=portal_core.now_iso())
         with mock.patch.object(portal_copies, "obstacle", return_value="keine Shell"):
@@ -770,24 +770,24 @@ class MainPlaceTests(DirectTestCase):
         self.assertIn(f'<option value="{self.target_id}" selected>box', page)
         self.assertIn("hat keine Kopie", page)
         self.assertIn("(Hauptziel)", self.admin.get("/storage").text)
-        self.admin.submit(f"/clients/{self.server_client.id}/target", target_id="0")
+        self.admin.submit(f"/clients/{self.server_client.id}/backup/target", target_id="0")
         self.assertEqual(self.main(), {})
-        self.admin.submit(f"/clients/{self.server_client.id}/target", target_id="")
+        self.admin.submit(f"/clients/{self.server_client.id}/backup/target", target_id="")
         self.assertEqual(self.main(), {"backup_web": "box"})
-        self.assertIn("wie in der Policy (box)", self.admin.get(f"/clients/{self.server_client.id}?tab=settings").text)
+        self.assertIn("wie in der Policy (box)", self.admin.get(f"/clients/{self.server_client.id}/backup?tab=settings").text)
         self.admin.submit(f"/policies/{self.policy}/target", target_id="")
         self.assertEqual((self.main(), self.row("SELECT direct FROM backup_policies WHERE id=?", self.policy)["direct"]), ({}, 0))
-        self.admin.submit(f"/clients/{self.server_client.id}/target", target_id=str(self.target_id))
+        self.admin.submit(f"/clients/{self.server_client.id}/backup/target", target_id=str(self.target_id))
         self.assertEqual(self.main(), {"backup_web": "box"})
 
     def test_a_target_in_use_stays_and_an_unknown_one_is_refused(self):
         self.execute("DELETE FROM applications")
         self.execute("DELETE FROM application_policies")
         self.assertEqual(self.admin.submit(f"/policies/{self.policy}/target", target_id="999").status_code, 404)
-        self.assertEqual(self.admin.submit(f"/clients/{self.server_client.id}/target", target_id="999").status_code, 404)
-        self.admin.submit(f"/clients/{self.server_client.id}/target", target_id=str(self.target_id))
+        self.assertEqual(self.admin.submit(f"/clients/{self.server_client.id}/backup/target", target_id="999").status_code, 404)
+        self.admin.submit(f"/clients/{self.server_client.id}/backup/target", target_id=str(self.target_id))
         self.assertEqual(self.admin.submit(f"/storage/{self.target_id}/delete").status_code, 409)
-        self.admin.submit(f"/clients/{self.server_client.id}/target", target_id="")
+        self.admin.submit(f"/clients/{self.server_client.id}/backup/target", target_id="")
         self.admin.submit(f"/policies/{self.policy}/target", target_id=str(self.target_id))
         self.assertEqual(self.admin.submit(f"/storage/{self.target_id}/delete").status_code, 409)
         self.admin.submit(f"/policies/{self.policy}/target", target_id="")
@@ -796,7 +796,7 @@ class MainPlaceTests(DirectTestCase):
     def test_only_administrators_choose(self):
         viewer = self.session("viewer")
         self.assertEqual(viewer.submit(f"/policies/{self.policy}/target", target_id="").status_code, 403)
-        self.assertEqual(viewer.submit(f"/clients/{self.server_client.id}/target", target_id="").status_code, 403)
+        self.assertEqual(viewer.submit(f"/clients/{self.server_client.id}/backup/target", target_id="").status_code, 403)
         self.assertNotIn(f"/policies/{self.policy}/target", viewer.get(f"/policies/{self.policy}?tab=storage").text)
 
     def test_a_duplicated_policy_keeps_its_main_place(self):
@@ -1034,7 +1034,7 @@ class ServerEdgeTests(ServerTestCase):
         real = portal_inventory.transfer
 
         def transfer(*arguments):
-            self.execute("UPDATE clients SET target_override=0")
+            self.execute("UPDATE server_backups SET target_override=0")
             return real(*arguments)
 
         with mock.patch.object(portal_inventory, "transfer", side_effect=transfer):

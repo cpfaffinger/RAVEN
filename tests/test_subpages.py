@@ -32,6 +32,7 @@ class SubpageTests(PortalTestCase):
         policy = self.default_policy_id()
         for path, tabs in (
             (f"/clients/{self.agent.id}", ("overview", "history", "settings")),
+            (f"/clients/{self.agent.id}/backup", ("overview", "history", "settings")),
             (f"/policies/{policy}", ("overview", "paths", "storage", "settings")),
             ("/checker", ("overview", "settings")),
             ("/processes", ("services", "runs", "cleanup")),
@@ -45,7 +46,7 @@ class SubpageTests(PortalTestCase):
                     self.assertEqual(self.active_tab(path + query), tabs[0])
 
     def test_a_viewer_gets_no_settings(self):
-        for path in (f"/clients/{self.agent.id}", f"/policies/{self.default_policy_id()}", "/checker"):
+        for path in (f"/clients/{self.agent.id}", f"/clients/{self.agent.id}/backup", f"/policies/{self.default_policy_id()}", "/checker"):
             with self.subTest(path):
                 page = self.page(f"{path}?tab=settings", self.viewer)
                 self.assertNotIn('href="?tab=settings"', page)
@@ -58,7 +59,7 @@ class SubpageTests(PortalTestCase):
             "status": "OK", "latest": hours_ago(3), "volume_bytes": 2048, "detail": "Marker vorhanden; Volumen 2.00 KB",
         }}}}), encoding="utf-8")
         self.addCleanup(core.CHECKER_STATE.unlink, missing_ok=True)
-        page = self.page(f"/clients/{self.agent.id}")
+        page = self.page(f"/clients/{self.agent.id}/backup")
         for text in ("vor 3 Std.", "2.00 KB", "<li>Marker vorhanden</li>", "<li>Volumen 2.00 KB</li>"):
             with self.subTest(text):
                 self.assertIn(text, page)
@@ -76,10 +77,10 @@ class SubpageTests(PortalTestCase):
             )
             for number, (command, run) in enumerate(((by_command, None), (None, "20261130")))
         ]
-        page = self.page(f"/clients/{self.agent.id}")
+        page = self.page(f"/clients/{self.agent.id}/backup")
         linked = re.findall(rf'href="/clients/{self.agent.id}/logs/(\d+)"', page)
         self.assertEqual(sorted(map(int, linked)), sorted(logs))
-        self.assertNotIn("/logs/", self.page(f"/clients/{self.agent.id}", self.viewer))
+        self.assertNotIn("/logs/", self.page(f"/clients/{self.agent.id}/backup", self.viewer))
 
     def test_a_new_server_starts_with_its_deployment(self):
         fresh = self.add_client("bravo", agent_token_hash=None, source_hostname=None)
@@ -91,7 +92,7 @@ class SubpageTests(PortalTestCase):
         action = f'action="/clients/{self.agent.id}/delete"'
         self.assertIn(action, self.page(f"/clients/{self.agent.id}?tab=settings"))
         import portal_harness
-        self.patch(portal_harness.portal_routes_clients, "system_account_exists", return_value=True)
+        self.patch(portal_harness.portal_routes_dashboard, "system_account_exists", return_value=True)
         self.assertNotIn(action, self.page(f"/clients/{self.agent.id}?tab=settings"))
 
     # Forms lead back to the tab they came from
@@ -99,7 +100,7 @@ class SubpageTests(PortalTestCase):
     def test_a_saved_form_returns_to_its_tab(self):
         policy = self.default_policy_id()
         cases = (
-            (f"/clients/{self.agent.id}/policy", {"policy_id": policy}, f"/clients/{self.agent.id}?tab=settings&message="),
+            (f"/clients/{self.agent.id}/backup/policy", {"policy_id": policy}, f"/clients/{self.agent.id}/backup?tab=settings&message="),
             (f"/clients/{self.agent.id}/hostname", {"source_hostname": "neu.raven.test"},
              f"/clients/{self.agent.id}?tab=settings&message="),
             (f"/clients/{self.agent.id}/agent-config", {"agent_log_level": "INFO", "agent_log_max_kb": 64},

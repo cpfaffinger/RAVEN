@@ -6,7 +6,7 @@
 {% block content %}
 {% set admin = user.role == 'admin' %}
 {% set tab = page_tab(request, ['overview', 'storage', 'settings'] if admin else ['overview', 'storage']) %}
-<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/applications">Applikationen</a><span class="sep">/</span><a href="/applications?tab=policies">Policies</a></p><h1>{{ policy.name }}</h1>{% if policy.description %}<p class="muted">{{ policy.description }}</p>{% endif %}</div></div>
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/policies?tab=applications">Policies für Applikationen</a></p><h1>{{ policy.name }}</h1>{% if policy.description %}<p class="muted">{{ policy.description }}</p>{% endif %}</div></div>
 {% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
 {{ tabs(tab, [('overview', 'Übersicht'), ('storage', 'Ablage')] + ([('settings', 'Einstellungen')] if admin else [])) }}
 {% if tab == 'overview' %}

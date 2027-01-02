@@ -1,6 +1,6 @@
 # Server und Sicherung trennen
 
-Stand: 02.01.2027. Status: Variante B freigegeben.
+Stand: 02.01.2027. Status: Variante B umgesetzt.
 
 ## Worum es geht
 

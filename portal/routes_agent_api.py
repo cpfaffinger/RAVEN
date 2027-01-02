@@ -20,6 +20,7 @@ import application_inventory
 import applications
 import copies
 import home_side
+import server_backups
 import tickets
 
 from core import (
@@ -29,7 +30,7 @@ from core import (
 )
 from auth import audit
 from storage import StorageError
-from workers import client_schedule_state, close_dead_run, policy_payload
+from workers import NO_POLICY, client_schedule_state, close_dead_run, policy_payload, policy_schedule
 
 
 router = APIRouter()
@@ -124,7 +125,13 @@ def build_agent_config(client: sqlite3.Row, source_hostname: str, has_mariadb: b
     smtp = smtp_configuration()
     alias = f"raven-backup-{client['slug']}"
     with db() as connection:
-        policy = policy_payload(connection, client["policy_id"])
+        # Asked anew: a caller may hold a row from before the backup was given, or taken away.
+        backup = connection.execute("SELECT policy_id FROM server_backups WHERE client_id=?", (client["id"],)).fetchone()
+        if backup:
+            policy = policy_payload(connection, backup["policy_id"])
+        else:
+            hour, minute, interval_hours, _offset = policy_schedule(connection, None)
+            policy = {**NO_POLICY, "schedule_hour": hour, "schedule_minute": minute, "interval_hours": interval_hours}
     path_config = "\n".join(
         "[[backup_paths]]\n"
         f"source_path = {json.dumps(item['source_path'])}\n"
@@ -173,6 +180,8 @@ async def onboard_register(request: Request):
             (source_hostname, token_hash(agent_token), has_mariadb, script_sha256, key_line, now_iso(), client["id"]),
         )
         connection.execute("UPDATE deployment_tokens SET used_at=? WHERE token_hash=?", (now_iso(), token["token_hash"]))
+        backup = connection.execute(
+            "SELECT 1 FROM server_backups WHERE client_id=? AND active=1", (client["id"],)).fetchone()
     host_key = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text(encoding="utf-8").split()
     known_hosts_line = f"[{settings['fqdn']}]:{int(settings['backup_ssh_port'])} {host_key[0]} {host_key[1]}"
     alias = f"raven-backup-{client['slug']}"
@@ -193,7 +202,7 @@ async def onboard_register(request: Request):
             "ssh_config": ssh_config,
             "known_hosts_line": known_hosts_line,
             "cron_line": cron_line,
-            "run_initial_backup": bool(client["run_initial_backup"]),
+            "run_initial_backup": bool(client["run_initial_backup"] and backup),
         }
     )
 
@@ -253,9 +262,10 @@ async def agent_poll(request: Request):
             "WHERE client_id=? AND status='claimed' AND claimed_at<?",
             (client["id"], claimed_cutoff),
         )
+        server = server_backups.load_client(connection, client["id"])
         cleanup_active = connection.execute(
             "SELECT 1 FROM policy_cleanup_runs WHERE policy_id=? AND status IN ('queued','running')",
-            (client["policy_id"],),
+            (server["policy_id"],),
         ).fetchone()
         command = None if cleanup_active else connection.execute(
             "SELECT * FROM backup_commands WHERE client_id=? AND status='queued' ORDER BY id LIMIT 1",
@@ -272,7 +282,7 @@ async def agent_poll(request: Request):
         application_run = None
         if not command and isinstance(features, list) and applications.AGENT_FEATURE in features:
             application_run = applications.claim_run(connection, client["id"])
-        client = connection.execute("SELECT * FROM clients WHERE id=?", (client["id"],)).fetchone()
+        client = server_backups.load_client(connection, client["id"])
         owner = application_inventory.load_holder(connection, application_inventory.SERVER, client["id"]) if command else None
         direct = bool(owner and applications.direct_target(connection, owner))
         schedule_state = client_schedule_state(connection, client)

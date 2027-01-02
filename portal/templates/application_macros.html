@@ -58,7 +58,7 @@
 {% macro target_users(target) -%}
 {%- set links = [] -%}
 {%- for item in target.server_policies %}{% set _ = links.append(('/policies/' ~ item.id ~ '?tab=storage', item.name, ' (Hauptziel)')) %}{% endfor -%}
-{%- for item in target.servers %}{% set _ = links.append(('/clients/' ~ item.id, item.slug, ' (Hauptziel)')) %}{% endfor -%}
+{%- for item in target.servers %}{% set _ = links.append(('/clients/' ~ item.id ~ '/backup', item.slug, ' (Hauptziel)')) %}{% endfor -%}
 {%- for item in target.copies %}{% set _ = links.append(('/policies/' ~ item.policy_id ~ '?tab=storage', item.policy_name, ' (' ~ item.servers ~ ' Server)')) %}{% endfor -%}
 {%- for item in target.policies %}{% set _ = links.append(('/applications/policies/' ~ item.id ~ '?tab=storage', item.name, '')) %}{% endfor -%}
 {%- for item in target.applications %}{% set _ = links.append(('/applications/' ~ item.id, item.name, '')) %}{% endfor -%}

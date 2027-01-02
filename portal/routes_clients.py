@@ -18,8 +18,8 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 import applications as application_backups
-import copies
 import home_side
+import server_backups
 
 from core import (
     HOME_ROOT, HOST_RE, USERNAME_RE, application_settings, client_already_deployed, db,
@@ -27,40 +27,55 @@ from core import (
     open_ssh_directory, system_account_exists, token_hash,
 )
 from auth import audit, require_user, verify_csrf
-from routes_applications import client_applications
-from routes_copies import back, target_choices
+from routes_copies import back
 from storage import StorageError
-from rendering import checker_results, policy_mail_summary, render
-from routes_dashboard import agent_script_digest, agent_state, backup_history, backup_volume
-from workers import client_schedule_state, policy_payload
+from rendering import render
+from routes_dashboard import agent_online, backup_entries
+from workers import client_schedule_state
 
 
 router = APIRouter()
 
 
-def active_policies() -> list[sqlite3.Row]:
+SORTS = ("state", "server", "agent", "contact")
+
+
+@router.get("/servers", response_class=HTMLResponse)
+def server_list(request: Request, show: str = "all", sort: str = "state", direction: str = "asc"):
+    """List the servers themselves: whether their agent answers, and what backs them up."""
+    require_user(request)
+    sort = sort if sort in SORTS else "state"
+    direction = direction if direction in {"asc", "desc"} else "asc"
     with db() as connection:
-        return connection.execute(
-            "SELECT * FROM backup_policies WHERE active=1 ORDER BY name"
-        ).fetchall()
-
-
-def onboarding_context(error: str = "", settings: Any = None) -> dict[str, Any]:
-    """Template values of the onboarding form, with the default policy preselected."""
-    policies = active_policies()
-    default = next((policy["id"] for policy in policies if policy["is_default"]), None)
-    return {
-        "error": error,
-        "defaults": settings or application_settings(),
-        "policies": policies,
-        "default_policy_id": default,
+        clients, _entries = backup_entries(connection)
+    filters = {
+        "all": ("Alle", lambda client: True),
+        "agent": ("Agent", lambda client: client["agent_problem"] or not client["account_exists"]),
+        "without": ("Ohne Sicherung", lambda client: not client["backups"]),
     }
+    show = show if show in filters else "all"
+    counts = {key: sum(bool(match(client)) for client in clients) for key, (_label, match) in filters.items()}
+    keys = {
+        "server": lambda client: client["slug"],
+        "agent": lambda client: client["agent"]["rank"],
+        "contact": lambda client: str(client["last_poll_at"] or ""),
+        # The ones somebody has to look after come first.
+        "state": lambda client: (client["account_exists"], not client["agent_problem"], bool(client["backups"])),
+    }
+    return render(request, "servers.html", {
+        # Sorted twice: equal ones stay in the order of their names.
+        "clients": sorted(sorted(filter(filters[show][1], clients), key=keys["server"]), key=keys[sort],
+                          reverse=direction == "desc"),
+        "filters": [(key, label, counts[key]) for key, (label, _match) in filters.items() if counts[key] or key in ("all", show)],
+        "online": sum(agent_online(client) for client in clients), "total": len(clients),
+        "show": show, "sort": sort, "direction": direction, "message": request.query_params.get("message", ""),
+    })
 
 
 @router.get("/clients/new", response_class=HTMLResponse)
 def client_new_page(request: Request):
     require_user(request, admin=True)
-    return render(request, "client_new.html", onboarding_context())
+    return render(request, "client_new.html", {"error": ""})
 
 
 def provision_system_user(username: str, home: Path) -> None:
@@ -86,13 +101,11 @@ def client_create(
     request: Request,
     slug: str = Form(...),
     source_hostname: str = Form(""),
-    policy_id: int = Form(...),
     agent_log_level: str = Form("INFO"),
     agent_log_local: str | None = Form(None),
     agent_log_portal: str | None = Form(None),
     agent_log_traceback: str | None = Form(None),
     agent_log_max_kb: int = Form(256),
-    run_initial_backup: str | None = Form(None),
     csrf_token: str = Form(...),
 ):
     user = require_user(request, admin=True)
@@ -101,9 +114,9 @@ def client_create(
     slug = slug.strip().lower()
     source_hostname = source_hostname.strip()
     if not USERNAME_RE.fullmatch(slug):
-        return render(request, "client_new.html", onboarding_context("Slug muss 2–24 sichere Kleinbuchstaben/Ziffern enthalten.", settings), 400)
+        return render(request, "client_new.html", {"error": "Slug muss 2–24 sichere Kleinbuchstaben/Ziffern enthalten."}, 400)
     if source_hostname and not HOST_RE.fullmatch(source_hostname):
-        return render(request, "client_new.html", onboarding_context("Quellhostname ist ungueltig.", settings), 400)
+        return render(request, "client_new.html", {"error": "Quellhostname ist ungueltig."}, 400)
     agent_log_level = agent_log_level.upper().strip()
     if agent_log_level not in {"DEBUG", "INFO", "WARNING", "ERROR"}:
         raise HTTPException(400, "Ungueltiger Agent-Loglevel")
@@ -115,24 +128,20 @@ def client_create(
         raise HTTPException(400, "Systembenutzername ist zu lang")
     home = HOME_ROOT / username
     with db() as connection:
-        if not connection.execute(
-            "SELECT 1 FROM backup_policies WHERE id=? AND active=1", (policy_id,)
-        ).fetchone():
-            raise HTTPException(400, "Ungueltige Backup-Policy")
         if connection.execute("SELECT 1 FROM clients WHERE slug=? OR username=?", (slug, username)).fetchone():
             raise HTTPException(409, "Client existiert bereits")
     provision_system_user(username, home)
     with db() as connection:
         cursor = connection.execute(
-            "INSERT INTO clients(slug,username,source_hostname,home_path,policy_id,"
+            "INSERT INTO clients(slug,username,source_hostname,home_path,"
             "agent_log_level,agent_log_local,agent_log_portal,"
-            "agent_log_traceback,agent_log_max_bytes,run_initial_backup,receiver,receiver_since,agent_config_updated_at,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "agent_log_traceback,agent_log_max_bytes,receiver,receiver_since,agent_config_updated_at,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                slug, username, source_hostname or None, str(home), policy_id,
+                slug, username, source_hostname or None, str(home),
                 agent_log_level, bool(agent_log_local),
                 bool(agent_log_portal), bool(agent_log_traceback), agent_log_max_kb * 1024,
-                bool(run_initial_backup), home_side.TRYING, now_iso(), now_iso(), now_iso(),
+                home_side.TRYING, now_iso(), now_iso(), now_iso(),
             ),
         )
         client_id = cursor.lastrowid
@@ -150,99 +159,33 @@ def places_of(connection: sqlite3.Connection, username: str) -> list[str]:
 
 @router.get("/clients/{client_id}", response_class=HTMLResponse)
 def client_detail(request: Request, client_id: int):
+    """Show the server itself; each of its backups has its own page."""
     require_user(request)
     with db() as connection:
-        client = connection.execute("SELECT * FROM clients WHERE id=?", (client_id,)).fetchone()
-        events = connection.execute("SELECT * FROM status_events WHERE client_id=? ORDER BY id DESC LIMIT 20", (client_id,)).fetchall()
-        copied_to = places_of(connection, str(client["username"])) if client else []
-        place = copies.main_places(connection).get(client["username"]) if client else None
-        targets = target_choices(connection)
+        clients, _entries = backup_entries(connection, client_id)
+        if not clients:
+            raise HTTPException(404)
+        client = clients[0]
+        events = connection.execute(
+            "SELECT * FROM status_events WHERE client_id=? ORDER BY id DESC LIMIT 20", (client_id,)).fetchall()
+        copied_to = places_of(connection, str(client["username"]))
         active_deployment = connection.execute(
             "SELECT expires_at,rotate_ssh_key FROM deployment_tokens WHERE client_id=? AND used_at IS NULL "
             "AND expires_at>=? AND token_ciphertext IS NOT NULL ORDER BY created_at DESC LIMIT 1",
             (client_id, now_ts()),
         ).fetchone()
-        commands = connection.execute(
-            "SELECT * FROM backup_commands WHERE client_id=? ORDER BY id DESC LIMIT 20",
-            (client_id,),
-        ).fetchall()
-        run_log_rows = connection.execute(
-            "SELECT id,command_id,run_id,status,source_hostname,phase,finished_at,log_level,log_bytes,truncated,received_at "
-            "FROM backup_run_logs WHERE client_id=? ORDER BY id DESC LIMIT 20",
-            (client_id,),
-        ).fetchall()
-        run_logs = []
-        for row in run_log_rows:
-            item = dict(row)
-            item["log_size"] = format_size(item["log_bytes"])
-            run_logs.append(item)
-        active_command = connection.execute(
-            "SELECT * FROM backup_commands WHERE client_id=? AND status IN ('queued','claimed','running') "
-            "ORDER BY id DESC LIMIT 1",
-            (client_id,),
-        ).fetchone()
-        policy = connection.execute("SELECT * FROM backup_policies WHERE id=?", (client["policy_id"],)).fetchone() if client else None
-        policy_paths = connection.execute(
-            "SELECT * FROM policy_paths WHERE policy_id=? ORDER BY sort_order,id", (client["policy_id"],)
-        ).fetchall() if client else []
-        policies = connection.execute(
-            "SELECT * FROM backup_policies WHERE active=1 ORDER BY name"
-        ).fetchall()
-        if not client:
-            raise HTTPException(404)
-        schedule_state = client_schedule_state(connection, client)
-        history = backup_history(connection, client_id)[client_id]
-        applications = client_applications(connection, client_id)
-    result = checker_results().get(client["username"], {}).get("result", {})
-    try:
-        agent_payload = json.loads(client["last_payload"] or "{}")
-    except (TypeError, json.JSONDecodeError):
-        agent_payload = {}
-    if not isinstance(agent_payload, dict):
-        agent_payload = {}
-    # Older agents reported no command, so their log is found through the run it belongs to.
-    log_by_command = {item["command_id"]: item["id"] for item in run_logs if item["command_id"]}
-    log_by_run = {item["run_id"]: item["id"] for item in run_logs if item["run_id"]}
-    volume = backup_volume(result, agent_payload)
-    backup_running = bool(active_command and active_command["status"] in {"claimed", "running"}) or client["last_event"] == "started"
+        schedule = client_schedule_state(connection, client) if client["backup_active"] else None
     return render(
         request,
         "client_detail.html",
         {
-            "client": dict(client),
+            "client": client,
+            "agent": client["agent"],
             "events": events,
-            "result": result,
-            "agent_payload": agent_payload,
-            "history": history,
-            "agent": agent_state(dict(client), agent_script_digest()),
-            "last_backup_at": result.get("latest") or client["last_success_at"],
-            "volume": format_size(volume) if volume is not None else "–",
+            "schedule": schedule,
             "active_deployment": dict(active_deployment) if active_deployment else None,
             "already_deployed": client_already_deployed(client),
-            "commands": [
-                {**dict(row), "log_id": log_by_command.get(row["id"]) or log_by_run.get(row["run_id"])}
-                for row in commands
-            ],
-            "run_logs": run_logs,
-            "active_command": dict(active_command) if active_command else None,
-            "backup_running": backup_running,
-            "policy": dict(policy) if policy else None,
-            "policy_paths": policy_paths,
-            "applications": applications,
-            "policy_mail_summary": policy_mail_summary(policy) if policy else "unbekannt",
-            "retention_summary": (
-                f"{int(policy['retention_days'])} Tage; mindestens {int(policy['minimum_snapshots_to_keep'])} Stände"
-                if policy and policy["cleanup_enabled"] else "Cleanup deaktiviert"
-            ),
-            "place": place,
-            "targets": targets,
-            "policy_place": next((item["name"] for item in targets if policy and item["id"] == policy["target_id"]), "RAVEN-Server"),
-            "storage_size": format_size(int(place["size_bytes"] or 0) if place else client["storage_bytes"]),
-            "storage_checked_at": client["storage_checked_at"],
-            "storage_error": "" if place else client["storage_error"],
-            "policies": policies,
-            "schedule": schedule_state,
-            "account_exists": system_account_exists(client["username"]),
+            "account_exists": client["account_exists"],
             "home_exists": Path(client["home_path"]).is_dir(),
             "copied_to": copied_to,
             "message": request.query_params.get("message", ""),
@@ -251,7 +194,7 @@ def client_detail(request: Request, client_id: int):
     )
 
 
-def foreign_access(client: sqlite3.Row) -> dict[str, Any]:
+def foreign_access(client: Any) -> dict[str, Any]:
     """Name what somebody else left at the account of a server; it leads past everything RAVEN does."""
     found: dict[str, Any] = {"foreign_keys": [], "foreign_traces": [], "foreign_problem": ""}
     try:
@@ -419,37 +362,6 @@ def client_run_log_detail(request: Request, client_id: int, log_id: int):
     )
 
 
-@router.post("/clients/{client_id}/policy")
-def client_policy_assign(
-    request: Request, client_id: int, policy_id: int = Form(...), csrf_token: str = Form(...)
-):
-    user = require_user(request, admin=True)
-    verify_csrf(user, csrf_token)
-    with db() as connection:
-        client = connection.execute("SELECT * FROM clients WHERE id=?", (client_id,)).fetchone()
-        policy = connection.execute(
-            "SELECT * FROM backup_policies WHERE id=? AND active=1", (policy_id,)
-        ).fetchone()
-        if not client or not policy:
-            raise HTTPException(404)
-        previous_policy_id = int(client["policy_id"])
-        if previous_policy_id == policy_id:
-            return RedirectResponse(
-                f"/clients/{client_id}?tab=settings&message={quote('Diese Policy ist bereits zugewiesen')}", status_code=303
-            )
-        connection.execute(
-            "UPDATE clients SET policy_id=?,agent_config_version=agent_config_version+1,agent_config_updated_at=? WHERE id=?",
-            (policy_id, now_iso(), client_id),
-        )
-    audit(
-        request, "client.policy_assign", client["slug"],
-        f"old_policy_id={previous_policy_id} new_policy_id={policy_id} policy={policy['name']}", user_id=user["id"],
-    )
-    return RedirectResponse(
-        f"/clients/{client_id}?tab=settings&message={quote('Backup-Policy wurde zugewiesen')}", status_code=303
-    )
-
-
 @router.post("/clients/{client_id}/hostname")
 def client_hostname_update(
     request: Request, client_id: int, source_hostname: str = Form(...), csrf_token: str = Form(...)
@@ -521,58 +433,7 @@ def client_delete(request: Request, client_id: int, csrf_token: str = Form(...))
         message += f"; {client['home_path']} enthält weiterhin Daten und bleibt unverändert"
     if copied_to:
         message += f"; die Stände auf {', '.join(copied_to)} bleiben und lassen sich dort löschen"
-    return RedirectResponse(f"/?message={quote(message)}", status_code=303)
-
-
-@router.post("/clients/{client_id}/backup/trigger")
-def trigger_backup(
-    request: Request,
-    client_id: int,
-    csrf_token: str = Form(...),
-    force: str | None = Form(None),
-):
-    user = require_user(request, admin=True)
-    verify_csrf(user, csrf_token)
-    forced = bool(force)
-    with db() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        client = connection.execute("SELECT * FROM clients WHERE id=? AND active=1", (client_id,)).fetchone()
-        if not client:
-            raise HTTPException(404)
-        if not client["agent_token_hash"]:
-            raise HTTPException(409, "Client muss zuerst onboarded werden")
-        if connection.execute(
-            "SELECT 1 FROM policy_cleanup_runs WHERE policy_id=? AND status IN ('queued','running')",
-            (client["policy_id"],),
-        ).fetchone():
-            raise HTTPException(409, "Für diese Policy läuft gerade ein Cleanup")
-        active = connection.execute(
-            "SELECT * FROM backup_commands WHERE client_id=? AND status IN ('queued','claimed','running')",
-            (client_id,),
-        ).fetchone()
-        if active or client["last_event"] == "started":
-            raise HTTPException(409, "Backup ist bereits queued oder aktiv")
-        schedule_state = client_schedule_state(connection, client)
-        cursor = connection.execute(
-            "INSERT INTO backup_commands(client_id,reason,status,force,due_at,policy_snapshot,"
-            "requested_by,requested_at) VALUES(?, 'manual', 'queued', ?, ?, ?, ?, ?)",
-            (
-                client_id,
-                forced,
-                schedule_state["current_slot"],
-                json.dumps(policy_payload(connection, client["policy_id"]), ensure_ascii=False),
-                user["id"],
-                now_iso(),
-            ),
-        )
-        command_id = cursor.lastrowid
-    audit(request, "backup.trigger", client["slug"], f"command_id={command_id} force={forced}", user_id=user["id"])
-    message = (
-        "Backup wurde beauftragt"
-        if forced
-        else "Backup wurde beauftragt; der Agent lehnt es ab, solange das Intervall noch nicht abgelaufen ist"
-    )
-    return RedirectResponse(f"/clients/{client_id}?message={quote(message)}", status_code=303)
+    return RedirectResponse(f"/servers?message={quote(message)}", status_code=303)
 
 
 def build_deployment_command(raw: str) -> str:
@@ -596,10 +457,10 @@ def create_deployment_token(
     raw = secrets.token_urlsafe(32)
     minutes = int(application_settings()["deployment_token_minutes"])
     with db() as connection:
-        client = connection.execute("SELECT * FROM clients WHERE id=? AND active=1", (client_id,)).fetchone()
-        if not client:
+        client = server_backups.load_client(connection, client_id)
+        if not client or not client["active"]:
             raise HTTPException(404)
-        start_immediately = bool(run_initial_backup)
+        start_immediately = bool(run_initial_backup and client["backup_active"])
         # A fresh key pair only makes sense for a source that already holds one;
         # a first deployment generates its key anyway.
         rotate_key = bool(rotate_ssh_key) and client_already_deployed(client)
@@ -635,13 +496,13 @@ def create_deployment_token(
 def deployment_command_page(request: Request, client_id: int):
     require_user(request, admin=True)
     with db() as connection:
-        client = connection.execute("SELECT * FROM clients WHERE id=? AND active=1", (client_id,)).fetchone()
+        client = server_backups.load_client(connection, client_id)
         token = connection.execute(
             "SELECT * FROM deployment_tokens WHERE client_id=? AND used_at IS NULL AND expires_at>=? "
             "AND token_ciphertext IS NOT NULL ORDER BY created_at DESC LIMIT 1",
             (client_id, now_ts()),
         ).fetchone()
-    if not client:
+    if not client or not client["active"]:
         raise HTTPException(404)
     command = ""
     expires_at = ""
@@ -659,7 +520,7 @@ def deployment_command_page(request: Request, client_id: int):
             "command": command,
             "minutes": int(application_settings()["deployment_token_minutes"]),
             "expires_at": expires_at,
-            "start_immediately": bool(client["run_initial_backup"]),
+            "start_immediately": bool(client["run_initial_backup"] and client["backup_active"]),
             "rotate_ssh_key": rotate_key,
             "already_deployed": client_already_deployed(client),
         },

@@ -1,4 +1,4 @@
-/* Server overview */
+/* Overview of the backups and list of the servers */
 .overview-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 18px; margin-bottom: 18px; }
 .overview-card { display: grid; align-content: start; gap: 9px; margin: 0; }
 .card-line { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 16px; color: var(--muted); }
@@ -15,7 +15,7 @@
 .space-bar .part-ok { fill: var(--good-mark); }
 .space-bar.full rect { fill: var(--bad-mark); }
 .space-bar .part-running { fill: var(--info-mark); }
-.space-bar .part-unknown { fill: var(--idle-mark); }
+.space-bar .part-unknown, .space-bar .part-waiting { fill: var(--idle-mark); }
 .space-bar .part-stale { fill: var(--warn-mark); }
 .space-bar .part-error { fill: var(--bad-mark); }
 .overview-card .space-bar { margin: 0; }
@@ -63,6 +63,7 @@ a.run-dot:hover { outline: 2px solid rgba(23, 160, 133, .4); }
 .col-actions .icon-chevron { color: var(--idle-mark); }
 tr:hover .icon-chevron { color: var(--accent2); }
 
+@container (max-width: 1100px) { .server-table .col-kind { display: none; } }
 @container (max-width: 1020px) { .server-table .col-policy { display: none; } }
 @container (max-width: 860px) { .server-table .col-history { display: none; } }
 @container (max-width: 700px) { .server-table .col-storage { display: none; } }
@@ -70,8 +71,8 @@ tr:hover .icon-chevron { color: var(--accent2); }
   .server-table thead { display: none; }
   .server-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 6px 0; border-top: 1px solid var(--line-soft); }
   .server-table td { padding: 3px var(--pad); border: 0; }
-  .server-table .col-server, .server-table .col-backup, .server-table .col-agent { grid-column: 1; }
-  .server-table .col-backup, .server-table .col-agent { padding-left: 40px; }
+  .server-table .col-server, .server-table .col-backup, .server-table .col-agent, .server-table .col-contact, .server-table .col-backups { grid-column: 1; }
+  .server-table .col-backup { padding-left: 40px; }
   .server-table .col-actions { grid-column: 2; grid-row: 1 / span 3; align-self: center; width: auto; }
   .server-table td.empty { grid-column: 1 / -1; padding: 30px var(--pad); }
 }

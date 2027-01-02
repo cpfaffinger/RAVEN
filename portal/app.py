@@ -41,6 +41,7 @@ import routes_snapshots
 import routes_explorer
 import routes_policies
 import routes_clients
+import routes_backups
 import routes_agent_api
 import routes_applications
 import routes_storage
@@ -335,19 +336,19 @@ def processes_page(request: Request):
             "LEFT JOIN users u ON u.id=pr.requested_by ORDER BY pr.id DESC LIMIT 30"
         ).fetchall()]
         policies = [dict(row) for row in connection.execute(
-            "SELECT p.*,COUNT(c.id) AS client_count FROM backup_policies p "
-            "LEFT JOIN clients c ON c.policy_id=p.id AND c.active=1 "
+            "SELECT p.*,COUNT(g.client_id) AS client_count FROM backup_policies p "
+            "LEFT JOIN server_backups g ON g.policy_id=p.id "
             "GROUP BY p.id ORDER BY p.name"
         ).fetchall()]
         blocked_by_policy = {
             int(row["policy_id"]): int(row["blocked_count"])
             for row in connection.execute(
-                "SELECT c.policy_id,COUNT(DISTINCT c.id) AS blocked_count FROM clients c "
+                "SELECT g.policy_id,COUNT(DISTINCT c.id) AS blocked_count FROM clients c "
+                "JOIN server_backups g ON g.client_id=c.id "
                 "LEFT JOIN backup_commands bc ON bc.client_id=c.id "
                 "AND bc.status IN ('queued','claimed','running') "
-                "WHERE c.active=1 AND (c.last_event='started' OR bc.id IS NOT NULL) GROUP BY c.policy_id"
+                "WHERE c.active=1 AND (c.last_event='started' OR bc.id IS NOT NULL) GROUP BY g.policy_id"
             ).fetchall()
-            if row["policy_id"] is not None
         }
         cloudflare_tests = [dict(row) for row in connection.execute(
             "SELECT ct.*,u.username AS requested_by_name FROM cloudflare_test_runs ct "
@@ -396,6 +397,7 @@ app.include_router(routes_snapshots.router)
 app.include_router(routes_explorer.router)
 app.include_router(routes_policies.router)
 app.include_router(routes_clients.router)
+app.include_router(routes_backups.router)
 app.include_router(routes_agent_api.router)
 # Before the applications: /applications/targets would otherwise be read as the page of one.
 app.include_router(routes_storage.router)

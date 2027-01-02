@@ -35,12 +35,14 @@ import backup_check  # noqa: E402
 
 PUBLIC_PAGES = {"/livez", "/readyz", "/healthz", "/login", "/favicon.ico"}
 PAGES_FOR_EVERY_USER = {
-    "/", "/manual", "/account", "/checker", "/policies", "/policies/{policy_id}", "/clients/{client_id}",
+    "/", "/manual", "/account", "/checker", "/policies", "/policies/{policy_id}", "/servers", "/clients/{client_id}",
+    "/clients/{client_id}/backup",
     "/applications", "/applications/{application_id}", "/applications/policies/{policy_id}", "/applications/runs/{run_id}",
 }
 ADMIN_PAGES = (
     "/users", "/storage", "/snapshots", "/snapshots/accounts", "/snapshots/targets/new", "/processes", "/settings/smtp", "/settings/application",
     "/certificates", "/clients/new", "/explorer", "/applications/new", "/storage/new",
+    "/backups/new", "/api-tokens",
 )
 LOGIN_POSTS = {"/login", "/login/passkey/options", "/login/passkey"}
 POSTS_FOR_EVERY_USER = {
@@ -141,8 +143,8 @@ class RoleTests(PortalTestCase):
         self.admin = self.session("admin")
 
     def test_a_viewer_reaches_the_pages_open_to_every_user(self):
-        for path in ("/", "/manual", "/account", "/checker", "/policies", "/applications",
-                     f"/policies/{self.default_policy_id()}", f"/clients/{self.agent.id}"):
+        for path in ("/", "/manual", "/account", "/checker", "/policies", "/servers",
+                     f"/policies/{self.default_policy_id()}", f"/clients/{self.agent.id}", f"/clients/{self.agent.id}/backup"):
             with self.subTest(path):
                 self.assertEqual(self.viewer.get(path).status_code, 200)
 
@@ -226,12 +228,14 @@ class RoleTests(PortalTestCase):
 
     def test_an_admin_creates_a_client_without_touching_the_system(self):
         response = self.admin.submit(
-            "/clients/new", slug="bravo", source_hostname="bravo.raven.test", policy_id=self.default_policy_id()
+            "/clients/new", slug="bravo", source_hostname="bravo.raven.test"
         )
         self.assertEqual(response.status_code, 303)
         self.provisioned.assert_called_once_with("backup_bravo", core.HOME_ROOT / "backup_bravo")
         created = self.row("SELECT * FROM clients WHERE slug='bravo'")
         self.assertEqual(created["username"], "backup_bravo")
+        # Only the server; a backup is given to it afterwards.
+        self.assertEqual(self.count("server_backups", "client_id=?", created["id"]), 0)
         self.assertEqual(self.subprocess_run.call_count, 0)
 
 
@@ -552,6 +556,16 @@ class OnboardingTests(PortalTestCase):
             "/api/onboard/register", headers=bearer("deploy"),
             json={"public_key": self.KEY, "source_hostname": "alpha.test", "has_mariadb": False},
         )
+
+    def test_a_first_backup_starts_only_if_the_server_has_one(self):
+        for columns, expected in (({"active": 1}, True), ({"active": 0}, False), (None, False)):
+            with self.subTest(columns):
+                self.execute("DELETE FROM server_backups")
+                if columns:
+                    self.add_server_backup(self.agent.id, **columns)
+                self.execute("UPDATE deployment_tokens SET used_at=NULL")
+                self.execute("UPDATE clients SET run_initial_backup=1")
+                self.assertIs(self.register().json()["run_initial_backup"], expected)
 
     def test_a_source_registers_its_key_once(self):
         response = self.register()
@@ -1264,7 +1278,7 @@ class EnqueueDueSchedulesTests(AgentTestCase):
         active = self.add_policy("Aktiv")
         inactive = self.add_policy("Inaktiv")
         self.execute("UPDATE backup_policies SET active=0 WHERE id=?", inactive)
-        self.execute("UPDATE clients SET policy_id=? WHERE id=?", inactive, self.agent.id)
+        self.execute("UPDATE server_backups SET policy_id=? WHERE client_id=?", inactive, self.agent.id)
         other = self.add_client("beta", policy_id=active)
         workers.enqueue_due_schedules()
         self.assertEqual(self.commands_in("queued", self.agent), 0)
@@ -1273,7 +1287,7 @@ class EnqueueDueSchedulesTests(AgentTestCase):
     def test_the_night_the_clocks_go_back_gets_one_backup(self):
         self.patch(workers.backup_schedule, "system_zone", return_value=ZoneInfo("Europe/Vienna"))
         policy_id = self.add_policy("Nachts", schedule_hour=2)
-        self.execute("UPDATE clients SET policy_id=? WHERE id=?", policy_id, self.agent.id)
+        self.execute("UPDATE server_backups SET policy_id=? WHERE client_id=?", policy_id, self.agent.id)
         self.freeze(datetime(2026, 10, 25, 0, 1, tzinfo=timezone.utc))  # 02:01 summer time
         workers.enqueue_due_schedules()
         self.assertEqual(self.commands_in("queued"), 1)
@@ -1298,7 +1312,7 @@ class PolicyUpdateTests(AgentTestCase):
         super().setUp()
         self.policy_id = self.add_policy("Assigned")
         self.bystander = self.other
-        self.execute("UPDATE clients SET policy_id=? WHERE id=?", self.policy_id, self.agent.id)
+        self.execute("UPDATE server_backups SET policy_id=? WHERE client_id=?", self.policy_id, self.agent.id)
         self.second = self.add_client("charlie", policy_id=self.policy_id, agent_config_version=7)
         self.admin = self.session("admin")
 
@@ -1457,6 +1471,7 @@ class DefaultPolicyTests(PortalTestCase):
         super().setUp()
         self.admin = self.session("admin")
         self.seeded = self.default_policy_id()
+        self.server = self.add_client("bravo", policy_id=None)
         # Sorts before "Standard Zstd Archive", which used to win the preselection.
         self.alphabetical_first = self.add_policy("Aaa Webserver")
 
@@ -1464,7 +1479,7 @@ class DefaultPolicyTests(PortalTestCase):
         return [row["id"] for row in self.rows("SELECT id FROM backup_policies WHERE is_default=1")]
 
     def selected_option(self):
-        match = re.search(r'<option value="(\d+)"\s+selected', self.admin.get("/clients/new").text)
+        match = re.search(r'<option value="(\d+)"\s+selected', self.admin.get("/backups/new").text)
         return int(match.group(1)) if match else None
 
     def test_the_seeded_policy_is_the_default(self):
@@ -1483,7 +1498,7 @@ class DefaultPolicyTests(PortalTestCase):
         self.assertEqual(self.rows("SELECT id FROM backup_policies WHERE name='Standard Zstd Archive'"), [])
         self.assertEqual(self.defaults(), [self.seeded])
 
-    def test_onboarding_preselects_the_default_and_not_the_first_by_name(self):
+    def test_a_new_backup_preselects_the_default_and_not_the_first_by_name(self):
         self.assertEqual(self.selected_option(), self.seeded)
 
     def test_choosing_another_default_moves_the_flag_and_the_preselection(self):
@@ -1492,11 +1507,11 @@ class DefaultPolicyTests(PortalTestCase):
         self.assertEqual(self.defaults(), [self.alphabetical_first])
         self.assertEqual(self.selected_option(), self.alphabetical_first)
 
-    def test_a_server_onboarded_with_the_preselection_gets_the_default(self):
+    def test_a_backup_created_with_the_preselection_gets_the_default(self):
         self.admin.submit(f"/policies/{self.alphabetical_first}/default")
-        self.admin.submit("/clients/new", slug="bravo", policy_id=self.selected_option())
+        self.admin.submit("/backups/new", client_id=self.server.id, policy_id=self.selected_option())
         self.assertEqual(
-            self.row("SELECT policy_id FROM clients WHERE slug='bravo'")["policy_id"], self.alphabetical_first
+            self.row("SELECT policy_id FROM server_backups")["policy_id"], self.alphabetical_first
         )
 
     def test_an_inactive_or_unknown_policy_cannot_become_the_default(self):
@@ -1517,7 +1532,7 @@ class DefaultPolicyTests(PortalTestCase):
         self.assertEqual(self.defaults(), [self.seeded])
 
     def test_the_pages_show_which_policy_is_the_default(self):
-        self.assertIn("Standard für neue Server", self.admin.get("/policies").text)
+        self.assertIn('<span class="status ok">Standard</span>', self.admin.get("/policies").text)
         self.assertNotIn("Als Standard festlegen", self.admin.get(f"/policies/{self.seeded}").text)
         self.assertIn("Als Standard festlegen", self.admin.get(f"/policies/{self.alphabetical_first}").text)
 
@@ -1673,7 +1688,7 @@ class ImportExistingClientsTests(PortalTestCase):
     def test_an_imported_server_takes_part_in_the_cleanup_at_once(self):
         self.manifest("web", {"source_hostname": "web.raven.test"})
         self.import_clients()
-        self.assertEqual(self.row("SELECT policy_id FROM clients")["policy_id"], self.default_policy_id())
+        self.assertEqual(self.row("SELECT policy_id FROM server_backups")["policy_id"], self.default_policy_id())
         self.assertIn("backup_web", workers.checker_cleanup_policies())
 
     def test_a_link_is_not_followed(self):
@@ -1825,8 +1840,8 @@ class MissingHomeAlarmTests(PortalTestCase):
         # Without its Linux account the overview shows an error anyway.
         self.patch(routes_dashboard, "system_account_exists", return_value=True)
         browser = self.session()
-        self.assertIn(f"Home-Verzeichnis {core.HOME_ROOT / 'backup_web'}", browser.get(f"/clients/{self.server.id}").text)
-        self.assertIn("1 Server mit Fehler", browser.get("/").text)
+        self.assertIn(f"Home-Verzeichnis {core.HOME_ROOT / 'backup_web'}", browser.get(f"/clients/{self.server.id}/backup").text)
+        self.assertIn("1 Sicherung mit Fehler", browser.get("/").text)
 
     def test_a_removed_server_leaves_no_alarm_behind(self):
         self.check()

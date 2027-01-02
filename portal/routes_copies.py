@@ -273,28 +273,6 @@ def policy_target(
     return back(SERVERS.page(policy_id), "Hauptziel gespeichert" if name == former else main_place_message(name, former))
 
 
-@router.post("/clients/{client_id}/target")
-def client_target(request: Request, client_id: int, target_id: str = Form(""), csrf_token: str = Form(...)):
-    """Let a server back up to another place than its policy says."""
-    user = require_user(request, admin=True)
-    verify_csrf(user, csrf_token)
-    with db() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        client = connection.execute("SELECT * FROM clients WHERE id=?", (client_id,)).fetchone()
-        if not client:
-            raise HTTPException(404, "Server nicht gefunden")
-        former = copies.main_places(connection).get(client["username"], {}).get("name")
-        override = None if not target_id.strip() else choose_target(connection, target_id) or 0
-        connection.execute("UPDATE clients SET target_override=? WHERE id=?", (override, client_id))
-        name = copies.main_places(connection).get(client["username"], {}).get("name")
-    audit(request, "client.target", client["slug"], f"{name or 'RAVEN-Server'}{' (Policy)' if override is None else ''}",
-          user_id=user["id"])
-    applications.APPLICATION_WAKEUP.set()
-    copies.COPY_WAKEUP.set()
-    return back(f"/clients/{client_id}?tab=settings",
-                "Hauptziel gespeichert" if name == former else main_place_message(name, former))
-
-
 # At the target
 
 
@@ -419,14 +397,14 @@ def servers_at(connection: sqlite3.Connection, target_id: int) -> list[dict[str,
         "MAX(CASE WHEN b.state='stored' THEN b.completed_at END) AS completed_at,SUM(CASE WHEN b.state='stored' "
         "THEN b.size_bytes END) AS size_bytes,c.id AS client_id,c.slug AS client_slug,p.id AS policy_id,"
         "p.name AS policy_name FROM backups b LEFT JOIN clients c ON c.username=b.slug "
-        "LEFT JOIN backup_policies p ON p.id=c.policy_id WHERE b.kind='server' AND b.target_id=? GROUP BY b.slug", (target_id,)
+        "LEFT JOIN server_backups g ON g.client_id=c.id LEFT JOIN backup_policies p ON p.id=g.policy_id WHERE b.kind='server' AND b.target_id=? GROUP BY b.slug", (target_id,)
     ).fetchall():
         found[row["slug"]] = dict(row)
     for row in connection.execute(
         "SELECT s.username AS slug,s.id AS client_id,s.slug AS client_slug,p.id AS policy_id,p.name AS policy_name "
-        "FROM clients s JOIN backup_policies p ON p.id=s.policy_id JOIN backup_policy_copies c ON c.policy_id=p.id "
-        f"WHERE c.target_id=? UNION SELECT s.username,s.id,s.slug,p.id,p.name FROM clients s "
-        f"JOIN backup_policies p ON p.id=s.policy_id WHERE {copies.MAIN_TARGET}=?", (target_id, target_id)
+        f"FROM {copies.SERVERS} JOIN backup_policy_copies c ON c.policy_id=p.id "
+        f"WHERE c.target_id=? UNION SELECT s.username,s.id,s.slug,p.id,p.name FROM {copies.SERVERS} "
+        f"WHERE {copies.MAIN_TARGET}=?", (target_id, target_id)
     ).fetchall():
         empty = {"stored": 0, "missing": 0, "incomplete": 0, "newest": None, "completed_at": None, "size_bytes": None}
         found.setdefault(row["slug"], {**empty, **dict(row)})["covered"] = True

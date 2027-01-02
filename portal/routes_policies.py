@@ -12,12 +12,14 @@ from urllib.parse import quote
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+import applications
 import backup_schedule
 
 from core import POLICY_TARGET_RE, application_settings, checker_cleanup_configuration, db, now_iso
 from auth import audit, require_user, verify_csrf
 from routes_copies import SERVERS, free_targets, server_copies, target_choices, target_name
 from rendering import policy_mail_summary, render, validated_schedule
+from server_backups import renew_policy_configs
 
 
 router = APIRouter()
@@ -91,13 +93,32 @@ def exclusion_targets(pattern: str, paths: list[sqlite3.Row], volumes: bool = Fa
     return targets
 
 
+def copy_names(connection: sqlite3.Connection, policy_id: int, main_id: int | None) -> list[str]:
+    return [str(row["name"]) for row in applications.copy_targets(connection, policy_id, main_id)]
+
+
+def retention_text(source: Any, days: str = "retention_days", minimum: str = "minimum_backups_to_keep") -> str:
+    if not source["cleanup_enabled"]:
+        return "unbegrenzt"
+    return f"{source[days]} Tage, mind. {source[minimum]} Stände"
+
+
+def application_policies(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    return [
+        {**dict(row), "schedule": applications.describe_schedule(row), "retention": retention_text(row),
+         "target": target_name(connection, row["target_id"]),
+         "copies": copy_names(connection, row["id"], row["target_id"])}
+        for row in connection.execute(
+            "SELECT p.*,(SELECT COUNT(*) FROM applications a WHERE a.policy_id=p.id) AS application_count "
+            "FROM application_policies p ORDER BY p.name"
+        ).fetchall()
+    ]
+
+
 def touch_policy(connection: sqlite3.Connection, policy_id: int) -> None:
     """Mark a policy changed so its servers fetch a fresh agent configuration."""
     connection.execute("UPDATE backup_policies SET updated_at=? WHERE id=?", (now_iso(), policy_id))
-    connection.execute(
-        "UPDATE clients SET agent_config_version=agent_config_version+1,agent_config_updated_at=? WHERE policy_id=?",
-        (now_iso(), policy_id),
-    )
+    renew_policy_configs(connection, policy_id)
 
 
 @router.get("/policies", response_class=HTMLResponse)
@@ -105,16 +126,18 @@ def policies_page(request: Request):
     require_user(request)
     with db() as connection:
         policies = connection.execute(
-            "SELECT p.*,COUNT(DISTINCT c.id) AS client_count,COUNT(DISTINCT pp.id) AS path_count "
-            "FROM backup_policies p LEFT JOIN clients c ON c.policy_id=p.id "
+            "SELECT p.*,COUNT(DISTINCT g.client_id) AS client_count,COUNT(DISTINCT pp.id) AS path_count "
+            "FROM backup_policies p LEFT JOIN server_backups g ON g.policy_id=p.id "
             "LEFT JOIN policy_paths pp ON pp.policy_id=p.id GROUP BY p.id ORDER BY p.name"
         ).fetchall()
+        for_applications = application_policies(connection)
     defaults = application_settings()
     return render(
         request,
         "policies.html",
         {
             "policies": policies,
+            "application_policies": for_applications,
             "schedules": {
                 policy["id"]: backup_schedule.describe(
                     policy["schedule_hour"], policy["schedule_minute"], policy["interval_hours"],
@@ -208,7 +231,8 @@ def policy_detail(request: Request, policy_id: int):
             )
         ]
         clients = connection.execute(
-            "SELECT id,slug,source_hostname FROM clients WHERE policy_id=? ORDER BY slug", (policy_id,)
+            "SELECT c.id,c.slug,c.source_hostname,g.active FROM clients c JOIN server_backups g ON g.client_id=c.id "
+            "WHERE g.policy_id=? ORDER BY c.slug", (policy_id,)
         ).fetchall()
         if not policy:
             raise HTTPException(404)
@@ -305,10 +329,7 @@ def policy_update(
                  bool(mail_on_skipped), cleanup_enabled_value, retention_days,
                  minimum_snapshots_to_keep, now_iso(), policy_id),
             )
-            connection.execute(
-                "UPDATE clients SET agent_config_version=agent_config_version+1,agent_config_updated_at=? WHERE policy_id=?",
-                (now_iso(), policy_id),
-            )
+            renew_policy_configs(connection, policy_id)
     except sqlite3.IntegrityError:
         raise HTTPException(409, "Policy-Name existiert bereits")
     audit(request, "policy.update", name, f"policy_id={policy_id}", user_id=user["id"])
@@ -409,7 +430,7 @@ def policy_set_default(request: Request, policy_id: int, csrf_token: str = Form(
         connection.execute("UPDATE backup_policies SET is_default=0 WHERE is_default=1 AND id<>?", (policy_id,))
         connection.execute("UPDATE backup_policies SET is_default=1 WHERE id=?", (policy_id,))
     audit(request, "policy.set_default", str(policy["name"]), f"policy_id={policy_id}", user_id=user["id"])
-    message = f"„{policy['name']}“ ist jetzt die Standard-Policy für neue Server"
+    message = f"„{policy['name']}“ ist jetzt die Standard-Policy für neue Sicherungen"
     return RedirectResponse(f"/policies/{policy_id}?message={quote(message)}", status_code=303)
 
 
@@ -433,7 +454,7 @@ def policy_delete(request: Request, policy_id: int, csrf_token: str = Form(...))
                     "Die Standard-Policy kann nicht geloescht werden; zuerst eine andere Policy als Standard festlegen",
                 )
             client_count = connection.execute(
-                "SELECT COUNT(*) FROM clients WHERE policy_id=?", (policy_id,)
+                "SELECT COUNT(*) FROM server_backups WHERE policy_id=?", (policy_id,)
             ).fetchone()[0]
             if client_count:
                 raise HTTPException(
@@ -480,10 +501,7 @@ def policy_path_add(
                 (policy_id, source_path, target_name, order),
             )
             connection.execute("UPDATE backup_policies SET updated_at=? WHERE id=?", (now_iso(), policy_id))
-            connection.execute(
-                "UPDATE clients SET agent_config_version=agent_config_version+1,agent_config_updated_at=? WHERE policy_id=?",
-                (now_iso(), policy_id),
-            )
+            renew_policy_configs(connection, policy_id)
     except sqlite3.IntegrityError:
         raise HTTPException(409, "Quellpfad oder Zielname existiert in dieser Policy bereits")
     audit(request, "policy.path_add", str(policy_id), source_path, user_id=user["id"])
@@ -503,10 +521,7 @@ def policy_path_delete(request: Request, policy_id: int, path_id: int, csrf_toke
         if not deleted:
             raise HTTPException(404)
         connection.execute("UPDATE backup_policies SET updated_at=? WHERE id=?", (now_iso(), policy_id))
-        connection.execute(
-            "UPDATE clients SET agent_config_version=agent_config_version+1,agent_config_updated_at=? WHERE policy_id=?",
-            (now_iso(), policy_id),
-        )
+        renew_policy_configs(connection, policy_id)
     audit(request, "policy.path_delete", str(policy_id), f"path_id={path_id}", user_id=user["id"])
     return RedirectResponse(
         f"/policies/{policy_id}?tab=paths&message={quote('Ordner entfernt')}", status_code=303

@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}API-Tokens · RAVEN{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>API-Tokens</h1><p class="muted">Damit fordern andere Programme Applikations-Backups an, etwa vor einem Deployment.</p></div></div>
+{% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
+{% if new_token %}<section class="panel"><div class="panel-head"><h2>Token „{{ new_token.name }}“</h2></div><p class="muted">Jetzt kopieren: Gespeichert wird nur die Prüfsumme, angezeigt wird er nie wieder.</p><div class="inline-form"><label>API-Token<input id="api-token" class="command-field" value="{{ new_token.value }}" readonly></label><button type="button" class="primary" data-copy-target="api-token">Kopieren</button></div></section>{% endif %}
+<section class="panel"><div class="panel-head"><h2>Ausgestellte Tokens</h2></div><div class="table-wrap"><table><thead><tr><th>Name</th><th>Gilt für</th><th>Erstellt</th><th>Zuletzt benutzt</th><th></th></tr></thead><tbody>{% for token in tokens %}<tr><td>{{ token.name }}</td><td>{{ token.application_name or 'alle Applikationen' }}</td><td>{{ token.created_at|stamp }}<small>{{ token.created_by_name or '' }}</small></td><td>{{ token.last_used_at|stamp if token.last_used_at else 'noch nie' }}</td><td class="col-actions"><form method="post" action="/api-tokens/{{ token.id }}/delete" data-confirm="Token „{{ token.name }}“ widerrufen? Programme, die ihn verwenden, verlieren sofort den Zugang."><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Widerrufen</button></form></td></tr>{% else %}<tr><td colspan="5" class="empty">Noch kein Token.</td></tr>{% endfor %}</tbody></table></div>
+<form method="post" action="/api-tokens" class="stack"><input type="hidden" name="csrf_token" value="{{ csrf }}"><div class="form-grid"><label>Name<input name="name" minlength="2" maxlength="80" required placeholder="Deployment-Agent"></label><label>Gilt für<select name="application_id"><option value="">alle Applikationen</option>{% for item in applications %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select></label></div><div class="actions"><button class="primary">Token erstellen</button></div></form></section>
+<section class="panel"><div class="panel-head"><h2>Aufrufe</h2></div><p class="muted">Jeder Aufruf braucht den Kopf <code>Authorization: Bearer &lt;Token&gt;</code> und antwortet mit JSON.</p>
+<div class="table-wrap"><table><thead><tr><th>Aufruf</th><th>Wirkung</th></tr></thead><tbody>
+  <tr><td><code>POST /api/v1/applications/&lt;kennung&gt;/backups</code></td><td>Volles Backup jetzt anfordern; antwortet mit 202 und der Nummer des Laufs</td></tr>
+  <tr><td><code>GET /api/v1/backups/&lt;nummer&gt;</code></td><td>Stand eines Laufs; <code>finished</code> wird wahr, sobald er beendet ist</td></tr>
+  <tr><td><code>GET /api/v1/applications/&lt;kennung&gt;/backups</code></td><td>Letzte Läufe und das Inventar mit Ablageort</td></tr>
+  <tr><td><code>GET /api/v1/applications</code></td><td>Alle Applikationen, für die der Token gilt</td></tr>
+</tbody></table></div>
+<pre class="agent-log">curl -X POST -H "Authorization: Bearer $RAVEN_TOKEN" {{ request.url.scheme }}://{{ request.url.netloc }}/api/v1/applications/{{ applications[0].slug if applications else 'kennung' }}/backups</pre>
+<p class="muted">Direkt am gesicherten Server geht es ohne Token: <code>/root/backup --application {{ applications[0].slug if applications else 'kennung' }} --wait</code></p></section>
+{% endblock %}

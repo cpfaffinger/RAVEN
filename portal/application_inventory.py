@@ -52,7 +52,7 @@ TARGETS_IN_USE = (
     "UNION SELECT target_override FROM applications WHERE target_override>0 "
     "UNION SELECT target_id FROM backup_policy_copies "
     "UNION SELECT target_id FROM backup_policies WHERE target_id IS NOT NULL "
-    "UNION SELECT target_override FROM clients WHERE target_override>0 "
+    "UNION SELECT target_override FROM server_backups WHERE target_override>0 "
     "UNION SELECT target_id FROM backups WHERE target_id IS NOT NULL"
 )
 # Measuring the copies of servers takes a target a while, and the worker of the copies does it after every job.
@@ -94,11 +94,11 @@ def local_store(kind: str, slug: str) -> Path:
 
 
 SERVER_QUERY = (
-    "SELECT s.id,'server' AS kind,s.username AS slug,s.slug AS label,s.id AS client_id,s.active,s.policy_id,p.direct,"
+    "SELECT s.id,'server' AS kind,s.username AS slug,s.slug AS label,s.id AS client_id,g.active,g.policy_id,p.direct,"
     "p.name AS policy_name,p.cleanup_enabled,p.retention_days AS effective_retention_days,"
     "p.minimum_snapshots_to_keep AS effective_minimum_backups,"
     f"{server_copies.MAIN_TARGET} AS effective_target_id "
-    "FROM clients s JOIN backup_policies p ON p.id=s.policy_id "
+    f"FROM {server_copies.SERVERS} "
 )
 
 
@@ -1264,7 +1264,7 @@ def housekeeping() -> None:
             if holder["kind"] == APPLICATION:
                 connection.execute("UPDATE applications SET storage_error=? WHERE id=?", (error, holder["id"]))
             else:
-                connection.execute("UPDATE clients SET retention_error=? WHERE id=?", (error, holder["id"]))
+                connection.execute("UPDATE server_backups SET retention_error=? WHERE client_id=?", (error, holder["id"]))
     if removed:
         with db() as connection:
             waiting = connection.execute("SELECT 1 FROM backups WHERE transfer_error<>'' LIMIT 1").fetchone()

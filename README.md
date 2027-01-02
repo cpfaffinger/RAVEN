@@ -31,7 +31,7 @@ Dieses Repository enthält drei zusammengehörige Komponenten:
 - `backup_check.py`: zentraler, zustandsbehafteter Backup- und Speicherplatz-Checker.
 - `portal/`: öffentlich erreichbares, TLS-geschütztes Onboarding- und Statusportal.
 
-Das Portal modelliert wiederverwendbare Backup-Policies. Jeder Server besitzt genau eine Policy; jeder konfigurierte Pfad wird entweder als aktuelle `sync`-Kopie oder als direkt gestreamtes `tar.zst` gesichert. Alle persistenten MariaDB- und Dateisystem-Sicherungen sind Zstandard-komprimiert. Jeder Queue-Auftrag enthält einen unveränderlichen Policy-Snapshot, damit spätere Änderungen laufende oder bereits wartende Backups nicht beeinflussen. Eine bestehende Policy lässt sich in der Detailansicht als Vorlage duplizieren – die Kopie übernimmt Zeitplan, Mailereignisse, MariaDB-Optionen und alle Pfadregeln, bleibt aber zunächst ohne Serverzuweisung. Nicht mehr zugewiesene Policies können Administratoren dort ebenso sicher löschen; historische Auftragssnapshots bleiben erhalten.
+Das Portal modelliert wiederverwendbare Backup-Policies. Server und Sicherung sind getrennt: Der Server ist die Maschine mit ihrem Agenten, die Sicherung sagt, was davon wann wohin geht. Ein Server kann höchstens eine Sicherung als Ganzes haben, dazu beliebig viele Applikationen, oder gar keine. Jede Sicherung hat genau eine Policy; jeder konfigurierte Pfad wird entweder als aktuelle `sync`-Kopie oder als direkt gestreamtes `tar.zst` gesichert. Alle persistenten MariaDB- und Dateisystem-Sicherungen sind Zstandard-komprimiert. Jeder Queue-Auftrag enthält einen unveränderlichen Policy-Snapshot, damit spätere Änderungen laufende oder bereits wartende Backups nicht beeinflussen. Eine bestehende Policy lässt sich in der Detailansicht als Vorlage duplizieren – die Kopie übernimmt Zeitplan, Mailereignisse, MariaDB-Optionen und alle Pfadregeln, bleibt aber zunächst ohne Serverzuweisung. Nicht mehr zugewiesene Policies können Administratoren dort ebenso sicher löschen; historische Auftragssnapshots bleiben erhalten.
 
 Produktionspfade:
 
@@ -155,12 +155,15 @@ curl --fail https://backup.example.com:49180/readyz
 Danach im Browser `https://<Portal-Hostname>:<HTTPS-Port>` öffnen und mit dem während der Installation angelegten Admin anmelden. Die sinnvolle Reihenfolge im Portal ist:
 
 1. Unter **Policies** eine Backup-Policy anlegen oder die Standard-Policy prüfen.
-2. Unter **Neuen Server onboarden** Quelle, Policy, Logging und Mailverhalten festlegen; Wunschzeit und Intervall kommen aus der Policy.
-3. In den Clientdetails ein Deployment-Token erzeugen.
-4. Den angezeigten Curl-Befehl einmalig als `root` auf dem Quellserver ausführen.
-5. Agent-Readiness, ersten Portal-Poll und später das Ergebnis des geplanten Backups im Dashboard kontrollieren.
+2. Unter **Server → Neuen Server onboarden** Quelle und Logging festlegen.
+3. Auf der Seite des Servers **Sicherung anlegen** wählen und die Policy bestimmen; Wunschzeit, Intervall und Mails kommen von dort. Ohne Sicherung meldet der Agent nur, dass er da ist.
+4. Auf der Seite des Servers ein Deployment-Token erzeugen.
+5. Den angezeigten Curl-Befehl einmalig als `root` auf dem Quellserver ausführen.
+6. Agent-Readiness und ersten Portal-Poll unter **Server** kontrollieren, später das Ergebnis des geplanten Backups unter **Sicherungen**.
 
-Ein bereits onboardeter Server kann aus den Clientdetails jederzeit **erneut deployt** werden. Das Re-Deployment installiert Agent, Konfiguration, SSH- und Cron-Block frisch und vergibt ein neues Agent-Token. Standardmäßig ist dabei **Neuen SSH-Schlüssel erzeugen** aktiv: Der Bootstrap legt den bisherigen `raven_backup_*`-Schlüssel beiseite, erzeugt einen frischen Ed25519-Schlüssel, und das Portal ersetzt den Eintrag in `authorized_keys`, sodass der alte Schlüssel sofort seinen Zugang verliert; nach erfolgreicher Registrierung wird er auf der Quelle gelöscht. Scheitert die Registrierung, bleibt der alte Schlüssel als `raven_backup_<slug>.replaced-<Zeitstempel>` für ein Zurückrollen erhalten. Ohne diese Option ist das Re-Deployment idempotent: vorhandene RAVEN-Schlüssel werden wiederverwendet. Historische `pulseone_backup_*`-Identitäten werden ohne Schlüsselrotation in den aktuellen `raven_backup_*`-Pfad übernommen, und der öffentliche Schlüssel wird stets neu aus dem privaten Schlüssel abgeleitet.
+Eine Sicherung lässt sich **pausieren**: Der Zeitplan ruht und der Checker meldet sie nicht als überfällig; Aufbewahrung und Backups von Hand gehen weiter. **Sicherung entfernen** beendet sie. Der Server bleibt angemeldet, und was schon gesichert ist, bleibt liegen, bis es jemand löscht.
+
+Ein bereits onboardeter Server kann auf seiner Seite jederzeit **erneut deployt** werden. Das Re-Deployment installiert Agent, Konfiguration, SSH- und Cron-Block frisch und vergibt ein neues Agent-Token. Standardmäßig ist dabei **Neuen SSH-Schlüssel erzeugen** aktiv: Der Bootstrap legt den bisherigen `raven_backup_*`-Schlüssel beiseite, erzeugt einen frischen Ed25519-Schlüssel, und das Portal ersetzt den Eintrag in `authorized_keys`, sodass der alte Schlüssel sofort seinen Zugang verliert; nach erfolgreicher Registrierung wird er auf der Quelle gelöscht. Scheitert die Registrierung, bleibt der alte Schlüssel als `raven_backup_<slug>.replaced-<Zeitstempel>` für ein Zurückrollen erhalten. Ohne diese Option ist das Re-Deployment idempotent: vorhandene RAVEN-Schlüssel werden wiederverwendet. Historische `pulseone_backup_*`-Identitäten werden ohne Schlüsselrotation in den aktuellen `raven_backup_*`-Pfad übernommen, und der öffentliche Schlüssel wird stets neu aus dem privaten Schlüssel abgeleitet.
 
 Wird ein Quellserver **umbenannt**, ist kein neues Onboarding nötig. Der Agent ist an den Hostnamen gebunden, für den er ausgeliefert wurde, und das Portal weist Abfragen unter einem anderen Namen ab. Meldet sich der Agent unter einem neuen Namen, zeigt die Clientdetailseite das an und übernimmt ihn per Knopf; alternativ lässt sich der Name unter **Konfiguration → Quellhostname** direkt setzen (er muss `hostname -f` auf der Quelle entsprechen). Das Portal erhöht dabei die Konfigurationsversion, der Agent erhält beim nächsten Poll die angepasste Konfiguration, und Token, SSH-Schlüssel, Zielkonto und bisherige Backups bleiben unverändert.
 
@@ -227,7 +230,7 @@ Der zentrale Scheduler queued einen Auftrag, sobald der laufende Termin offen is
 
 - Bei jedem Poll liefert das Portal Wunschzeit, Intervall, den laufenden Termin und den Zeitpunkt des letzten Erfolgs mit. Eine geänderte Policy wirkt deshalb ab dem nächsten Abruf, ohne dass ein Client neu ausgerollt werden muss.
 - Der Agent vergleicht das Portalergebnis mit seinem lokalen Zustand unter `/var/lib/raven-backup/` und lehnt einen Auftrag ab, solange der Termin bereits durch ein erfolgreiches Backup erfüllt ist. Der Auftrag erscheint dann als `SKIPPED`.
-- Nur ein ausdrücklich erzwungener Auftrag umgeht die Prüfung: das Kontrollkästchen **Intervall ignorieren (Force)** in den Clientdetails oder `--force` beim direkten Aufruf des Agenten.
+- Nur ein ausdrücklich erzwungener Auftrag umgeht die Prüfung: das Kontrollkästchen **Intervall ignorieren (Force)** auf der Seite der Sicherung oder `--force` beim direkten Aufruf des Agenten.
 
 Auch das Agent-Skript selbst wird über denselben Kanal aktuell gehalten: Der Agent meldet die Prüfsumme seiner Datei, und das Portal liefert bei Abweichung die aktuelle Fassung aus. Sie wird geprüft, atomar geschrieben und ab dem folgenden Lauf verwendet.
 
@@ -245,7 +248,7 @@ Die Übersicht zeigt den freien, belegten und gesamten Speicher des Dateisystems
 
 Neben dem Backup des ganzen Servers sichert RAVEN einzelne Applikationen öfter: eine Datenbank, einen Webordner, Docker-Container, Docker-Volumes oder jede Kombination daraus. Grundlage bleibt das Server-Backup. Eine Applikation gehört immer zu einem onboardeten Server und läuft über denselben Agenten, aber als eigener Lauf, mit eigener Policy, eigener Ablage und eigener Aufbewahrung.
 
-Verwaltet wird das unter **Applikationen**:
+Applikationen stehen unter **Sicherungen** neben den Servern, ihre Policies unter **Policies → Applikationen**:
 
 1. **Policy** anlegen: feste Uhrzeiten (etwa `06:00, 14:00, 22:00`), ein Intervall in Stunden oder nur auf Anforderung, dazu Aufbewahrung, Mails und Speicherziel. Uhrzeiten gelten in der Zeitzone des RAVEN-Servers.
 2. **Applikation** anlegen und einem Server zuordnen. Die Kennung (`goactive`) bestimmt den Ordner und lässt sich nicht mehr ändern. Aufbewahrung und Speicherziel der Policy kann jede Applikation überschreiben.
@@ -275,7 +278,7 @@ Verwaltet wird das unter **Applikationen**:
   python3 /root/backup --application goactive --wait   # wartet auch auf einen eingereihten Auftrag
   ```
 
-- **API** mit einem Token aus **Applikationen → API**, wahlweise auf eine Applikation beschränkt:
+- **API** mit einem Token aus **Einstellungen → API-Tokens**, wahlweise auf eine Applikation beschränkt:
 
   ```bash
   curl -X POST -H "Authorization: Bearer $TOKEN" https://backup.example.com:49180/api/v1/applications/goactive/backups
@@ -574,7 +577,7 @@ Damit ein hängender Transfer die Laufsperre nicht festhält, bricht der Agent j
 
 ## Server aus dem Portal entfernen
 
-Ein Server bleibt in der Übersicht, solange sein Linux-Zielkonto besteht – der Bestandsimport beim Portalstart würde einen gelöschten Eintrag ohnehin wieder anlegen. Wurde das Konto auf dem Zielserver entfernt, meldet die Übersicht **Systemkonto fehlt** und zählt den Eintrag unter **Fehler**; auch der Checker meldet den Server als Fehler. Über **Entfernen** in der Zeile oder die Einstellungen des Servers lässt er sich dann dauerhaft löschen; entfernt werden Eintrag, Aufträge, Ereignisse, Laufprotokolle und Deployment-Tokens.
+Ein Server bleibt unter **Server** stehen, solange sein Linux-Zielkonto besteht – der Bestandsimport beim Portalstart würde einen gelöschten Eintrag ohnehin wieder anlegen. Wurde das Konto auf dem Zielserver entfernt, meldet die Übersicht **Systemkonto fehlt** und zählt den Eintrag unter **Fehler**; auch der Checker meldet den Server als Fehler. Über **Entfernen** in der Zeile oder die Einstellungen des Servers lässt er sich dann dauerhaft löschen; entfernt werden Eintrag, Aufträge, Ereignisse, Laufprotokolle und Deployment-Tokens.
 
 Das Home-Verzeichnis rührt RAVEN dabei nicht an. Sind dort noch Sicherungen abgelegt, weist das Portal darauf hin und die Daten bleiben liegen, bis sie bewusst entfernt werden; auch das tägliche Cleanup lässt sie in Ruhe. Der Checker meldet ein solches Home weiter als Fehler, bis das Konto in `backup-check.toml` unter `[monitor].ignore` steht oder die Daten entfernt sind. Kopien auf Speicherzielen bleiben ebenfalls liegen und lassen sich auf der Seite des Ziels löschen.
 

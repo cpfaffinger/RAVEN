@@ -1,4 +1,4 @@
-"""The server overview, its activity feed and the storage refresh."""
+"""The overview of all backups, its activity feed and the storage refresh."""
 
 from __future__ import annotations
 
@@ -11,7 +11,9 @@ from urllib.parse import quote
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+import applications
 import copies
+import server_backups
 
 from core import (
     HOME_ROOT, age_text, agent_script_asset, db, format_size, format_stamp, hours_since, parsed_timestamp,
@@ -43,7 +45,13 @@ AUDIT_LABELS = {
     "application_policy.copy_delete": "Kopie einer Applikations-Policy entfernt",
     "application_policy.copy_update": "Kopie einer Applikations-Policy geändert",
     "policy.target": "Hauptziel einer Policy geändert",
-    "client.target": "Hauptziel eines Servers geändert",
+    "client.target": "Hauptziel eines Server-Backups geändert",
+    "application.pause": "Applikation pausiert",
+    "application.resume": "Applikation fortgesetzt",
+    "server_backup.create": "Sicherung eines Servers angelegt",
+    "server_backup.pause": "Sicherung eines Servers pausiert",
+    "server_backup.resume": "Sicherung eines Servers fortgesetzt",
+    "server_backup.remove": "Sicherung eines Servers entfernt",
     "client.receiver": "Zugang eines Servers umgestellt",
     "client.foreign_keys": "Fremde Schlüssel eines Servers entfernt",
     "storage.receiver": "Zugang aller Server umgestellt",
@@ -162,7 +170,7 @@ def backup_event_entry(row: sqlite3.Row) -> dict[str, Any]:
         "title": title,
         "subject": str(row["slug"]),
         "detail": " · ".join(facts),
-        "link": f"/clients/{int(row['client_id'])}",
+        "link": f"/clients/{int(row['client_id'])}/backup",
     }
 
 
@@ -191,7 +199,7 @@ def activity_feed(kind: str = "all", limit: int = ACTIVITY_LIMIT) -> list[dict[s
                     "title": "Backup abgelehnt",
                     "subject": str(row["slug"]),
                     "detail": str(row["message"] or "Intervall noch nicht abgelaufen"),
-                    "link": f"/clients/{int(row['client_id'])}",
+                    "link": f"/clients/{int(row['client_id'])}/backup",
                 })
         if kind in {"all", "application"}:
             for row in connection.execute(
@@ -361,7 +369,7 @@ HISTORY_LABELS = {
     "success": "gesichert", "failure": "fehlgeschlagen", "missing": "kein Backup",
     "pending": "heute noch kein Backup", "idle": "kein Backup fällig", "none": "noch nicht aufgenommen",
 }
-SORTS = ("state", "server", "volume", "storage", "agent")
+SORTS = ("state", "name", "volume", "storage")
 # The agent replaces an outdated script on its own, so that state needs nobody.
 AGENT_PROBLEMS = {"unconverted", "offline", "legacy"}
 STATE_VIEWS = {
@@ -371,54 +379,88 @@ STATE_VIEWS = {
 STATE_RANKS = {"error": 0, "stale": 1, "unknown": 2}
 
 
-def backup_history(connection: sqlite3.Connection, client_id: int | None = None) -> dict[int, list[dict[str, str]]]:
-    """Tell for every server how each of the last days went, oldest first.
+def day_history(
+    outcomes: dict[Any, dict[str, str]], first: datetime | None, since: datetime | None, scheduled: bool, interval_hours: int,
+) -> list[dict[str, str]]:
+    """Tell how each of the last days of one backup went, oldest first.
 
-    Days before the first reported backup stay blank, and a policy that backs up
-    less than once a day cannot miss a single day.
+    Days before the first backup stay blank. A day without one is only missed
+    if one was due: not without a schedule, not with an interval above a day,
+    and not before ``since``, while the backup was paused.
     """
     today = datetime.now().astimezone().date()
-    days = [today - timedelta(days=offset) for offset in range(HISTORY_DAYS - 1, -1, -1)]
-    since = (datetime.now(timezone.utc) - timedelta(days=HISTORY_DAYS)).isoformat()
+    first_day = first.astimezone().date() if first else None
+    since_day = since.astimezone().date() if since else None
+    entries = []
+    for offset in range(HISTORY_DAYS - 1, -1, -1):
+        day = today - timedelta(days=offset)
+        outcome = outcomes.get(day)
+        if outcome:
+            state = outcome["state"]
+        elif first_day is None or day < first_day:
+            state = "none"
+        elif day == today:
+            state = "pending" if scheduled else "idle"
+        else:
+            due = scheduled and interval_hours <= 24 and not (since_day and day < since_day)
+            state = "missing" if due else "idle"
+        time = f" um {outcome['time']}" if outcome else ""
+        entries.append({"state": state, "title": f"{day:%d.%m.}: {HISTORY_LABELS[state]}{time}"})
+    return entries
+
+
+def daily_outcomes(rows: Any) -> dict[int, dict[Any, dict[str, str]]]:
+    """Sort rows of (owner, outcome, time) by owner and day."""
     outcomes: dict[int, dict[Any, dict[str, str]]] = {}
-    for row in connection.execute(
-        "SELECT client_id,event,created_at FROM status_events "
-        "WHERE event IN ('success','failure') AND created_at>=? AND (? IS NULL OR client_id=?) ORDER BY id",
-        (since, client_id, client_id),
-    ):
-        moment = parsed_timestamp(row["created_at"])
+    for owner, outcome, at in rows:
+        moment = parsed_timestamp(at)
         if not moment:
             continue
         moment = moment.astimezone()
-        seen = outcomes.setdefault(int(row["client_id"]), {})
+        seen = outcomes.setdefault(int(owner), {})
         # One success makes the day a good one, whatever failed around it.
-        if row["event"] == "success" or moment.date() not in seen:
-            seen[moment.date()] = {"state": str(row["event"]), "time": moment.strftime("%H:%M")}
-    history: dict[int, list[dict[str, str]]] = {}
-    for row in connection.execute(
-        "SELECT c.id,p.interval_hours,(SELECT MIN(e.created_at) FROM status_events e "
-        "WHERE e.client_id=c.id AND e.event IN ('success','failure')) AS first_at "
-        "FROM clients c LEFT JOIN backup_policies p ON p.id=c.policy_id WHERE ? IS NULL OR c.id=?",
-        (client_id, client_id),
-    ):
-        first = parsed_timestamp(row["first_at"])
-        first_day = first.astimezone().date() if first else None
-        seen = outcomes.get(int(row["id"]), {})
-        entries = []
-        for day in days:
-            outcome = seen.get(day)
-            if outcome:
-                state = outcome["state"]
-            elif first_day is None or day < first_day:
-                state = "none"
-            elif day == today:
-                state = "pending"
-            else:
-                state = "idle" if int(row["interval_hours"] or 24) > 24 else "missing"
-            time = f" um {outcome['time']}" if outcome else ""
-            entries.append({"state": state, "title": f"{day:%d.%m.}: {HISTORY_LABELS[state]}{time}"})
-        history[int(row["id"])] = entries
-    return history
+        if outcome == "success" or moment.date() not in seen:
+            seen[moment.date()] = {"state": str(outcome), "time": moment.strftime("%H:%M")}
+    return outcomes
+
+
+def history_start() -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=HISTORY_DAYS)).isoformat()
+
+
+def backup_history(connection: sqlite3.Connection, client_id: int | None = None) -> dict[int, list[dict[str, str]]]:
+    """Return the last days of every server with a backup."""
+    outcomes = daily_outcomes(connection.execute(
+        "SELECT client_id,event,created_at FROM status_events "
+        "WHERE event IN ('success','failure') AND created_at>=? AND (? IS NULL OR client_id=?) ORDER BY id",
+        (history_start(), client_id, client_id),
+    ))
+    return {
+        int(row["id"]): day_history(
+            outcomes.get(int(row["id"]), {}), parsed_timestamp(row["first_at"]), parsed_timestamp(row["since"]),
+            bool(row["active"]), int(row["interval_hours"]))
+        for row in connection.execute(
+            "SELECT s.id,g.active,g.since,p.interval_hours,(SELECT MIN(e.created_at) FROM status_events e "
+            "WHERE e.client_id=s.id AND e.event IN ('success','failure')) AS first_at "
+            f"FROM {server_backups.SERVERS} WHERE ? IS NULL OR s.id=?", (client_id, client_id))
+    }
+
+
+def application_history(connection: sqlite3.Connection, rows: list[sqlite3.Row]) -> dict[int, list[dict[str, str]]]:
+    """Return the last days of the given applications."""
+    outcomes = daily_outcomes(connection.execute(
+        "SELECT application_id,status,finished_at FROM application_runs "
+        "WHERE status IN ('success','failure') AND finished_at>=? ORDER BY id", (history_start(),)))
+    first = {row["application_id"]: row["first_at"] for row in connection.execute(
+        "SELECT application_id,MIN(finished_at) AS first_at FROM application_runs "
+        "WHERE status IN ('success','failure') GROUP BY application_id")}
+    return {
+        int(row["id"]): day_history(
+            outcomes.get(int(row["id"]), {}), parsed_timestamp(first.get(row["id"])), parsed_timestamp(row["schedule_since"]),
+            bool(row["active"]) and row["schedule_mode"] != "manual",
+            int(row["interval_hours"]) if row["schedule_mode"] == "interval" else 24)
+        for row in rows
+    }
 
 
 def first_int(*values: Any) -> int | None:
@@ -441,75 +483,190 @@ def backup_volume(result: dict[str, Any], payload: dict[str, Any]) -> int | None
     )
 
 
-def server_view(client: dict[str, Any], result: dict[str, Any], script_digest: str) -> dict[str, Any]:
-    """Add everything the overview shows about one server."""
+def host_view(client: dict[str, Any], script_digest: str) -> dict[str, Any]:
+    """Add what every list shows about the server itself."""
     client["account_exists"] = system_account_exists(client["username"])
     client["agent"] = agent_state(client, script_digest)
+    client["agent_problem"] = client["agent"]["state"] in AGENT_PROBLEMS
+    return client
+
+
+def server_state(client: dict[str, Any], result: dict[str, Any], awaited: bool) -> tuple[str, str]:
+    """Say how the backup of a server is doing."""
+    # Without its account the server cannot deliver backups, whatever the last check said.
+    if not client["account_exists"]:
+        return "error", "Systemkonto fehlt"
+    if client["last_event"] == "started":
+        return STATE_VIEWS["RUNNING"]
+    if not client["backup_active"]:
+        return "paused", "Pausiert"
+    if not awaited:
+        return "waiting", f"Wartet auf das {'nächste' if client['last_success_at'] else 'erste'} Backup"
+    return STATE_VIEWS.get(str(result.get("status") or client["last_event"] or "").upper(), ("unknown", "Noch nicht geprüft"))
+
+
+def server_entry(client: dict[str, Any], result: dict[str, Any], awaited: bool) -> dict[str, Any]:
+    """Describe the backup of a whole server for the overview."""
     try:
         payload = json.loads(client.get("last_payload") or "{}")
     except (TypeError, json.JSONDecodeError):
         payload = {}
     if not isinstance(payload, dict):
         payload = {}
-    status = result.get("status") or ("RUNNING" if client["last_event"] == "started" else client["last_event"])
-    css, label = STATE_VIEWS.get(str(status or "").upper(), ("unknown", "Noch nicht geprüft"))
-    # Without its account the server cannot deliver backups, whatever the last check said.
-    if not client["account_exists"]:
-        css, label = "error", "Systemkonto fehlt"
-    client["state"] = {"css": css, "label": label}
-    client["result"] = result
-    client["last_backup_at"] = result.get("latest") or client["last_success_at"]
-    client["volume_bytes"] = backup_volume(result, payload)
-    client["volume"] = format_size(client["volume_bytes"]) if client["volume_bytes"] is not None else "Noch keine Messung"
-    client["volume_source"] = (
-        "Vom Checker gemessen" if result.get("volume_bytes") is not None else "Vom Agenten gemeldet"
-    )
-    client["retention"] = (
-        f"{int(client['retention_days'])} Tage, mind. {int(client['minimum_snapshots_to_keep'])}"
-        if client.get("cleanup_enabled") else "Ohne Aufräumen"
-    )
-    agent_problem = client["agent"]["state"] in AGENT_PROBLEMS
-    client["attention"] = css in STATE_RANKS or agent_problem
-    client["rank"] = STATE_RANKS.get(css, 3 if agent_problem else 4)
-    return client
+    css, label = server_state(client, result, awaited)
+    volume = backup_volume(result, payload)
+    return {
+        "kind": "server", "kind_label": "Ganzer Server", "id": int(client["id"]), "name": client["slug"],
+        "link": f"/clients/{client['id']}/backup", "host": client["source_hostname"] or client["username"],
+        "search": f"{client['slug']} {client['source_hostname'] or ''} {client['username']} {client['policy_name'] or ''} server",
+        "client": client, "state": {"css": css, "label": label}, "result": result,
+        "detail": str(result.get("detail") or "") if client["account_exists"] and css in {"error", "stale"} else "",
+        "last_backup_at": result.get("latest") or client["last_success_at"],
+        "volume_bytes": volume,
+        "volume_source": "Vom Checker gemessen" if result.get("volume_bytes") is not None else "Vom Agenten gemeldet",
+        "storage_bytes": client["storage_bytes"], "storage_place": "", "storage_error": client["storage_error"],
+        "storage_checked_at": client["storage_checked_at"],
+        "policy_name": client["policy_name"], "policy_link": f"/policies/{client['policy_id']}",
+        "retention": (
+            f"{int(client['retention_days'])} Tage, mind. {int(client['minimum_snapshots_to_keep'])}"
+            if client.get("cleanup_enabled") else "Ohne Aufräumen"
+        ),
+    }
 
 
-def sorted_servers(clients: list[dict[str, Any]], sort: str, direction: str) -> list[dict[str, Any]]:
-    clients = sorted(clients, key=lambda client: client["slug"])
+def application_state(row: Any, latest: Any, result: dict[str, Any]) -> tuple[str, str, str]:
+    """Say how the backup of an application is doing, and why if it is not well."""
+    if latest and latest["status"] in {"queued", "claimed", "running"}:
+        return (*STATE_VIEWS["RUNNING"], "")
+    if not row["active"]:
+        return "paused", "Pausiert", ""
+    # The checker looks once an hour; a run that failed since then counts at once.
+    if latest and latest["status"] == "failure":
+        return (*STATE_VIEWS["ERROR"], str(latest["message"] or ""))
+    checked = str(result.get("status") or "").upper()
+    if checked in {"STALE", "ERROR"}:
+        return (*STATE_VIEWS[checked], str(result.get("detail") or ""))
+    if latest:
+        return (*STATE_VIEWS["OK"], "")
+    return "waiting", "Wartet auf das erste Backup", ""
+
+
+def application_entries(
+    connection: sqlite3.Connection, checks: dict[str, Any], hosts: dict[int, dict[str, Any]], client_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Describe the backups of the applications for the overview."""
+    rows = connection.execute(
+        applications.APPLICATION_QUERY + "WHERE ? IS NULL OR a.client_id=? ORDER BY a.name", (client_id, client_id)).fetchall()
+    history = application_history(connection, rows)
+    targets = {row["id"]: str(row["name"]) for row in connection.execute("SELECT id,name FROM storage_targets")}
+    entries = []
+    for row in rows:
+        latest = connection.execute(
+            "SELECT status,message FROM application_runs WHERE application_id=? ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
+        success = connection.execute(
+            "SELECT finished_at,size_bytes FROM application_runs WHERE application_id=? AND status='success' "
+            "ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
+        stored = connection.execute(
+            "SELECT SUM(size_bytes) FROM backups WHERE kind='application' AND slug=? AND state='stored' AND target_id IS ?",
+            (row["slug"], row["effective_target_id"])).fetchone()[0]
+        css, label, detail = application_state(row, latest, checks.get(f"APP_{row['slug']}", {}).get("result", {}))
+        entries.append({
+            "kind": "application", "kind_label": "Applikation", "id": int(row["id"]), "name": row["name"],
+            "link": f"/applications/{row['id']}", "host": f"auf {row['client_slug']}",
+            "search": f"{row['name']} {row['slug']} {row['client_slug']} {row['source_hostname'] or ''} {row['policy_name']} applikation",
+            "client": hosts[int(row["client_id"])], "state": {"css": css, "label": label}, "detail": detail,
+            "last_backup_at": success["finished_at"] if success else None,
+            "volume_bytes": success["size_bytes"] if success else None, "volume_source": "Vom Agenten gemeldet",
+            "storage_bytes": int(stored or 0), "storage_place": targets.get(row["effective_target_id"], ""),
+            "storage_error": "", "storage_checked_at": None,
+            "policy_name": row["policy_name"], "policy_link": f"/applications/policies/{row['policy_id']}",
+            "retention": (
+                f"{row['effective_retention_days']} Tage, mind. {row['effective_minimum_backups']}"
+                if row["cleanup_enabled"] else "Ohne Aufräumen"
+            ),
+            "schedule": applications.describe_schedule(row) if row["active"] else "pausiert",
+            "next_slot": applications.next_slot(row), "history": history[int(row["id"])],
+        })
+    return entries
+
+
+OVERVIEW_QUERY = (
+    "SELECT c.*,g.policy_id,g.active AS backup_active,g.since AS backup_since,g.target_override,p.name AS policy_name,"
+    "p.cleanup_enabled,p.retention_days,p.minimum_snapshots_to_keep,p.interval_hours,p.start_offset_minutes FROM clients c "
+    "LEFT JOIN server_backups g ON g.client_id=c.id LEFT JOIN backup_policies p ON p.id=g.policy_id "
+)
+
+
+def backup_entries(
+    connection: sqlite3.Connection, client_id: int | None = None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return the servers and everything that backs them up, each with its state."""
+    checks, script_digest = checker_results(), agent_script_digest()
+    clients = [host_view(dict(row), script_digest) for row in connection.execute(
+        OVERVIEW_QUERY + "WHERE ? IS NULL OR c.id=? ORDER BY c.slug", (client_id, client_id))]
+    history = backup_history(connection, client_id)
+    places = copies.main_places(connection)
+    entries = []
+    for client in clients:
+        if client["policy_id"] is None:
+            continue
+        awaited = server_backups.awaited(client, int(client["interval_hours"]), int(client["start_offset_minutes"]))
+        entry = server_entry(client, checks.get(client["username"], {}).get("result", {}), awaited)
+        entry["history"] = history[int(client["id"])]
+        if place := places.get(client["username"]):
+            entry.update(storage_place=place["name"], storage_bytes=int(place["size_bytes"] or 0), storage_error="")
+        entries.append(entry)
+    entries += application_entries(connection, checks, {int(client["id"]): client for client in clients}, client_id)
+    for entry in entries:
+        css = entry["state"]["css"]
+        # Nobody waits for a paused backup, so a silent agent is no problem of it.
+        agent_problem = entry["client"]["agent_problem"] and css != "paused"
+        entry["agent_problem"] = entry["client"]["agent"]["label"] if agent_problem else ""
+        entry["volume"] = format_size(entry["volume_bytes"]) if entry["volume_bytes"] is not None else "Noch keine Messung"
+        entry["attention"] = css in STATE_RANKS or agent_problem
+        entry["rank"] = STATE_RANKS.get(css, 3 if agent_problem else 5 if css == "paused" else 4)
+        entry["policy_name"] = entry["policy_name"] or ""
+        entry["search"] = entry["search"].lower()
+    for client in clients:
+        client["backups"] = [entry for entry in entries if entry["client"] is client]
+    return clients, entries
+
+
+def sorted_entries(entries: list[dict[str, Any]], sort: str, direction: str) -> list[dict[str, Any]]:
+    entries = sorted(entries, key=lambda entry: str(entry["name"]).lower())
     reverse = direction == "desc"
     if sort in ("volume", "storage"):
         field = f"{sort}_bytes"
-        known = [client for client in clients if client[field] is not None]
-        unknown = [client for client in clients if client[field] is None]
-        return sorted(known, key=lambda client: int(client[field]), reverse=reverse) + unknown
-    keys = {
-        "server": lambda client: client["slug"],
-        "agent": lambda client: client["agent"]["rank"],
-        "state": lambda client: client["rank"],
-    }
-    return sorted(clients, key=keys[sort], reverse=reverse)
+        known = [entry for entry in entries if entry[field] is not None]
+        unknown = [entry for entry in entries if entry[field] is None]
+        return sorted(known, key=lambda entry: int(entry[field]), reverse=reverse) + unknown
+    keys = {"name": lambda entry: str(entry["name"]).lower(), "state": lambda entry: entry["rank"]}
+    return sorted(entries, key=keys[sort], reverse=reverse)
 
 
 def count_text(count: int, one: str, many: str) -> str:
     return f"{count} {one if count == 1 else many}"
 
 
-def overview_summary(clients: list[dict[str, Any]], counts: dict[str, int]) -> str:
-    """Say in one sentence whether somebody has to act."""
+def overview_summary(clients: list[dict[str, Any]], counts: dict[str, int]) -> list[tuple[str, str]]:
+    """Say in one line whether somebody has to act; every part comes with the page to look at, if it is another one."""
     if not clients:
-        return "Noch kein Server aufgenommen."
-    open_points = [
-        text for text in (
-            count_text(counts["error"], "Server mit Fehler", "Server mit Fehler") if counts["error"] else "",
-            count_text(counts["stale"], "Backup überfällig", "Backups überfällig") if counts["stale"] else "",
-            count_text(counts["unknown"], "Server noch nicht geprüft", "Server noch nicht geprüft") if counts["unknown"] else "",
-            count_text(counts["agent"], "Agent braucht Aufmerksamkeit", "Agenten brauchen Aufmerksamkeit")
-            if counts["agent"] else "",
-        ) if text
+        return [("Noch kein Server aufgenommen.", "")]
+    agents = sum(client["agent_problem"] for client in clients)
+    without = sum(not client["backups"] for client in clients)
+    points = [
+        (count_text(counts["error"], "Sicherung mit Fehler", "Sicherungen mit Fehler"), "", counts["error"]),
+        (count_text(counts["stale"], "Backup überfällig", "Backups überfällig"), "", counts["stale"]),
+        (count_text(counts["unknown"], "Sicherung noch nicht geprüft", "Sicherungen noch nicht geprüft"), "", counts["unknown"]),
+        (count_text(agents, "Agent braucht Aufmerksamkeit", "Agenten brauchen Aufmerksamkeit"), "/servers?show=agent", agents),
     ]
-    if not open_points:
-        return "Alle Backups sind aktuell, alle Agenten sind online."
-    return " · ".join(open_points)
+    found = [(text, link) for text, link, count in points if count]
+    if not found and counts["all"]:
+        found = [("Alle Backups sind aktuell, alle Agenten sind online.", "")]
+    if without:
+        # No fault, but nothing else would tell that nobody backs it up.
+        found.append((count_text(without, "Server ohne Sicherung", "Server ohne Sicherung"), "/servers?show=without"))
+    return found
 
 
 @router.get("/", response_class=HTMLResponse)
@@ -520,53 +677,34 @@ def dashboard(
     sort = sort if sort in SORTS else "state"
     activity = activity if activity in ACTIVITY_KINDS else "all"
     direction = direction if direction in {"asc", "desc"} else "asc"
-    checks = checker_results()
-    script_digest = agent_script_digest()
     with db() as connection:
-        rows = connection.execute(
-            "SELECT c.*,p.name AS policy_name,p.cleanup_enabled,p.retention_days,p.minimum_snapshots_to_keep "
-            "FROM clients c LEFT JOIN backup_policies p ON p.id=c.policy_id"
-        ).fetchall()
-        history = backup_history(connection)
-        places = copies.main_places(connection)
+        clients, entries = backup_entries(connection)
         checked_at = connection.execute(
             "SELECT MAX(finished_at) FROM checker_runs WHERE mode IN ('normal','force')"
         ).fetchone()[0]
-    clients = [
-        server_view(dict(row), checks.get(row["username"], {}).get("result", {}), script_digest) for row in rows
-    ]
-    for client in clients:
-        if place := places.get(client["username"]):
-            client.update(storage_place=place["name"], storage_bytes=int(place["size_bytes"] or 0), storage_error="")
     # The share is one of the disk of this host.
-    stored = sum(int(client["storage_bytes"] or 0) for client in clients if not client.get("storage_place"))
-    for client in clients:
-        client["history"] = history[int(client["id"])]
-        client["storage_share"] = round(int(client["storage_bytes"] or 0) / stored * 100, 1) if stored else 0.0
-    css = [client["state"]["css"] for client in clients]
-    counts = {
-        "all": len(clients),
-        "attention": sum(client["attention"] for client in clients),
-        "ok": css.count("ok"),
-        "running": css.count("running"),
-        "stale": css.count("stale"),
-        "error": css.count("error"),
-        "unknown": css.count("unknown"),
-        "agent": sum(client["agent"]["state"] in AGENT_PROBLEMS for client in clients),
-    }
+    stored = sum(int(entry["storage_bytes"] or 0) for entry in entries if not entry["storage_place"])
+    for entry in entries:
+        entry["storage_share"] = round(int(entry["storage_bytes"] or 0) / stored * 100, 1) if stored else 0.0
     filters = {
-        "all": ("Alle", lambda client: True),
-        "attention": ("Handlungsbedarf", lambda client: client["attention"]),
-        "error": ("Fehler", lambda client: client["state"]["css"] == "error"),
-        "stale": ("Überfällig", lambda client: client["state"]["css"] == "stale"),
-        "agent": ("Agent", lambda client: client["agent"]["state"] in AGENT_PROBLEMS),
+        "all": ("Alle", lambda entry: True),
+        "attention": ("Handlungsbedarf", lambda entry: entry["attention"]),
+        "error": ("Fehler", lambda entry: entry["state"]["css"] == "error"),
+        "stale": ("Überfällig", lambda entry: entry["state"]["css"] == "stale"),
+        "paused": ("Pausiert", lambda entry: entry["state"]["css"] == "paused"),
+        "server": ("Ganze Server", lambda entry: entry["kind"] == "server"),
+        "application": ("Applikationen", lambda entry: entry["kind"] == "application"),
     }
+    counts = {key: sum(bool(match(entry)) for entry in entries) for key, (_label, match) in filters.items()}
+    css = [entry["state"]["css"] for entry in entries]
+    counts.update({key: css.count(key) for key in ("ok", "running", "unknown", "waiting")})
     show = show if show in filters else "all"
     return render(
         request,
         "dashboard.html",
         {
-            "clients": sorted_servers([client for client in clients if filters[show][1](client)], sort, direction),
+            "entries": sorted_entries([entry for entry in entries if filters[show][1](entry)], sort, direction),
+            "has_clients": bool(clients),
             "counts": counts,
             "summary": overview_summary(clients, counts),
             # A filter without any match is noise, unless it is the one being looked at.

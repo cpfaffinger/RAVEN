@@ -465,7 +465,7 @@ class PageTests(ApplicationTestCase):
     def test_every_page_renders_for_both_roles(self):
         self.store(RUN)
         run = self.order("success", run_id=RUN, report_json='{"databases": 1}', size_bytes=5)
-        for path in ("/applications", "/applications?tab=policies", "/applications?tab=api",
+        for path in ("/", "/?show=application", "/policies?tab=applications",
                      f"/applications/{self.app_id}", f"/applications/policies/{self.policy}", f"/applications/runs/{run}",
                      f"/applications/policies/{self.policy}?tab=settings", f"/clients/{self.agent.id}",
                      "/?activity=application"):
@@ -473,7 +473,31 @@ class PageTests(ApplicationTestCase):
                 with self.subTest(path, role=name):
                     self.assertEqual(session.get(path).status_code, 200)
         self.assertIn(RUN, self.viewer.get(f"/applications/{self.app_id}").text)
-        self.assertNotIn("API-Token", self.viewer.get("/applications?tab=api").text)
+        self.assertEqual(self.admin.get("/api-tokens").status_code, 200)
+        self.assertEqual(self.viewer.get("/api-tokens").status_code, 403)
+
+    def test_former_addresses_lead_to_the_new_places(self):
+        for path, place in (("/applications", "/?show=application"), ("/applications?tab=policies", "/policies?tab=applications"),
+                            ("/applications?tab=api", "/api-tokens")):
+            self.assertEqual(self.admin.get(path).headers["location"], place)
+
+    def test_an_application_is_paused_and_goes_on_with_the_next_slot(self):
+        path = f"/applications/{self.app_id}"
+        self.assertIn("Pausieren", self.admin.get(path).text)
+        self.assertNotIn("Pausieren", self.viewer.get(path).text)
+        scheduled = self.order("queued", reason="schedule", schedule_key="x")
+        self.assertEqual(self.admin.submit(f"{path}/active", active="0").status_code, 303)
+        self.assertEqual((self.application()["active"], self.count("application_runs", "id=?", scheduled)), (0, 0))
+        self.assertIn("Fortsetzen", self.admin.get(path).text)
+        manual = self.order("queued", reason="manual")
+        # Saving the settings does not wake it up, and pausing again changes nothing.
+        self.admin.submit(path, name="Shop", policy_id=self.policy)
+        self.admin.submit(f"{path}/active", active="0")
+        self.assertEqual((self.application()["active"], self.count("application_runs", "id=?", manual)), (0, 1))
+        since = self.application()["schedule_since"]
+        self.admin.submit(f"{path}/active", active="1")
+        self.assertEqual(self.application()["active"], 1)
+        self.assertGreater(self.application()["schedule_since"], since)
 
     def test_a_viewer_may_start_a_backup(self):
         response = self.viewer.submit(f"/applications/{self.app_id}/backup")
@@ -496,7 +520,7 @@ class PageTests(ApplicationTestCase):
 
     def test_an_application_overrides_its_policy(self):
         self.assertEqual(self.application()["effective_retention_days"], 7)
-        self.admin.submit(f"/applications/{self.app_id}", name="Shop", policy_id=self.policy, active="on", retention_days="30")
+        self.admin.submit(f"/applications/{self.app_id}", name="Shop", policy_id=self.policy, retention_days="30")
         self.assertEqual(self.application()["effective_retention_days"], 30)
         self.assertEqual(self.application()["effective_minimum_backups"], 3)
         self.assertEqual(self.admin.submit(f"/applications/{self.app_id}", name="Shop", policy_id=self.policy,
@@ -520,14 +544,14 @@ class PageTests(ApplicationTestCase):
         self.assertEqual(response.status_code, 409)
 
     def test_a_token_is_shown_once_and_can_be_revoked(self):
-        page = self.admin.submit("/applications/tokens", name="ci", application_id=str(self.app_id))
+        page = self.admin.submit("/api-tokens", name="ci", application_id=str(self.app_id))
         self.assertEqual(page.status_code, 200)
         raw = page.text.split('id="api-token"')[1].split('value="')[1].split('"')[0]
         headers = {"Authorization": f"Bearer {raw}"}
         self.assertEqual(self.client().get("/api/v1/applications/shop", headers=headers).status_code, 200)
-        self.assertNotIn(raw, self.admin.get("/applications?tab=api").text)
+        self.assertNotIn(raw, self.admin.get("/api-tokens").text)
         token = self.row("SELECT id FROM api_tokens")["id"]
-        self.assertEqual(self.admin.submit(f"/applications/tokens/{token}/delete").status_code, 303)
+        self.assertEqual(self.admin.submit(f"/api-tokens/{token}/delete").status_code, 303)
         self.assertEqual(self.client().get("/api/v1/applications/shop", headers=headers).status_code, 401)
 
 
@@ -1278,7 +1302,7 @@ class CopyTests(ApplicationTestCase):
         page = self.admin.get(f"{policy}?tab=storage").text
         self.assertIn("Alle 2 Tage, 90 Tage, mindestens 5 Stände", page)
         self.assertNotIn("hat keine Kopie", page)
-        for path in (policy, f"/applications/{self.app_id}", "/applications?tab=policies", "/applications"):
+        for path in (policy, f"/applications/{self.app_id}", "/policies?tab=applications"):
             self.assertIn("Kopien auf Zwei", self.admin.get(path).text, path)
         self.assertEqual(self.admin.submit(f"/storage/{second}/delete").status_code, 409)
         # Saving the other settings leaves the storage alone.

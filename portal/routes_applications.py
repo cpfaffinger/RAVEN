@@ -9,7 +9,7 @@ import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 import applications
 import backup_schedule
@@ -21,7 +21,7 @@ from routes_copies import (
     APPLICATIONS, application_copies, back, choose_target, free_targets, optional_number, target_choices, target_name,
 )
 from rendering import render, validated_schedule
-from routes_policies import validated_exclusion, validated_policy_path, validated_retention
+from routes_policies import copy_names, retention_text, validated_exclusion, validated_policy_path, validated_retention
 
 
 router = APIRouter()
@@ -87,10 +87,6 @@ def validated_policy(form: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def copy_names(connection: sqlite3.Connection, policy_id: int, main_id: int | None) -> list[str]:
-    return [str(row["name"]) for row in applications.copy_targets(connection, policy_id, main_id)]
-
-
 def require_application(connection: sqlite3.Connection, application_id: int) -> sqlite3.Row:
     application = applications.load_application(connection, application_id)
     if not application:
@@ -105,14 +101,8 @@ def require_policy(connection: sqlite3.Connection, policy_id: int) -> sqlite3.Ro
     return policy
 
 
-def retention_text(source: Any, days: str = "retention_days", minimum: str = "minimum_backups_to_keep") -> str:
-    if not source["cleanup_enabled"]:
-        return "unbegrenzt"
-    return f"{source[days]} Tage, mind. {source[minimum]} Stände"
-
-
 def application_entry(connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
-    """Collect what the overview and the page of a server show about one application."""
+    """Collect what the page of an application shows about it."""
     latest = connection.execute(
         "SELECT * FROM application_runs WHERE application_id=? ORDER BY id DESC LIMIT 1", (row["id"],)
     ).fetchone()
@@ -130,45 +120,31 @@ def application_entry(connection: sqlite3.Connection, row: sqlite3.Row) -> dict[
     }
 
 
-def client_applications(connection: sqlite3.Connection, client_id: int) -> list[dict[str, Any]]:
-    return [
-        application_entry(connection, row) for row in
-        connection.execute(applications.APPLICATION_QUERY + "WHERE a.client_id=? ORDER BY a.name", (client_id,)).fetchall()
-    ]
-
-
-def overview(request: Request, admin: bool, new_token: dict[str, str] | None = None) -> HTMLResponse:
+def token_page(request: Request, new_token: dict[str, str] | None = None) -> HTMLResponse:
     with db() as connection:
-        listed = [
-            application_entry(connection, row) for row in
-            connection.execute(applications.APPLICATION_QUERY + "ORDER BY a.name").fetchall()
-        ]
-        policies = [
-            {**dict(row), "schedule": applications.describe_schedule(row), "retention": retention_text(row),
-             "target": target_name(connection, row["target_id"]),
-             "copies": copy_names(connection, row["id"], row["target_id"])}
-            for row in connection.execute(
-                "SELECT p.*,(SELECT COUNT(*) FROM applications a WHERE a.policy_id=p.id) AS application_count "
-                "FROM application_policies p ORDER BY p.name"
-            ).fetchall()
-        ]
-        targets = target_choices(connection)
+        listed = connection.execute("SELECT id,slug,name FROM applications ORDER BY name").fetchall()
         tokens = connection.execute(
             "SELECT t.*,a.name AS application_name,u.username AS created_by_name FROM api_tokens t "
             "LEFT JOIN applications a ON a.id=t.application_id LEFT JOIN users u ON u.id=t.created_by ORDER BY t.name"
         ).fetchall()
-    return render(request, "applications.html", {
-        "applications": listed, "policies": policies, "tokens": tokens, "new_token": new_token,
-        "targets": targets if admin else [],
-        "interval_choices": backup_schedule.INTERVAL_CHOICES,
+    return render(request, "api_tokens.html", {
+        "applications": listed, "tokens": tokens, "new_token": new_token,
         "message": request.query_params.get("message", ""),
     })
 
 
-@router.get("/applications", response_class=HTMLResponse)
-def application_list(request: Request):
-    user = require_user(request)
-    return overview(request, user["role"] == "admin")
+@router.get("/applications")
+def application_list(request: Request, tab: str = ""):
+    """Lead old bookmarks to where the former tabs went."""
+    require_user(request)
+    return RedirectResponse(
+        {"policies": "/policies?tab=applications", "api": "/api-tokens"}.get(tab, "/?show=application"), status_code=303)
+
+
+@router.get("/api-tokens", response_class=HTMLResponse)
+def api_token_list(request: Request):
+    require_user(request, admin=True)
+    return token_page(request)
 
 
 @router.get("/applications/new", response_class=HTMLResponse)
@@ -379,10 +355,10 @@ def application_policy_delete(request: Request, policy_id: int, csrf_token: str 
             raise HTTPException(409, "Die Policy wird noch von Applikationen verwendet")
         connection.execute("DELETE FROM application_policies WHERE id=?", (policy_id,))
     audit(request, "application_policy.delete", policy["name"], user_id=user["id"])
-    return back("/applications?tab=policies", "Policy gelöscht")
+    return back("/policies?tab=applications", "Policy gelöscht")
 
 
-@router.post("/applications/tokens")
+@router.post("/api-tokens")
 def api_token_create(
     request: Request, name: str = Form(...), application_id: str = Form(""), csrf_token: str = Form(...),
 ):
@@ -403,10 +379,10 @@ def api_token_create(
         raise HTTPException(409, "Ein Token mit diesem Namen gibt es bereits") from exc
     audit(request, "api_token.create", name, user_id=user["id"])
     # Shown in the answer itself and nowhere else: a redirect would put it into an address.
-    return overview(request, True, {"name": name, "value": raw})
+    return token_page(request, {"name": name, "value": raw})
 
 
-@router.post("/applications/tokens/{token_id}/delete")
+@router.post("/api-tokens/{token_id}/delete")
 def api_token_delete(request: Request, token_id: int, csrf_token: str = Form(...)):
     user = require_user(request, admin=True)
     verify_csrf(user, csrf_token)
@@ -416,7 +392,7 @@ def api_token_delete(request: Request, token_id: int, csrf_token: str = Form(...
             raise HTTPException(404, "Token nicht gefunden")
         connection.execute("DELETE FROM api_tokens WHERE id=?", (token_id,))
     audit(request, "api_token.delete", token["name"], user_id=user["id"])
-    return back("/applications?tab=api", "Token widerrufen")
+    return back("/api-tokens", "Token widerrufen")
 
 
 @router.get("/applications/{application_id}", response_class=HTMLResponse)
@@ -457,7 +433,6 @@ def application_update(
     name: str = Form(...),
     description: str = Form(""),
     policy_id: int = Form(...),
-    active: str | None = Form(None),
     retention_days: str = Form(""),
     minimum_backups_to_keep: str = Form(""),
     target: str = Form("policy"),
@@ -475,17 +450,41 @@ def application_update(
         # "policy" follows the policy, 0 keeps the backups on this host.
         override = None if target in {"", "policy"} else choose_target(connection, target) or 0
         since = application["schedule_since"]
-        if policy_id != application["policy_id"] or (active and not application["active"]):
+        if policy_id != application["policy_id"]:
             since = now_iso()
         connection.execute(
-            "UPDATE applications SET name=?,description=?,policy_id=?,active=?,schedule_since=?,retention_days=?,"
+            "UPDATE applications SET name=?,description=?,policy_id=?,schedule_since=?,retention_days=?,"
             "minimum_backups_to_keep=?,target_override=?,updated_at=? WHERE id=?",
-            (name, description.strip()[:1000], policy_id, int(bool(active)), since, days, minimum, override,
+            (name, description.strip()[:1000], policy_id, since, days, minimum, override,
              now_iso(), application_id),
         )
     audit(request, "application.update", application["slug"], user_id=user["id"])
     applications.APPLICATION_WAKEUP.set()
     return back(f"/applications/{application_id}?tab=settings", "Applikation gespeichert")
+
+
+@router.post("/applications/{application_id}/active")
+def application_active(request: Request, application_id: int, active: int = Form(...), csrf_token: str = Form(...)):
+    """Pause the backups of an application, or let them go on with the next slot."""
+    user = require_user(request, admin=True)
+    verify_csrf(user, csrf_token)
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        application = require_application(connection, application_id)
+        if bool(active) != bool(application["active"]):
+            connection.execute(
+                "UPDATE applications SET active=?,schedule_since=?,updated_at=? WHERE id=?",
+                (bool(active), now_iso() if active else application["schedule_since"], now_iso(), application_id))
+        if not active:
+            # What waits only because of the schedule is taken back; a run that has begun is finished.
+            connection.execute(
+                "DELETE FROM application_runs WHERE application_id=? AND status='queued' AND reason='schedule'",
+                (application_id,))
+    audit(request, "application.resume" if active else "application.pause", application["slug"], user_id=user["id"])
+    applications.APPLICATION_WAKEUP.set()
+    return back(f"/applications/{application_id}", (
+        "Applikation fortgesetzt; weiter geht es mit dem nächsten Termin" if active
+        else "Applikation pausiert; bis zum Fortsetzen gibt es nur Backups auf Anforderung und keinen Alarm"))
 
 
 @router.post("/applications/{application_id}/sources")
@@ -568,4 +567,4 @@ def application_delete(request: Request, application_id: int, csrf_token: str = 
             raise HTTPException(409, "Das Backup der Applikation läuft gerade")
         connection.execute("DELETE FROM applications WHERE id=?", (application_id,))
     audit(request, "application.delete", application["slug"], user_id=user["id"])
-    return back("/applications", f"Applikation entfernt; ihre Backups liegen weiter unter {applications.application_directory(application['slug'])}")
+    return back("/", f"Applikation entfernt; ihre Backups liegen weiter unter {applications.application_directory(application['slug'])}")

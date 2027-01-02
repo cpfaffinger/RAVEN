@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Lauf #{{ run.id }} · {{ application.name }}{% endblock %}
 {% block content %}
-<div class="page-head"{% if run.status in ['queued', 'claimed', 'running'] %} data-reload-seconds="10"{% endif %}><div><p class="eyebrow breadcrumb"><a href="/applications">Applikationen</a><span class="sep">/</span><a href="/applications/{{ application.id }}">{{ application.name }}</a></p><div class="title-line"><h1>{{ run.run_id or ('Lauf #' ~ run.id) }}</h1><span class="status {{ run.status }}">{{ run.status|status_label }}</span></div>{% if run.message %}<p class="muted">{{ run.message }}</p>{% endif %}</div></div>
+<div class="page-head"{% if run.status in ['queued', 'claimed', 'running'] %} data-reload-seconds="10"{% endif %}><div><p class="eyebrow breadcrumb"><a href="/">Sicherungen</a><span class="sep">/</span><a href="/applications/{{ application.id }}">{{ application.name }}</a></p><div class="title-line"><h1>{{ run.run_id or ('Lauf #' ~ run.id) }}</h1><span class="status {{ run.status }}">{{ run.status|status_label }}</span></div>{% if run.message %}<p class="muted">{{ run.message }}</p>{% endif %}</div></div>
 <section class="facts">
   <div><span class="fact-label">Auslöser</span><strong>{{ reasons[run.reason] }}</strong><small>{{ run.requested_by_name or run.requested_via }}{{ ' für ' ~ run.due_at|stamp if run.due_at }}</small></div>
   <div><span class="fact-label">Gestartet</span><strong>{{ run.started_at|stamp }}</strong><small>angefordert {{ run.requested_at|stamp }}</small></div>

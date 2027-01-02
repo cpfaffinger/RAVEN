@@ -370,6 +370,28 @@ def migrate_policy_notifications(
     drop_legacy_client_columns(connection, "mail_on_success", "mail_on_failure")
 
 
+def backups_from_clients(connection: sqlite3.Connection, client_columns: set[str], default_policy_id: int) -> None:
+    """Give every server the backup that used to be part of it, and take it from the server.
+
+    Each keeps its policy and its main target. Both happen or neither: the
+    columns go in the transaction the entries are written in.
+    """
+    if "policy_id" not in client_columns:
+        return
+    override, error = (
+        name if name in client_columns else default
+        for name, default in (("target_override", "NULL"), ("retention_error", "''"))
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO server_backups(client_id,policy_id,target_override,retention_error,created_at,updated_at) "
+        f"SELECT id,COALESCE(policy_id,?),{override},{error},created_at,? FROM clients",
+        (default_policy_id, now_iso()),
+    )
+    for column in ("policy_id", "target_override", "retention_error"):
+        if column in client_columns:
+            connection.execute(f"ALTER TABLE clients DROP COLUMN {column}")
+
+
 def drop_unused_contabo_tables(connection: sqlite3.Connection) -> None:
     """Replace the Contabo-only tables of build 47, which were never filled.
 
@@ -528,6 +550,7 @@ def init_db() -> None:
         connection.execute("PRAGMA journal_mode=WAL")
         drop_unused_contabo_tables(connection)
         rename_backups(connection)
+        tables_before = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -544,12 +567,10 @@ def init_db() -> None:
               id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, username TEXT UNIQUE NOT NULL,
               source_hostname TEXT, home_path TEXT NOT NULL,
               run_initial_backup INTEGER NOT NULL DEFAULT 0,
-              -- The main target of this server alone: none follows the policy, 0 is this host.
-              target_override INTEGER, retention_error TEXT NOT NULL DEFAULT '',
               -- How its agent gets in here: 'shell' (permanent key), 'trying' (tickets, key still there), 'only' (tickets).
               receiver TEXT NOT NULL DEFAULT 'shell', receiver_since TEXT, shell_key TEXT NOT NULL DEFAULT '',
               imported INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
-              policy_id INTEGER REFERENCES backup_policies(id), agent_token_hash TEXT,
+              agent_token_hash TEXT,
               agent_log_level TEXT NOT NULL DEFAULT 'INFO',
               agent_log_local INTEGER NOT NULL DEFAULT 1,
               agent_log_portal INTEGER NOT NULL DEFAULT 1,
@@ -596,6 +617,16 @@ def init_db() -> None:
               active INTEGER NOT NULL DEFAULT 1,
               is_default INTEGER NOT NULL DEFAULT 0,
               created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            -- The backup of a whole server. A server without one is complete, and none has two.
+            CREATE TABLE IF NOT EXISTS server_backups (
+              client_id INTEGER PRIMARY KEY REFERENCES clients(id) ON DELETE CASCADE,
+              policy_id INTEGER NOT NULL REFERENCES backup_policies(id),
+              active INTEGER NOT NULL DEFAULT 1,
+              -- The main target of this server alone: none follows the policy, 0 is this host.
+              target_override INTEGER, retention_error TEXT NOT NULL DEFAULT '',
+              -- From when on a missing backup counts; empty for those from before this table.
+              since TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS policy_paths (
               id INTEGER PRIMARY KEY, policy_id INTEGER NOT NULL REFERENCES backup_policies(id) ON DELETE CASCADE,
@@ -918,8 +949,10 @@ def init_db() -> None:
         client_columns = {row[1] for row in connection.execute("PRAGMA table_info(clients)")}
         if "last_poll_at" not in client_columns:
             connection.execute("ALTER TABLE clients ADD COLUMN last_poll_at TEXT")
-        if "policy_id" not in client_columns:
+        if {"clients", "server_backups"} & tables_before == {"clients"} and "policy_id" not in client_columns:
+            # From before there were policies. Each of these servers was backed up, so each gets its entry below.
             connection.execute("ALTER TABLE clients ADD COLUMN policy_id INTEGER REFERENCES backup_policies(id)")
+            client_columns.add("policy_id")
         client_column_defaults = {
             "agent_log_level": "TEXT NOT NULL DEFAULT 'INFO'",
             "agent_log_local": "INTEGER NOT NULL DEFAULT 1",
@@ -936,8 +969,6 @@ def init_db() -> None:
             "last_success_at": "TEXT",
             "reported_hostname": "TEXT",
             "reported_hostname_at": "TEXT",
-            "target_override": "INTEGER",
-            "retention_error": "TEXT NOT NULL DEFAULT ''",
             "receiver": "TEXT NOT NULL DEFAULT 'shell'",
             "receiver_since": "TEXT",
             "shell_key": "TEXT NOT NULL DEFAULT ''",
@@ -1087,7 +1118,7 @@ def init_db() -> None:
                 )
         if not connection.execute("SELECT 1 FROM backup_policies WHERE is_default=1").fetchone():
             connection.execute("UPDATE backup_policies SET is_default=1 WHERE id=?", (default_policy_id,))
-        connection.execute("UPDATE clients SET policy_id=? WHERE policy_id IS NULL", (default_policy_id,))
+        backups_from_clients(connection, client_columns, default_policy_id)
         migrated_policy_ids = [
             row[0] for row in connection.execute("SELECT DISTINCT policy_id FROM policy_paths WHERE mode<>'tar'")
         ]
@@ -1101,7 +1132,7 @@ def init_db() -> None:
             )
             connection.execute(
                 f"UPDATE clients SET agent_config_version=agent_config_version+1,agent_config_updated_at=? "
-                f"WHERE policy_id IN ({placeholders})",
+                f"WHERE id IN (SELECT client_id FROM server_backups WHERE policy_id IN ({placeholders}))",
                 (migration_time, *migrated_policy_ids),
             )
         queued_commands = connection.execute(
@@ -1382,8 +1413,8 @@ def manifest_hostname(home: Path) -> str | None:
 def import_existing_clients() -> int:
     """Register every backup account the portal does not know yet; runs at each start.
 
-    A new entry gets the default policy at once: without one the daily cleanup
-    would pass it over until the next start.
+    It gets a backup with the default policy at once: backups lie there already,
+    and without one nobody would clean up or notice that no more arrive.
     """
     imported = 0
     prefix = str(application_settings()["username_prefix"])
@@ -1405,10 +1436,14 @@ def import_existing_clients() -> int:
                 LOG.exception("Bestandsimport: Hostname aus %s konnte nicht gelesen werden", home)
                 source_hostname = None
             cursor = connection.execute(
-                "INSERT OR IGNORE INTO clients(slug,username,source_hostname,home_path,imported,created_at,policy_id) "
-                "VALUES(?,?,?,?,1,?,(SELECT id FROM backup_policies WHERE is_default=1))",
+                "INSERT OR IGNORE INTO clients(slug,username,source_hostname,home_path,imported,created_at) "
+                "VALUES(?,?,?,?,1,?)",
                 (username[len(prefix):], username, source_hostname, account.pw_dir, now_iso()),
             )
+            if cursor.rowcount:
+                connection.execute(
+                    "INSERT INTO server_backups(client_id,policy_id,created_at,updated_at) "
+                    "SELECT ?,id,?,? FROM backup_policies WHERE is_default=1", (cursor.lastrowid, now_iso(), now_iso()))
             imported += cursor.rowcount
     return imported
 

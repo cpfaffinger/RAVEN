@@ -134,7 +134,7 @@ def target_users(connection: sqlite3.Connection, target_id: int) -> dict[str, li
         "server_policies": connection.execute(
             "SELECT id,name FROM backup_policies WHERE target_id=? ORDER BY name", (target_id,)).fetchall(),
         "servers": connection.execute(
-            "SELECT id,slug FROM clients WHERE target_override=? ORDER BY slug", (target_id,)).fetchall(),
+            "SELECT s.id,s.slug FROM clients s JOIN server_backups g ON g.client_id=s.id WHERE g.target_override=? ORDER BY s.slug", (target_id,)).fetchall(),
     }
 
 
@@ -169,7 +169,7 @@ def storage_page(request: Request):
             ).fetchall()
         ]
         servers = connection.execute(
-            "SELECT COUNT(*) FROM clients s LEFT JOIN backup_policies p ON p.id=s.policy_id "
+            f"SELECT COUNT(*) FROM {copies.SERVERS} "
             f"WHERE s.active=1 AND {copies.MAIN_TARGET} IS NULL").fetchone()[0]
         ways = dict(connection.execute(
             "SELECT receiver,COUNT(*) FROM clients WHERE active=1 AND agent_token_hash IS NOT NULL GROUP BY receiver").fetchall())
@@ -417,7 +417,7 @@ def storage_target_delete(request: Request, target_id: int, csrf_token: str = Fo
             "SELECT 1 FROM application_policy_copies WHERE target_id=? UNION ALL "
             "SELECT 1 FROM applications WHERE target_override=? UNION ALL "
             "SELECT 1 FROM backup_policies WHERE target_id=? UNION ALL "
-            "SELECT 1 FROM clients WHERE target_override=? UNION ALL "
+            "SELECT 1 FROM server_backups WHERE target_override=? UNION ALL "
             "SELECT 1 FROM backup_policy_copies WHERE target_id=?", (target_id,) * 6,
         ).fetchone():
             raise HTTPException(409, "Das Speicherziel wird noch von einer Policy, einem Server oder einer Applikation verwendet")

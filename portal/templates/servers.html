@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% from "macros.html" import icon %}
+{% from "server_macros.html" import agent_status %}
+{% block title %}Server · RAVEN{% endblock %}
+{% block content %}
+{% macro sort_head(key, label, css, first='asc') -%}
+{%- set active = sort == key -%}
+{%- set next = ('desc' if direction == 'asc' else 'asc') if active else first -%}
+<th class="{{ css }}" aria-sort="{{ ('ascending' if direction == 'asc' else 'descending') if active else 'none' }}"><a class="sort-link{{ ' active' if active }}" href="/servers?show={{ show }}&amp;sort={{ key }}&amp;direction={{ next }}">{{ label }}{% if active %} <span aria-hidden="true">{{ '↑' if direction == 'asc' else '↓' }}</span>{% endif %}</a></th>
+{%- endmacro %}
+<div class="page-head"><div><h1>Server</h1><p class="muted">{% if total %}{{ online }} von {{ total }} Agenten online{% else %}Noch kein Server aufgenommen.{% endif %}</p></div>{% if user.role == 'admin' %}<div class="page-actions"><a class="primary button" href="/clients/new">Neuen Server onboarden</a></div>{% endif %}</div>
+{% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
+<section class="panel">
+  <div class="list-toolbar">
+    <nav class="tabs" aria-label="Server filtern">{% for key, label, count in filters %}<a{% if key == show %} class="active" aria-current="true"{% endif %} href="/servers?show={{ key }}&amp;sort={{ sort }}&amp;direction={{ direction }}">{{ label }} <b>{{ count }}</b></a>{% endfor %}</nav>
+    <label class="list-search" data-list-search hidden><input type="search" placeholder="Server suchen" aria-label="Server suchen" autocomplete="off"></label>
+  </div>
+  <div class="table-wrap server-list"><table class="server-table"><thead><tr>{{ sort_head('server', 'Server', 'col-server') }}{{ sort_head('agent', 'Agent', 'col-agent') }}{{ sort_head('contact', 'Letzter Kontakt', 'col-contact', 'desc') }}<th class="col-backups">Sicherungen</th><th class="col-actions"></th></tr></thead><tbody>
+  {% for client in clients %}
+  <tr data-search="{{ (client.slug ~ ' ' ~ (client.source_hostname or '') ~ ' ' ~ client.username ~ ' ' ~ client.backups|map(attribute='name')|join(' '))|lower }}">
+    <td class="col-server"><a class="row-link" href="/clients/{{ client.id }}">{{ client.slug }}</a><small>{{ client.source_hostname or client.username }}</small>{% if not client.account_exists %}<small><span class="status error">Systemkonto fehlt</span></small>{% endif %}</td>
+    <td class="col-agent">{{ agent_status(client.agent) }}</td>
+    <td class="col-contact nowrap" title="{{ client.last_poll_at|stamp }}">{{ client.last_poll_at|ago if client.last_poll_at else 'noch nie' }}</td>
+    <td class="col-backups">{% for entry in client.backups %}<a href="{{ entry.link }}">{{ 'Ganzer Server' if entry.kind == 'server' else entry.name }}</a>{% if entry.state.css == 'paused' %} (pausiert){% endif %}{{ ', ' if not loop.last }}{% else %}<span class="muted">keine Sicherung</span>{% endfor %}</td>
+    <td class="col-actions"><span>{% if not client.account_exists and user.role == 'admin' %}<a class="remove-link" href="/clients/{{ client.id }}?tab=settings#entfernen">Entfernen</a>{% endif %}{{ icon('chevron') }}</span></td>
+  </tr>
+  {% else %}<tr><td colspan="5" class="empty">{{ 'Noch kein Server aufgenommen.' if show == 'all' else 'Kein Server in dieser Auswahl.' }}</td></tr>{% endfor %}
+  {% if clients %}<tr data-search-empty hidden><td colspan="5" class="empty">Kein Server passt zur Suche.</td></tr>{% endif %}
+  </tbody></table></div>
+</section>
+{% endblock %}

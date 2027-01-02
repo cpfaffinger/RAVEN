@@ -28,6 +28,7 @@ import mirror
 from core import (
     HOME_ROOT, LOG, application_settings, db, format_size, now_iso, parsed_timestamp, system_account_exists,
 )
+from server_backups import MAIN_TARGET, SERVERS
 from storage import remove_folder
 from storage_adapters import connect, target_values
 
@@ -51,13 +52,12 @@ OUTPUT_LIMIT = 250_000
 PUBLISH_SECONDS = 2.0
 JOBS_KEPT = 50
 
-# The target a server (s) with its policy (p) has as its main place; nothing stands for this host.
-MAIN_TARGET = "NULLIF(COALESCE(s.target_override,p.target_id,0),0)"
 # Servers with their main place elsewhere are none of this worker's business: see application_inventory.
 COPY_QUERY = (
     "SELECT c.*,p.name AS policy_name,p.interval_hours AS policy_interval_hours,t.name AS target_name,t.paused,"
-    f"(SELECT COUNT(*) FROM clients s WHERE s.policy_id=p.id AND {MAIN_TARGET} IS NULL) AS servers,"
-    f"(SELECT COUNT(*) FROM clients s WHERE s.policy_id=p.id AND s.active=1 AND {MAIN_TARGET} IS NULL) AS active_servers "
+    f"(SELECT COUNT(*) FROM server_backups g WHERE g.policy_id=p.id AND {MAIN_TARGET} IS NULL) AS servers,"
+    f"(SELECT COUNT(*) FROM server_backups g JOIN clients s ON s.id=g.client_id WHERE g.policy_id=p.id AND g.active=1 "
+    f"AND s.active=1 AND {MAIN_TARGET} IS NULL) AS active_servers "
     "FROM backup_policy_copies c JOIN backup_policies p ON p.id=c.policy_id "
     "JOIN storage_targets t ON t.id=c.target_id "
 )
@@ -178,7 +178,7 @@ class Plan:
 def outside_accounts(connection: sqlite3.Connection, target_id: int | None = None) -> set[str]:
     """Name the accounts of the servers with their main place elsewhere, or those with anything to do with one target."""
     return {row["username"] for row in connection.execute(
-        f"SELECT s.username FROM clients s JOIN backup_policies p ON p.id=s.policy_id WHERE {MAIN_TARGET} IS NOT NULL "
+        f"SELECT s.username FROM {SERVERS} WHERE {MAIN_TARGET} IS NOT NULL "
         f"AND (? IS NULL OR {MAIN_TARGET}=? OR EXISTS (SELECT 1 FROM backup_policy_copies c WHERE c.policy_id=p.id "
         "AND c.target_id=?) OR EXISTS (SELECT 1 FROM backups b WHERE b.kind='server' AND b.slug=s.username "
         "AND b.target_id=?))", (target_id, target_id, target_id, target_id))}
@@ -188,8 +188,8 @@ def main_places(connection: sqlite3.Connection) -> dict[str, dict[str, Any]]:
     """Return the main place of every server that has it elsewhere, and how much lies there."""
     return {row["username"]: dict(row) for row in connection.execute(
         "SELECT s.username,t.id,t.name,(SELECT SUM(b.size_bytes) FROM backups b WHERE b.kind='server' "
-        "AND b.slug=s.username AND b.target_id=t.id AND b.state='stored') AS size_bytes FROM clients s "
-        f"JOIN backup_policies p ON p.id=s.policy_id JOIN storage_targets t ON t.id={MAIN_TARGET}")}
+        "AND b.slug=s.username AND b.target_id=t.id AND b.state='stored') AS size_bytes "
+        f"FROM {SERVERS} JOIN storage_targets t ON t.id={MAIN_TARGET}")}
 
 
 # The accounts a job of this worker or application_inventory works with right now, and which of the two. The main place
@@ -297,7 +297,8 @@ def planned(copies: Iterable[sqlite3.Row]) -> Plan:
     by_policy = {row["policy_id"]: row for row in copies}
     with db() as connection:
         outside = outside_accounts(connection)
-        servers = [row for row in connection.execute("SELECT username,policy_id FROM clients ORDER BY username").fetchall()
+        servers = [row for row in connection.execute(
+            f"SELECT s.username,g.policy_id FROM {SERVERS} ORDER BY s.username").fetchall()
                    if row["username"] not in outside]
     for server in servers:
         account, copy = str(server["username"]), by_policy.get(server["policy_id"])
@@ -774,7 +775,7 @@ class Transfer:
 def has_copy(connection: sqlite3.Connection, account: str, target_id: int) -> bool:
     """Tell whether a server still goes to a target, as its main place or as a copy."""
     return connection.execute(
-        "SELECT 1 FROM clients s JOIN backup_policies p ON p.id=s.policy_id WHERE s.username=? "
+        f"SELECT 1 FROM {SERVERS} WHERE s.username=? "
         f"AND ({MAIN_TARGET}=? OR EXISTS (SELECT 1 FROM backup_policy_copies c WHERE c.policy_id=p.id AND c.target_id=?))",
         (account, target_id, target_id),
     ).fetchone() is not None

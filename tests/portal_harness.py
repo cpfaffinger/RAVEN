@@ -162,6 +162,8 @@ import routes_explorer as portal_routes_explorer  # noqa: E402
 import archive_index as portal_archive_index  # noqa: E402
 import routes_policies as portal_routes_policies  # noqa: E402
 import routes_clients as portal_routes_clients  # noqa: E402
+import routes_backups as portal_routes_backups  # noqa: E402
+import server_backups as portal_server_backups  # noqa: E402
 import routes_agent_api as portal_routes_agent_api  # noqa: E402
 import applications as portal_applications  # noqa: E402
 import application_inventory as portal_inventory  # noqa: E402
@@ -173,6 +175,7 @@ PORTAL_MODULES = (
     portal_app, portal_core, portal_auth, portal_rendering, portal_workers, portal_system_status,
     portal_routes_auth, portal_routes_settings, portal_routes_checker, portal_routes_dashboard,
     portal_copies, portal_routes_copies, portal_routes_snapshots, portal_routes_explorer, portal_routes_policies, portal_routes_clients,
+    portal_routes_backups, portal_server_backups,
     portal_routes_agent_api, portal_applications, portal_inventory, portal_routes_applications, portal_routes_storage,
     portal_routes_api,
 )
@@ -350,20 +353,32 @@ class PortalTestCase(unittest.TestCase):
         )
 
     def add_client(self, slug: str, *, token: str | None = None, **columns: Any) -> SimpleNamespace:
-        """Add an onboarded source server and return what its agent knows about itself."""
+        """Add an onboarded source server and return what its agent knows about itself.
+
+        It has a backup with the default policy; ``policy_id=None`` leaves it without one.
+        """
         token = token or f"agent-token-{slug}"
         username = f"backup_{slug}"
         values: dict[str, Any] = {
             "slug": slug, "username": username, "source_hostname": f"{slug}.raven.test",
-            "home_path": str(portal_core.HOME_ROOT / username), "policy_id": self.default_policy_id(),
+            "home_path": str(portal_core.HOME_ROOT / username),
             "agent_token_hash": portal_core.token_hash(token), "created_at": portal_core.now_iso(),
         }
+        backup = {key: columns.pop(key) for key in ("target_override", "retention_error") if key in columns}
+        policy_id = columns.pop("policy_id", 0)
         values.update(columns)
         client_id = self.insert("clients", **values)
+        if policy_id is not None:
+            self.add_server_backup(client_id, policy_id or None, **backup)
         return SimpleNamespace(
             id=client_id, slug=slug, token=token, hostname=values["source_hostname"],
             headers={"Authorization": f"Bearer {token}"},
         )
+
+    def add_server_backup(self, client_id: int, policy_id: int | None = None, **columns: Any) -> None:
+        self.insert("server_backups", **{
+            "client_id": client_id, "policy_id": policy_id or self.default_policy_id(),
+            "created_at": portal_core.now_iso(), "updated_at": portal_core.now_iso(), **columns})
 
     def add_command(self, client_id: int, status: str = "queued", **columns: Any) -> int:
         values: dict[str, Any] = {

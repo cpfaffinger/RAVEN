@@ -1,11 +1,16 @@
 {% extends "base.html" %}
+{% from "macros.html" import tabs %}
 {% from "forms.html" import policy_fields %}
+{% from "application_macros.html" import policy_fields as application_fields %}
 {% block title %}Policies · RAVEN{% endblock %}
 {% block content %}
-<div class="page-head"><div><h1>Policies</h1><p class="muted">Eine Policy bestimmt, wann die zugewiesenen Server sichern, was sie sichern und wie lange es bleibt.</p></div></div>
+<div class="page-head"><div><h1>Policies</h1><p class="muted">Eine Policy bestimmt, wann ihre Sicherungen laufen, wo sie liegen und wie lange sie bleiben. Bei ganzen Servern legt sie auch den Umfang fest.</p></div></div>
 {% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
+{% set tab = page_tab(request, ['servers', 'applications']) %}
+{{ tabs(tab, [('servers', 'Ganze Server', policies|length), ('applications', 'Applikationen', application_policies|length)]) }}
+{% if tab == 'servers' %}
 <section class="policy-grid">{% for policy in policies %}<article class="panel record-card">
-  <div class="panel-head"><h2><a href="/policies/{{ policy.id }}">{{ policy.name }}</a></h2>{% if not policy.active %}<span class="status stale">Inaktiv</span>{% elif policy.is_default %}<span class="status ok">Standard für neue Server</span>{% endif %}</div>
+  <div class="panel-head"><h2><a href="/policies/{{ policy.id }}">{{ policy.name }}</a></h2>{% if not policy.active %}<span class="status stale">Inaktiv</span>{% elif policy.is_default %}<span class="status ok">Standard</span>{% endif %}</div>
   {% if policy.description %}<p class="muted">{{ policy.description }}</p>{% endif %}
   <dl><dt>Server</dt><dd>{{ policy.client_count }}</dd><dt>Zeitplan</dt><dd>{{ schedules[policy.id] }}</dd><dt>Aufbewahrung</dt><dd>{{ (policy.retention_days ~ ' Tage, mind. ' ~ policy.minimum_snapshots_to_keep ~ ' Stände') if policy.cleanup_enabled else 'unbegrenzt' }}</dd><dt>Umfang</dt><dd>{{ policy.path_count }} Ordner{{ ', MariaDB' if policy.mariadb_databases_enabled or policy.mariadb_users_enabled }}{{ ', PostgreSQL' if policy.postgresql_databases_enabled or policy.postgresql_roles_enabled }}{{ ', Crontab' if policy.crontab_enabled }}</dd><dt>Mail</dt><dd>{{ mail_summaries[policy.id] }}</dd></dl>
 </article>{% else %}<div class="panel empty">Noch keine Policies vorhanden.</div>{% endfor %}</section>
@@ -18,5 +23,20 @@
     <div class="setting-actions"><button class="primary">Policy anlegen</button></div>
   </form>
 </details>
+{% endif %}
+{% else %}
+<section class="policy-grid">{% for policy in application_policies %}<article class="panel record-card">
+  <div class="panel-head"><h2><a href="/applications/policies/{{ policy.id }}">{{ policy.name }}</a></h2></div>
+  {% if policy.description %}<p class="muted">{{ policy.description }}</p>{% endif %}
+  <dl><dt>Applikationen</dt><dd>{{ policy.application_count }}</dd><dt>Zeitplan</dt><dd>{{ policy.schedule }}</dd><dt>Aufbewahrung</dt><dd>{{ policy.retention }}</dd><dt>Ablage</dt><dd>{{ policy.target or 'RAVEN-Server' }}{% if policy.copies %}<small>Kopien auf {{ policy.copies|join(', ') }}</small>{% endif %}</dd></dl>
+</article>{% else %}<div class="panel empty">Noch keine Policy für Applikationen vorhanden.</div>{% endfor %}</section>
+{% if user.role == 'admin' %}{% set blank = {'name': '', 'description': '', 'schedule_mode': 'times', 'schedule_times': '', 'schedule_hour': 0, 'schedule_minute': 0, 'interval_hours': 12, 'cleanup_enabled': true, 'retention_days': 7, 'minimum_backups_to_keep': 3, 'target_id': none, 'mail_on_success': false, 'mail_on_failure': true} %}
+<details class="panel disclosure"{% if not application_policies %} open{% endif %}>
+  <summary>Policy anlegen</summary>
+  <form method="post" action="/applications/policies"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+    {{ application_fields(blank, interval_choices) }}
+    <div class="setting-actions"><button class="primary">Policy anlegen</button></div>
+  </form>
+</details>{% endif %}
 {% endif %}
 {% endblock %}

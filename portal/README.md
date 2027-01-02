@@ -8,19 +8,20 @@ Das Portal wird als root-privilegierter, gehärteter systemd-Dienst betrieben. R
 
 1. Als Portal-Administrator anmelden.
 2. Unter **Policies** das Sicherungsmodell anlegen: MariaDB-Datenbanken und MariaDB-Benutzer/Rechte können unabhängig aktiviert werden; Pfade werden als aktuelle `sync`-Kopie oder persistentes `tar.zst`-Archiv definiert. Cleanup, Retention in Tagen und die unabhängig vom Alter mindestens zu behaltenden vollständigen Stände werden ebenfalls je Policy festgelegt.
-3. Unter **Neuen Server onboarden** den Client, genau eine Policy sowie Mail- und Logging-Optionen anlegen; Wunschzeit und Intervall stammen aus der Policy.
-4. Auf der Seite des Servers unter „Agent ausliefern“ den Curl-Befehl erzeugen und festlegen, ob direkt ein vollständiges Backup starten soll.
-5. Den angezeigten `curl`-Befehl als root auf genau diesem Quellserver ausführen.
+3. Unter **Server → Neuen Server onboarden** den Server mit Hostname und Logging anlegen.
+4. Auf seiner Seite **Sicherung anlegen** wählen und die Policy bestimmen; Wunschzeit, Intervall und Mails stammen aus ihr. Ohne Sicherung meldet der Agent nur, dass er da ist.
+5. Auf der Seite des Servers unter „Agent ausliefern“ den Curl-Befehl erzeugen und festlegen, ob direkt ein vollständiges Backup starten soll.
+6. Den angezeigten `curl`-Befehl als root auf genau diesem Quellserver ausführen.
 
 Der Bootstrap akzeptiert Debian und Ubuntu, prüft die benötigten Programme und installiert fehlende Backup-Abhängigkeiten idempotent über `apt-get` – insbesondere `zstd`, `rsync`, OpenSSH, `tar`, `cron`, CA-Zertifikate und gegebenenfalls `python3-tomli`. MariaDB selbst wird nicht installiert. Anschließend erzeugt er den privaten Ed25519-Schlüssel ausschließlich auf der Quelle, registriert nur den öffentlichen Schlüssel, installiert Agent und Konfiguration, verwaltet einen markierten SSH-/Cron-Block und führt Preflight plus Portal-Heartbeat aus. Ist die Sofortstart-Option aktiv, läuft anschließend im selben Curl-Aufruf das vollständige Backup. Danach pollt der Agent minütlich die zentrale Queue; Wunschzeit, Intervall und manuelle Trigger werden vom Portal gesteuert. Ein interner Agent-Lock verhindert parallele Läufe.
 
-Die beim Queuen gültige Policy wird unveränderlich im Auftrag gespeichert. Policy-Änderungen wirken deshalb nur auf neu gequeuete Backups. Ein Client kann immer nur genau einer Policy zugeordnet sein.
+Die beim Queuen gültige Policy wird unveränderlich im Auftrag gespeichert. Policy-Änderungen wirken deshalb nur auf neu gequeuete Backups. Ein Server hat höchstens eine Sicherung als Ganzes, und jede Sicherung hat genau eine Policy. Applikationen kommen als eigene Sicherungen dazu.
 
 Policies dürfen vollständig leer sein. Ohne Dateisystempfade und mit beiden deaktivierten MariaDB-Optionen überträgt der Agent keine Nutzdaten, bleibt aber per Polling sichtbar und erzeugt für geplante Kontrollläufe weiterhin Status, Manifest, Laufprotokoll und `.backup-ok`.
 
 Die Portal-Einstellungen werden als versionierte, fertig konfektionierte TOML-Datei im Curl-Onboarding an die Quelle geliefert. Dazu gehören Loglevel, lokale Ausgabe, dauerhafter Portal-Upload, Traceback, Loggrößenlimit sowie getrennte Erfolgs- und Fehlermails. Nach jedem tatsächlich gestarteten Backup überträgt der Agent sein begrenztes Laufprotokoll und eine kompakte Ergebnisstruktur an das Portal. Diese Daten liegen in SQLite und bleiben erhalten, wenn das eigentliche Backup später rotiert oder gelöscht wird.
 
-Ein bereits onboardeter Server lässt sich über dieselbe Stelle erneut deployen; dabei kann optional ein neuer SSH-Schlüssel erzeugt werden, der den bisherigen im Zielkonto ersetzt. Ein noch unbenutzter Curl-Befehl kann aus den Clientdetails bis zum Ablauf erneut angezeigt oder aktiv widerrufen werden. Dafür liegt das Deployment-Token zusätzlich zum Prüfdigest ausschließlich symmetrisch verschlüsselt in SQLite; nach Verwendung, Widerruf oder Ablauf ist kein Wiederabruf mehr möglich.
+Ein bereits onboardeter Server lässt sich über dieselbe Stelle erneut deployen; dabei kann optional ein neuer SSH-Schlüssel erzeugt werden, der den bisherigen im Zielkonto ersetzt. Ein noch unbenutzter Curl-Befehl kann auf der Seite des Servers bis zum Ablauf erneut angezeigt oder aktiv widerrufen werden. Dafür liegt das Deployment-Token zusätzlich zum Prüfdigest ausschließlich symmetrisch verschlüsselt in SQLite; nach Verwendung, Widerruf oder Ablauf ist kein Wiederabruf mehr möglich.
 
 ## Betrieb
 

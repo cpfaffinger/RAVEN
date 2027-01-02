@@ -19,6 +19,7 @@ import application_inventory
 import applications
 import backup_schedule
 import copies
+import server_backups
 import snapshots
 from runtime_config import effective_settings
 from snapshot_providers import PROVIDERS
@@ -88,6 +89,15 @@ def policy_payload(connection: sqlite3.Connection, policy_id: int | None) -> dic
     }
 
 
+# What an agent without a backup of its server is told: nothing to save, and nothing to report about it.
+NO_POLICY: dict[str, Any] = {
+    "id": 0, "name": "", "mariadb_enabled": False, "mariadb_databases_enabled": False, "mariadb_users_enabled": False,
+    "postgresql_databases_enabled": False, "postgresql_roles_enabled": False, "crontab_enabled": False,
+    "sqlite_enabled": False, "docker_volumes_enabled": False, "mail_on_success": False, "mail_on_failure": False,
+    "mail_on_skipped": False, "paths": [], "exclude_patterns": [],
+}
+
+
 def policy_schedule(connection: sqlite3.Connection, policy_id: int | None) -> tuple[int, int, int, int]:
     """Return hour, minute, interval and start offset of a policy with defaults."""
     policy = connection.execute(
@@ -113,8 +123,10 @@ def policy_schedule(connection: sqlite3.Connection, policy_id: int | None) -> tu
 
 def client_schedule_state(
     connection: sqlite3.Connection, client: sqlite3.Row, now: datetime | None = None
-) -> dict[str, Any]:
-    """Return the live schedule of a client including its next due time."""
+) -> dict[str, Any] | None:
+    """Return the live schedule of a server's backup including its next due time, or None if it has no backup."""
+    if client["policy_id"] is None:
+        return None
     hour, minute, interval_hours, offset = policy_schedule(connection, client["policy_id"])
     state = backup_schedule.schedule_state(
         now or backup_schedule.local_time(datetime.now().astimezone()),
@@ -140,7 +152,7 @@ def enqueue_due_schedules() -> None:
             ((local_now - timedelta(days=30)).isoformat(),),
         )
         clients = connection.execute(
-            "SELECT * FROM clients WHERE active=1 AND agent_token_hash IS NOT NULL"
+            server_backups.CLIENT_QUERY + "WHERE c.active=1 AND g.active=1 AND c.agent_token_hash IS NOT NULL"
         ).fetchall()
         for client in clients:
             if connection.execute(
@@ -292,37 +304,43 @@ def checker_snapshot_states() -> dict[str, Any]:
 
 
 def checker_age_limits() -> dict[str, float]:
-    """Return the backup age per target account after which the checker alarms."""
+    """Return the backup age after which the checker alarms, per target account a backup is awaited in."""
     with db() as connection:
-        clients = connection.execute("SELECT username,policy_id FROM clients WHERE active=1").fetchall()
+        clients = connection.execute(server_backups.CLIENT_QUERY + "WHERE g.client_id IS NOT NULL").fetchall()
         limits: dict[str, float] = {}
         for client in clients:
             _hour, _minute, interval_hours, offset = policy_schedule(connection, client["policy_id"])
+            if not server_backups.awaited(client, interval_hours, offset):
+                continue
             limits[str(client["username"])] = backup_schedule.checker_max_age_hours(interval_hours, offset)
     return limits
 
 
 def checker_server_states() -> list[dict[str, Any]]:
-    """Return the servers with their main place elsewhere; their home says nothing about their backups."""
+    """Return the servers whose home says nothing about their backups.
+
+    Those with their main place elsewhere are judged by the inventory. Those
+    nobody awaits a backup of are only named, so the checker leaves them alone.
+    """
     with db() as connection:
         outside = copies.outside_accounts(connection)
-    if not outside:
-        return []
-    try:
-        copies.index_homes()
-    except Exception:
-        # What did not get on its way yet counts by the last look.
-        LOG.exception("Server-Backups nicht indiziert")
+    if outside:
+        try:
+            copies.index_homes()
+        except Exception:
+            # What did not get on its way yet counts by the last look.
+            LOG.exception("Server-Backups nicht indiziert")
     states = []
     with db() as connection:
         places = copies.main_places(connection)
-        for client in connection.execute(
-            "SELECT username,policy_id,active,retention_error FROM clients ORDER BY username"
-        ).fetchall():
+        for client in connection.execute(server_backups.CLIENT_QUERY + "ORDER BY c.username").fetchall():
             account = str(client["username"])
+            _hour, _minute, interval_hours, offset = policy_schedule(connection, client["policy_id"])
+            if not server_backups.awaited(client, interval_hours, offset):
+                states.append({"name": account, "active": False})
+                continue
             if account not in outside:
                 continue
-            _hour, _minute, interval_hours, offset = policy_schedule(connection, client["policy_id"])
             newest = connection.execute(
                 "SELECT b.completed_at,t.name FROM backups b LEFT JOIN storage_targets t ON t.id=b.target_id WHERE b.kind='server' "
                 "AND b.slug=? AND b.state='stored' ORDER BY b.run_id DESC,b.target_id IS NULL LIMIT 1", (account,)).fetchone()
@@ -332,7 +350,7 @@ def checker_server_states() -> list[dict[str, Any]]:
                 "SELECT 1 FROM storage_targets t WHERE t.id=? AND t.paused=1 AND backups.target_id IS NULL) "
                 "ORDER BY run_id DESC LIMIT 1", (account, places.get(account, {}).get("id"))).fetchone()
             states.append({
-                "name": account, "active": bool(client["active"]),
+                "name": account, "active": True,
                 "max_age_hours": backup_schedule.checker_max_age_hours(interval_hours, offset),
                 "last_success_at": newest["completed_at"] if newest else None,
                 "place": (newest["name"] or "RAVEN-Server") if newest else places.get(account, {}).get("name", ""),
@@ -361,8 +379,8 @@ def checker_cleanup_policies() -> dict[str, dict[str, Any]]:
     """Return retention settings per isolated backup target account."""
     with db() as connection:
         rows = connection.execute(
-            "SELECT c.username,p.cleanup_enabled,p.retention_days,p.minimum_snapshots_to_keep "
-            "FROM clients c JOIN backup_policies p ON p.id=c.policy_id WHERE c.active=1"
+            "SELECT s.username,p.cleanup_enabled,p.retention_days,p.minimum_snapshots_to_keep "
+            f"FROM {server_backups.SERVERS} WHERE s.active=1"
         ).fetchall()
         outside = copies.outside_accounts(connection)
     return {
@@ -389,7 +407,7 @@ def enqueue_policy_cleanup_run(
         if not policy:
             return None, "not_found"
         client_count = int(connection.execute(
-            "SELECT COUNT(*) FROM clients WHERE policy_id=? AND active=1", (policy_id,)
+            f"SELECT COUNT(*) FROM {server_backups.SERVERS} WHERE p.id=? AND s.active=1", (policy_id,)
         ).fetchone()[0])
         if client_count == 0:
             return None, "no_clients"
@@ -400,8 +418,8 @@ def enqueue_policy_cleanup_run(
         if active_maintenance:
             return None, "maintenance_busy"
         active_backup = connection.execute(
-            "SELECT 1 FROM clients c WHERE c.policy_id=? AND c.active=1 AND "
-            "(c.last_event='started' OR EXISTS (SELECT 1 FROM backup_commands bc WHERE bc.client_id=c.id "
+            f"SELECT 1 FROM {server_backups.SERVERS} WHERE p.id=? AND s.active=1 AND "
+            "(s.last_event='started' OR EXISTS (SELECT 1 FROM backup_commands bc WHERE bc.client_id=s.id "
             "AND bc.status IN ('queued','claimed','running'))) LIMIT 1",
             (policy_id,),
         ).fetchone()
@@ -444,9 +462,8 @@ def policy_cleanup_payload(policy_id: int) -> dict[str, dict[str, Any]]:
     """Build a strictly scoped manual cleanup map; manual execution overrides auto-disable."""
     with db() as connection:
         rows = connection.execute(
-            "SELECT c.username,p.retention_days,p.minimum_snapshots_to_keep "
-            "FROM clients c JOIN backup_policies p ON p.id=c.policy_id "
-            "WHERE c.active=1 AND p.id=? ORDER BY c.username",
+            "SELECT s.username,p.retention_days,p.minimum_snapshots_to_keep "
+            f"FROM {server_backups.SERVERS} WHERE s.active=1 AND p.id=? ORDER BY s.username",
             (policy_id,),
         ).fetchall()
         outside = copies.outside_accounts(connection)

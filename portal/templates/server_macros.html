@@ -1,0 +1,9 @@
+{# Whether the agent of a server answers; the colours say who has to act. #}
+{% macro agent_status(agent) -%}
+<span class="status {{ {'current': 'ok', 'running': 'running', 'outdated': 'running', 'unconverted': 'error'}.get(agent.state, 'stale') }}" title="{{ agent.hint }}">{{ agent.label }}</span>
+{%- endmacro %}
+
+{# One button that pauses a backup or lets it go on. #}
+{% macro pause_button(action, active, csrf) -%}
+<form method="post" action="{{ action }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="active" value="{{ 0 if active else 1 }}"><button class="secondary">{{ 'Pausieren' if active else 'Fortsetzen' }}</button></form>
+{%- endmacro %}

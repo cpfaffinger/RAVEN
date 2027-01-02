@@ -1,22 +1,22 @@
 {% extends "base.html" %}
-{% from "macros.html" import bars, tabs %}
+{% from "macros.html" import bars, icon, tabs %}
 {% from "forms.html" import option %}
+{% from "server_macros.html" import agent_status %}
 {% block title %}{{ client.slug }} · RAVEN{% endblock %}
 {% block content %}
 {% set admin = user.role == 'admin' %}
 {% set tab = page_tab(request, ['overview', 'history', 'settings'] if admin else ['overview', 'history']) %}
 {% set onboarding = active_deployment or not already_deployed %}
-<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/">Server</a></p><div class="title-line"><h1>{{ client.slug }}</h1><span class="status {{ (result.status or 'unknown')|lower }}">{{ result.status|status_label }}</span></div><p class="muted">{{ client.source_hostname or 'Noch nicht onboarded' }} · Zielkonto <code>{{ client.username }}</code></p></div>
-{% if admin %}<div class="page-actions"><a class="secondary button" href="/clients/{{ client.id }}/explorer">Backups durchsuchen</a></div>{% endif %}</div>
+<div class="page-head"><div><p class="eyebrow breadcrumb"><a href="/servers">Server</a></p><div class="title-line"><h1>{{ client.slug }}</h1>{{ agent_status(agent) }}</div><p class="muted">{{ client.source_hostname or 'Noch nicht onboarded' }} · Zielkonto <code>{{ client.username }}</code></p></div>
+{% if admin %}<div class="page-actions"><a class="secondary button" href="/backups/new?client={{ client.id }}">Sicherung anlegen</a></div>{% endif %}</div>
 {% if message %}<div class="callout"><strong>{{ message }}</strong></div>{% endif %}
-{% if place and client.retention_error %}<div class="alert warning"><strong>Aufräumen fehlgeschlagen.</strong> {{ client.retention_error }}</div>{% endif %}
 {% if client.reported_hostname %}<div class="alert warning"><strong>Hostname geändert.</strong> Der Agent meldet sich seit {{ client.reported_hostname_at|stamp }} als <code>{{ client.reported_hostname }}</code>, hinterlegt ist <code>{{ client.source_hostname }}</code>. Bis der neue Name übernommen ist, laufen keine Backups.{% if admin %}<form method="post" action="/clients/{{ client.id }}/hostname" class="alert-action"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="source_hostname" value="{{ client.reported_hostname }}"><button class="primary">Neuen Hostnamen übernehmen</button></form>{% endif %}</div>{% endif %}
 {% macro deployment_form() %}
 <form method="post" data-plain action="/clients/{{ client.id }}/token" class="setting"><input type="hidden" name="csrf_token" value="{{ csrf }}">
   {% if already_deployed %}<div><h2>Agent erneut ausliefern</h2><p class="muted">Installiert Agent, Konfiguration, SSH- und Cron-Block frisch und vergibt ein neues Agent-Token.</p></div>
-  <div class="setting-body"><div class="options">{{ option('rotate_ssh_key', 'Neuen SSH-Schlüssel erzeugen', true, 'Der bisherige verliert sofort seinen Zugang') }}{{ option('run_initial_backup', 'Danach sofort ein vollständiges Backup starten', false) }}</div>
+  <div class="setting-body"><div class="options">{{ option('rotate_ssh_key', 'Neuen SSH-Schlüssel erzeugen', true, 'Der bisherige verliert sofort seinen Zugang') }}{% if client.backup_active %}{{ option('run_initial_backup', 'Danach sofort ein vollständiges Backup starten', false) }}{% endif %}</div>
   {% else %}<div><h2>Agent ausliefern</h2><p class="muted">Das Portal liefert Skript und Konfiguration. Auf der Quelle wird nur der erzeugte Curl-Befehl als root ausgeführt.</p></div>
-  <div class="setting-body"><div class="options">{{ option('run_initial_backup', 'Danach sofort ein vollständiges Backup starten', true) }}</div>{% endif %}
+  <div class="setting-body">{% if client.backup_active %}<div class="options">{{ option('run_initial_backup', 'Danach sofort ein vollständiges Backup starten', true) }}</div>{% endif %}{% endif %}
   <div class="actions"><button class="{{ 'secondary' if already_deployed else 'primary' }}">{{ 'Neuen Curl-Befehl erzeugen' if active_deployment else 'Curl-Befehl erzeugen' }}</button>{% if active_deployment %}<a class="secondary button" href="/clients/{{ client.id }}/deployment">Aktiven Befehl anzeigen</a>{% endif %}</div></div>
 </form>
 {% endmacro %}
@@ -26,51 +26,20 @@
 {% endif %}
 {{ tabs(tab, [('overview', 'Übersicht'), ('history', 'Verlauf')] + ([('settings', 'Einstellungen')] if admin else [])) }}
 
-{% macro command_table(rows) %}
-<div class="table-wrap"><table><thead><tr><th>Angefordert</th><th>Auslöser</th><th>Status</th><th>Beendet</th><th>Hinweis</th>{% if admin %}<th></th>{% endif %}</tr></thead><tbody>{% for command in rows %}<tr><td title="Auftrag #{{ command.id }}">{{ command.requested_at|stamp }}</td><td>{{ 'Manuell' if command.reason == 'manual' else 'Zeitplan' }}</td><td><span class="status {{ command.status }}">{{ command.status|status_label }}</span></td><td>{{ command.finished_at|stamp }}</td><td>{{ command.message or command.run_id or '–' }}</td>{% if admin %}<td>{% if command.log_id %}<a href="/clients/{{ client.id }}/logs/{{ command.log_id }}">Protokoll</a>{% endif %}</td>{% endif %}</tr>{% else %}<tr><td colspan="6" class="empty">Noch keine Läufe.</td></tr>{% endfor %}</tbody></table></div>
-{% endmacro %}
-
 {% if tab == 'overview' %}
 <section class="facts">
-  <div><span class="fact-label">Letztes Backup</span><strong>{{ last_backup_at|ago if last_backup_at else 'noch keines' }}</strong><small>{{ last_backup_at|stamp if last_backup_at }}</small></div>
-  <div><span class="fact-label">Größe</span><strong>{{ volume }}</strong><small>{% if agent_payload.duration_seconds is defined %}in {{ agent_payload.duration_seconds|duration }}{% endif %}</small></div>
-  <div><span class="fact-label">Belegt am Ziel</span><strong>{{ storage_size }}</strong><small>{% if place %}auf {{ place.name }}{% elif storage_error %}Messfehler: {{ storage_error }}{% else %}{{ ('Stand ' ~ storage_checked_at|stamp) if storage_checked_at else 'wird gemessen' }}{% endif %}</small></div>
-  <div><span class="fact-label">Nächstes Backup</span><strong>{{ schedule.next_due_display }}</strong><small>{{ schedule.description }}</small></div>
-  <div><span class="fact-label">Agent</span><strong><span class="status {{ {'current': 'ok', 'running': 'running', 'outdated': 'running', 'unconverted': 'error'}.get(agent.state, 'stale') }}">{{ agent.label }}</span></strong><small>{{ agent.hint }}</small></div>
-  <div><span class="fact-label">Letzte 14 Tage</span>{{ bars(history) }}</div>
+  <div><span class="fact-label">Agent</span><strong>{{ agent_status(agent) }}</strong><small>{{ agent.hint }}</small></div>
+  <div><span class="fact-label">Letzter Kontakt</span><strong>{{ client.last_poll_at|ago if client.last_poll_at else 'noch nie' }}</strong><small>{{ client.last_poll_at|stamp if client.last_poll_at }}</small></div>
+  <div><span class="fact-label">Zugang zum RAVEN-Server</span><strong>{{ {'only': 'Nur über den Empfänger', 'trying': 'Umstellung läuft'}.get(client.receiver, 'Dauerhafter Schlüssel') }}</strong></div>
+  <div><span class="fact-label">Konfiguration</span><strong>Version {{ client.agent_config_version }}</strong><small>{{ client.agent_config_updated_at|stamp if client.agent_config_updated_at }}</small></div>
 </section>
-{% if admin %}<section class="panel"><form method="post" action="/clients/{{ client.id }}/backup/trigger" class="action-list"><input type="hidden" name="csrf_token" value="{{ csrf }}"><div><span><strong>{% if backup_running %}Backup läuft{% elif active_command %}Auftrag: {{ active_command.status|status_label }}{% else %}Backup jetzt anfordern{% endif %}</strong><small>Der Agent holt den Auftrag innerhalb einer Minute ab. Sonst lehnt er ab, solange das Intervall noch läuft.</small></span><span class="actions"><label class="inline-check"><input type="checkbox" name="force" checked> Intervall ignorieren (Force)</label><button class="primary" {% if active_command or backup_running or not client.agent_token_hash %}disabled{% endif %}>Backup anfordern</button></span></div></form></section>{% endif %}
-<section class="two-columns">
-  <article class="panel"><div class="panel-head"><h2>Was gesichert wird</h2></div><dl>
-    <dt>Policy</dt><dd><a href="/policies/{{ policy.id }}">{{ policy.name }}</a></dd>
-    <dt>Ordner</dt><dd>{% for item in policy_paths %}<code>{{ item.source_path }}</code>{{ ', ' if not loop.last }}{% else %}keine{% endfor %}</dd>
-    <dt>Datenbanken</dt><dd>{% set engines = [] %}{% if policy.mariadb_databases_enabled or policy.mariadb_users_enabled %}{% set _ = engines.append('MariaDB') %}{% endif %}{% if policy.postgresql_databases_enabled or policy.postgresql_roles_enabled %}{% set _ = engines.append('PostgreSQL') %}{% endif %}{% if policy.sqlite_enabled %}{% set _ = engines.append('SQLite') %}{% endif %}{{ engines|join(', ') or 'keine' }}</dd>
-    <dt>Docker-Volumes</dt><dd>{{ 'ja' if policy.docker_volumes_enabled else 'nein' }}</dd>
-    <dt>Crontab</dt><dd>{{ 'ja' if policy.crontab_enabled else 'nein' }}</dd>
-    <dt>Aufbewahrung</dt><dd>{{ retention_summary }}</dd>
-    <dt>Mail</dt><dd>{{ policy_mail_summary }}</dd>
-    <dt>Ablage</dt><dd>{% if place %}{{ place.name }}{% else %}<code>{{ client.home_path }}</code>{% endif %}</dd>
-  </dl></article>
-  <article class="panel"><div class="panel-head"><h2>Letzte Prüfung</h2><span class="status {{ (result.status or 'unknown')|lower }}">{{ result.status|status_label }}</span></div>{% if result.detail %}<ul class="plain-list">{% for line in result.detail.split('; ') %}<li>{{ line }}</li>{% endfor %}</ul>{% else %}<p class="muted">Der Checker hat diesen Server noch nicht geprüft.</p>{% endif %}</article>
-</section>
-{% if applications or (admin and client.agent_token_hash) %}<section class="panel"><div class="panel-head"><h2>Applikationen</h2>{% if admin %}<a href="/applications/new?client={{ client.id }}">Applikation anlegen</a>{% endif %}</div><div class="table-wrap"><table><thead><tr><th>Applikation</th><th>Zeitplan</th><th>Letztes Backup</th><th>Nächstes</th><th>Ablage</th></tr></thead><tbody>{% for item in applications %}<tr><td><a href="/applications/{{ item.id }}">{{ item.name }}</a></td><td>{{ item.schedule if item.active else 'pausiert' }}</td><td>{{ item.success.finished_at|ago if item.success else 'noch keines' }}</td><td>{{ item.next_slot.strftime('%d.%m. %H:%M') if item.next_slot else '–' }}</td><td>{{ item.target or 'RAVEN-Server' }}</td></tr>{% else %}<tr><td colspan="5" class="empty">Keine. Der ganze Server wird unabhängig davon gesichert.</td></tr>{% endfor %}</tbody></table></div></section>{% endif %}
-<section class="panel"><div class="panel-head"><h2>Letzte Läufe</h2><a href="?tab=history">Alle anzeigen</a></div>{{ command_table(commands[:5]) }}</section>
+<section class="panel"><div class="panel-head"><h2>Sicherungen</h2></div><div class="table-wrap"><table><thead><tr><th>Sicherung</th><th>Zustand</th><th>Letztes Backup</th><th>Nächstes</th><th>14 Tage</th><th>Policy</th></tr></thead><tbody>{% for entry in client.backups %}<tr><td><a href="{{ entry.link }}">{{ 'Ganzer Server' if entry.kind == 'server' else entry.name }}</a>{% if entry.kind == 'application' %}<small>Applikation</small>{% endif %}</td><td><span class="status {{ entry.state.css }}">{{ entry.state.label }}</span></td><td>{{ entry.last_backup_at|ago if entry.last_backup_at else 'noch keines' }}</td><td>{% if entry.kind == 'server' %}{{ schedule.next_due_display if schedule else '–' }}{% else %}{{ entry.next_slot.strftime('%d.%m.%Y %H:%M') if entry.next_slot else '–' }}{% endif %}</td><td>{{ bars(entry.history) }}</td><td><a href="{{ entry.policy_link }}">{{ entry.policy_name }}</a></td></tr>{% else %}<tr><td colspan="6" class="empty">Keine. Der Agent meldet nur, dass er da ist.{% if client.last_success_at %} Die früheren Backups liegen weiter am Ziel und werden nicht mehr aufgeräumt.{% endif %}</td></tr>{% endfor %}</tbody></table></div></section>
 
 {% elif tab == 'history' %}
-<section class="panel"><div class="panel-head"><h2>Aufträge</h2><span class="muted">Letzte 20</span></div>{{ command_table(commands) }}</section>
-{% if admin %}<section class="panel"><div class="panel-head"><h2>Laufprotokolle</h2><span class="muted">Letzte 20, bleiben auch nach der Rotation erhalten</span></div><div class="table-wrap"><table><thead><tr><th>Beendet</th><th>Status</th><th>Backup-ID</th><th>Phase</th><th>Größe</th><th></th></tr></thead><tbody>{% for item in run_logs %}<tr><td>{{ item.finished_at|stamp }}</td><td><span class="status {{ item.status }}">{{ item.status|status_label }}</span></td><td>{{ item.run_id or '–' }}</td><td>{{ item.phase or '–' }}</td><td>{{ item.log_size }}{{ ', gekürzt' if item.truncated }}</td><td><a href="/clients/{{ client.id }}/logs/{{ item.id }}">Anzeigen</a></td></tr>{% else %}<tr><td colspan="6" class="empty">Noch kein Protokoll empfangen.</td></tr>{% endfor %}</tbody></table></div></section>{% endif %}
 <section class="panel"><div class="panel-head"><h2>Meldungen des Agenten</h2><span class="muted">Letzte 20</span></div><div class="table-wrap"><table><thead><tr><th>Zeit</th><th>Ereignis</th><th>Backup-ID</th></tr></thead><tbody>{% for event in events %}<tr><td>{{ event.created_at|stamp }}</td><td><span class="status {{ event.event }}">{{ event.event|status_label }}</span></td><td>{{ event.run_id or '–' }}</td></tr>{% else %}<tr><td colspan="3" class="empty">Noch keine Meldungen.</td></tr>{% endfor %}</tbody></table></div></section>
 
 {% else %}
 <section class="panel settings">
-  <form method="post" action="/clients/{{ client.id }}/policy" class="setting"><input type="hidden" name="csrf_token" value="{{ csrf }}">
-    <div><h2>Policy</h2><p class="muted">Bestimmt Zeitplan, Umfang und Aufbewahrung. Gilt ab dem nächsten Auftrag; ein laufender behält seine Policy.</p></div>
-    <div class="setting-body"><div class="inline-form"><select name="policy_id" required aria-label="Policy">{% for available in policies %}<option value="{{ available.id }}" {% if available.id == client.policy_id %}selected{% endif %}>{{ available.name }}</option>{% endfor %}</select><button class="primary">Zuweisen</button></div></div>
-  </form>
-  <form method="post" action="/clients/{{ client.id }}/target" class="setting"><input type="hidden" name="csrf_token" value="{{ csrf }}">
-    <div><h2>Hauptziel</h2><p class="muted">Wo die Backups dieses Servers liegen. Kopien und Aufbewahrung kommen weiterhin aus der <a href="/policies/{{ policy.id }}?tab=storage">Policy</a>.</p></div>
-    <div class="setting-body"><div class="inline-form"><select name="target_id" aria-label="Hauptziel"><option value="">wie in der Policy ({{ policy_place }})</option><option value="0"{% if client.target_override == 0 %} selected{% endif %}>RAVEN-Server</option>{% for target in targets %}<option value="{{ target.id }}"{% if target.id == client.target_override %} selected{% endif %}>{{ target.name }}</option>{% endfor %}</select><button class="primary">Speichern</button></div></div>
-  </form>
   <form method="post" action="/clients/{{ client.id }}/receiver" class="setting"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="mode" value="{{ 'on' if client.receiver == 'shell' else 'off' }}">
     <div><h2>Zugang zum RAVEN-Server</h2><p class="muted">{% if client.receiver == 'only' %}Je Lauf ein Schlüssel, der nur in den Ordner dieses Laufs schreiben darf. Lesen oder ältere Stände löschen kann der Server nicht.{% elif client.receiver == 'trying' %}Das nächste Backup kommt über den Empfänger. Ist es vollständig, entzieht RAVEN den dauerhaften Schlüssel. Bis dahin bleibt der alte Weg als Reserve.{% else %}Der Agent meldet sich mit einem dauerhaften Schlüssel an und hat dort eine Shell. Wer diesen Server kapert, kann damit auch seine Backups löschen.{% endif %}</p></div>
     <div class="setting-body"><p><span class="status {{ {'only': 'ok', 'trying': 'running'}.get(client.receiver, 'stale') }}">{{ {'only': 'Nur über den Empfänger', 'trying': 'Umstellung läuft'}.get(client.receiver, 'Dauerhafter Schlüssel mit Shell') }}</span></p><div class="actions"><button class="{{ 'primary' if client.receiver == 'shell' else 'secondary' }}">{{ {'only': 'Shell wieder erlauben', 'trying': 'Umstellung abbrechen'}.get(client.receiver, 'Auf den Empfänger umstellen') }}</button></div></div>
@@ -84,7 +53,7 @@
     <div class="setting-body"><div class="inline-form"><input name="source_hostname" value="{{ client.source_hostname or '' }}" required pattern="[A-Za-z0-9][A-Za-z0-9.\-]*[A-Za-z0-9]" aria-label="Hostname"><button class="primary">Speichern</button></div></div>
   </form>
   <form method="post" action="/clients/{{ client.id }}/agent-config" class="setting"><input type="hidden" name="csrf_token" value="{{ csrf }}">
-    <div><h2>Protokollierung</h2><p class="muted">Wie viel der Agent schreibt und was davon im Portal bleibt. Mails stehen in der <a href="/policies/{{ policy.id }}?tab=settings">Policy</a>.</p><p class="muted">Konfiguration Version {{ client.agent_config_version }}</p></div>
+    <div><h2>Protokollierung</h2><p class="muted">Wie viel der Agent schreibt und was davon im Portal bleibt. Mails legt die Policy der jeweiligen Sicherung fest.</p></div>
     <div class="setting-body"><div class="form-grid"><label>Loglevel<select name="agent_log_level">{% for level in ['DEBUG','INFO','WARNING','ERROR'] %}<option value="{{ level }}" {% if client.agent_log_level == level %}selected{% endif %}>{{ level }}</option>{% endfor %}</select></label><label>Höchstens im Portal (KB)<input type="number" name="agent_log_max_kb" min="16" max="512" value="{{ client.agent_log_max_bytes // 1024 }}" required></label></div>
     <div class="options">{{ option('agent_log_portal', 'Protokoll dauerhaft im Portal', client.agent_log_portal) }}{{ option('agent_log_local', 'Lokale Ausgabe auf der Quelle', client.agent_log_local) }}{{ option('agent_log_traceback', 'Traceback bei Fehlern', client.agent_log_traceback) }}</div><div class="actions"><button class="primary">Speichern</button></div></div>
   </form>
